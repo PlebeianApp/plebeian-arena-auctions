@@ -21,6 +21,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"strings"
 )
 
 var (
@@ -48,6 +49,28 @@ type BlockHashLookup func(height int64) (string, error)
 // and a reader must say so rather than pretend.
 var blockHashLookup BlockHashLookup = func(int64) (string, error) {
 	return "", ErrAnchorLookupUnavailable
+}
+
+// isValidatorIdentity reports whether an event key is one of the validators
+// committed in Params.  It is the bidder-side counterpart of
+// factSignerAllowed: that predicate governs who may PUBLISH a fact, and this
+// one governs who may BID.
+//
+// A nil or empty roster returns false, so a chain built without committed
+// validators (tests, a solo dev run) keeps working and nothing is refused by
+// accident.  Comparison is case-insensitive because a Nostr pubkey may be
+// rendered either case on the wire, and the roster is committed lowercase.
+func isValidatorIdentity(p Params, pubkey string) bool {
+	if pubkey == "" || len(p.Validators) == 0 {
+		return false
+	}
+	want := strings.ToLower(pubkey)
+	for _, v := range p.Validators {
+		if strings.ToLower(v.Pubkey) == want {
+			return true
+		}
+	}
+	return false
 }
 
 // factSignerAllowed is THE one roster predicate every fact reader shares

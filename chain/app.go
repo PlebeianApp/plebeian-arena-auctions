@@ -943,6 +943,42 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 		late = &lateBid{"auction closed"}
 	case ev.Pubkey == au.Seller:
 		late = &lateBid{"seller cannot bid on own lot"}
+	case isValidatorIdentity(s.Params, ev.Pubkey):
+		// A8 / the "free lot": a HARD REFUSAL, not a late/void case.
+		//
+		// This deliberately does NOT set `late`. Everything else in this switch
+		// is an economic race the bidder LOST -- the lot closed, the position
+		// floor moved past them -- and those are now admitted and recorded as a
+		// refundable void at delivery so the bidder's escrow comes back with a
+		// stated reason. A validator bid is categorically different: the bidder
+		// is an INADMISSIBLE PARTY, not a loser of a race. Routing it through
+		// the void path would be the exact opposite of the fix -- it would
+		// commit the bid, burn its proofs into UsedY, refund the validator, and
+		// publish a kind-1450 reason, i.e. it would PAY the validator for
+		// bidding instead of refusing it. So this returns a hard error, which
+		// CheckTx turns into code 2 and FinalizeBlock never commits.
+		//
+		// WOULD THE VOID PATH HAVE BEEN EXPLOITABLE, OR MERELY WRONG? Merely
+		// wrong, and this is worth stating precisely because the distinction is
+		// load-bearing. A void leg never becomes the lead and never reaches
+		// "won", so the free lot -- bid, win, refund yourself -- is unreachable
+		// either way. What the void path would have produced instead is a
+		// self-service refund endpoint: a validator could lock funds, get the
+		// kind-1450 and the void, and reclaim at once, at will. That is not a
+		// theft, but it is free relay spam and a trivially abusable path, and
+		// it is not what "refuse" means.
+		//
+		// A8 is not the same as "a validator must never hold cashu": a
+		// validator's payment PROOFS have no spending destination and are
+		// indistinguishable from anyone else's, so a rule over them is not
+		// possible and is not the threat.
+		//
+		// SCOPE, stated honestly: this stops a validator bidding under its OWN
+		// roster identity. A validator can still bid under an unrelated key --
+		// the chain cannot connect a key to a person, and a rule that pretended
+		// to would be unenforceable. It also needs a DIVERGENT quorum (>=3 of 4
+		// altering their binaries), not a lone operator.
+		return errors.New("a validator cannot bid on a lot it signs for")
 	case b.Amount > math.MaxInt64-own:
 		// Byzantine guard: Amount is bounded by the proof-sum check below, but
 		// own accumulates over the leader's legs, so the SUM must not wrap.
