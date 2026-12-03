@@ -939,6 +939,29 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 		late = &lateBid{"auction closed"}
 	case ev.Pubkey == au.Seller:
 		late = &lateBid{"seller cannot bid on own lot"}
+	case isValidatorIdentity(s.Params, ev.Pubkey):
+		// A8 / the "free lot".  Without this, a validator could bid on a lot,
+		// win it, and then — as one of the parties that must co-operate on the
+		// refund — release the funds back to itself, so the lot cost nothing.
+		// The destination checks below never see this, because they inspect the
+		// bid's PROOFS and not the bidder's identity.
+		//
+		// This is not the same as "a validator must never hold cashu": a
+		// validator's payment PROOFS have no spending destination and cannot be
+		// told from anyone else's, so refusing them is not possible and not
+		// intended.  The attack needs the bidder identity in the roster, and
+		// that is what is refused here.
+		//
+		// Scope, stated honestly: this stops a validator bidding under its OWN
+		// roster identity.  A validator can still bid under an unrelated key —
+		// the chain cannot connect that key to a person, and a rule that tried
+		// to would be unenforceable.  What it removes is the situation where the
+		// chain's own operators are structurally both sides of a trade.
+		//
+		// It also needs a DIVERGENT quorum, not a lone operator: ≥3 of the 4
+		// alter their binaries to drop this rule, because the honest majority
+		// reject the bid and it never reaches a committed block.
+		late = &lateBid{"a validator cannot bid on a lot it signs for"}
 	case b.Amount > math.MaxInt64-own:
 		// Byzantine guard: Amount is bounded by the proof-sum check below, but
 		// own accumulates over the leader's legs, so the SUM must not wrap.
