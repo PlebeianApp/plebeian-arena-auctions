@@ -260,10 +260,11 @@ func finalize(t *testing.T, a *App, h, at int64, txs ...[]byte) *abci.FinalizeBl
 	return res
 }
 
-// The void path is for a genuine RACE: a bid that passed admission (its delta
-// cleared the floor then) and was overtaken before its block. R3 refuses a bid
-// that is late ON ARRIVAL at CheckTx -- see TestBelowFloorBidIsRefusedAtAdmission
-// -- but it must not refuse one that was good when it entered the mempool.
+// The void path covers both a genuine RACE and a bid that is late ON ARRIVAL:
+// a below-floor bid is admitted at CheckTx (see
+// TestBelowFloorBidIsAdmittedThenVoidAtDelivery) and committed as a refundable
+// void at delivery, exactly like one that was good when it entered the mempool
+// and was overtaken before its block.
 func TestLateBidIsVoidAndRefundable(t *testing.T) {
 	a, m, id := liveApp(t)
 	alice, bob := newBidder(t), newBidder(t)
@@ -298,6 +299,19 @@ func TestLateBidIsVoidAndRefundable(t *testing.T) {
 		if a.st.UsedY[y] != ev2.ID {
 			t.Fatal("a void bid's proofs must be marked used")
 		}
+	}
+	// The client-facing half: the committed void also appends a Rejection
+	// naming the overtaken bid and its verbatim reason, which the publisher
+	// turns into a kind-1450 fact.
+	var rej *Rejection
+	for i := range a.st.Rejections {
+		if a.st.Rejections[i].Event == ev2.ID {
+			rej = &a.st.Rejections[i]
+		}
+	}
+	if rej == nil || rej.Kind != KindBid || rej.Height != 11 ||
+		rej.Reason != "bid must add at least 204 sats: your position would reach 150, the floor is 204" {
+		t.Fatalf("the void must append the verbatim rejection: %+v", rej)
 	}
 	// the escrow can be refunded now: policy passes on the committed refund
 	// template (the bid is void, so a refund is due).
@@ -343,10 +357,20 @@ func TestBadEscrowIsRejectedNotVoid(t *testing.T) {
 func TestLateAfterEndIsVoid(t *testing.T) {
 	a, m, id := liveApp(t)
 	bob := newBidder(t)
-	_, tx := m.bidTx(t, a, bob, id, 150, "dd")
+	ev, tx := m.bidTx(t, a, bob, id, 150, "dd")
 	res := finalize(t, a, 11, tNow+101, tx) // the block closes the lot first
 	if a.st.Auctions[id].Status != "closed" || !strings.HasPrefix(res.TxResults[0].Log, "void: auction closed") {
 		t.Fatalf("bid after the end must be void: %q", res.TxResults[0].Log)
+	}
+	// The committed void also appends a Rejection naming the bid and its reason.
+	var rej *Rejection
+	for i := range a.st.Rejections {
+		if a.st.Rejections[i].Event == ev.ID {
+			rej = &a.st.Rejections[i]
+		}
+	}
+	if rej == nil || rej.Kind != KindBid || rej.Height != 11 || rej.Reason != "auction closed" {
+		t.Fatalf("the void must append the verbatim rejection: %+v", rej)
 	}
 }
 

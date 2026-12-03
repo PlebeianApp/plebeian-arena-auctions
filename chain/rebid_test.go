@@ -8,9 +8,10 @@ package main
 // also cover that raise (the old R2-A exemption is gone); the lead changing
 // hands outbids EVERY leg of the defeated chain; close promotes every leading
 // leg of the winner; settlement walks every won leg (one SIG_ALL swap per
-// leg); a bid that is economically late on arrival is REFUSED at admission
-// (R3) and never recorded; and the chain publishes the per-bid ADMISSION fact
-// with its resulting position (R4).
+// leg); a bid that is economically late on arrival is ADMITTED at CheckTx and
+// committed as a refundable VOID at delivery, with a kind-1450 refusal fact
+// naming the reason; and the chain publishes the per-bid ADMISSION fact with
+// its resulting position (R4).
 //
 // The invariant these tests pin, in the chain's own words (ADR-0003 S4.9):
 // after any accepted bid, HighAmount == Σ { bid.Amount : bid.Status ==
@@ -84,18 +85,26 @@ func TestLeaderRebidIsAccepted(t *testing.T) {
 }
 
 // 2. The minimum raise is now 2% of the top, not the ladder's static Next: on
-// a top of 500 the raise is 10 sats, so a 1-sat SELF-raise is REFUSED (the old
-// R2-A leader exemption is gone) while a raise of exactly 10 is accepted.
-func TestLeaderRebidOfOneSatIsRefused(t *testing.T) {
+// a top of 500 the raise is 10 sats, so a 1-sat SELF-raise is VOID at delivery
+// (the old R2-A leader exemption is gone) while a raise of exactly 10 is
+// accepted. Admission no longer refuses it: a below-floor bid is admitted and
+// committed as a refundable void, so the bidder can learn the reason.
+func TestLeaderRebidOfOneSatIsVoidAtDelivery(t *testing.T) {
 	a, m, id := liveApp(t)
 	alice := newBidder(t)
 	_, tx1 := m.bidTx(t, a, alice, id, 500, "aa")
 	mustBid(t, a, tx1, 11, tNow+1)
 
-	_, txShort := m.bidTx(t, a, alice, id, 1, "bb")
-	ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: txShort})
-	if ck.Code != 2 || !strings.Contains(ck.Log, "bid must add at least 10 sats") {
-		t.Fatalf("a 1-sat self-raise must be refused (the raise is 2%% of the top, 10 sats): %d %q", ck.Code, ck.Log)
+	evShort, txShort := m.bidTx(t, a, alice, id, 1, "bb")
+	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: txShort}); ck.Code != 0 {
+		t.Fatalf("a 1-sat self-raise must be ADMITTED for delivery: %d %q", ck.Code, ck.Log)
+	}
+	res := finalize(t, a, 12, tNow+2, txShort)
+	if r := res.TxResults[0]; r.Code != 0 || !strings.HasPrefix(r.Log, "void: bid must add at least 10 sats") {
+		t.Fatalf("the 1-sat self-raise must be void at delivery (the raise is 2%% of the top, 10 sats): %d %q", r.Code, r.Log)
+	}
+	if b := a.st.Bids[evShort.ID]; b == nil || b.Status != "void" {
+		t.Fatalf("the void leg must be recorded: %+v", b)
 	}
 
 	_, txRaise := m.bidTx(t, a, alice, id, 10, "cc")
@@ -127,21 +136,29 @@ func TestHighAmountIsPositionNotDelta(t *testing.T) {
 }
 
 // 4. A challenger's position floor is the top plus the 2% raise: on a top of
-// 1,000 that is 20, so a delta of 1,020 is admitted, 1,019 is refused, and the
-// position is the delta, not a total.
+// 1,000 that is 20, so a delta of 1,020 is admitted and takes the lead, while
+// 1,019 is admitted for delivery and committed as a void (never a mempool
+// refusal). The position is the delta, not a total.
 func TestPositionFloorAdmitsReachingDelta(t *testing.T) {
 	a, m, id := liveApp(t)
 	alice, bob := newBidder(t), newBidder(t)
 	ev1, tx1 := m.bidTx(t, a, alice, id, 1000, "aa")
 	mustBid(t, a, tx1, 11, tNow+1) // top 1,000: the raise is 20, the floor 1,020
 
-	_, txShort := m.bidTx(t, a, bob, id, 1019, "bb")
-	ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: txShort})
-	if ck.Code != 2 || !strings.Contains(ck.Log, "bid must add at least 1020 sats") {
-		t.Fatalf("a challenger's 1,019 must be refused (the floor is 1,000 + 20): %d %q", ck.Code, ck.Log)
+	evShort, txShort := m.bidTx(t, a, bob, id, 1019, "bb")
+	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: txShort}); ck.Code != 0 {
+		t.Fatalf("a challenger's 1,019 must be ADMITTED for delivery (the floor is 1,000 + 20): %d %q", ck.Code, ck.Log)
 	}
+	res := finalize(t, a, 12, tNow+2, txShort)
+	if r := res.TxResults[0]; r.Code != 0 || !strings.HasPrefix(r.Log, "void: bid must add at least 1020 sats") {
+		t.Fatalf("the 1,019 must be void at delivery: %d %q", r.Code, r.Log)
+	}
+	if b := a.st.Bids[evShort.ID]; b == nil || b.Status != "void" {
+		t.Fatalf("the void leg must be recorded: %+v", b)
+	}
+
 	ev2, tx2 := m.bidTx(t, a, bob, id, 1020, "cc")
-	mustBid(t, a, tx2, 12, tNow+2)
+	mustBid(t, a, tx2, 13, tNow+3)
 
 	au := a.st.Auctions[id]
 	if au.HighBid != ev2.ID || au.HighAmount != 1020 {
@@ -157,8 +174,9 @@ func TestPositionFloorAdmitsReachingDelta(t *testing.T) {
 }
 
 // 4b. The raise is 2% of the top, ROUNDED UP: for a small top and a large top,
-// inc-1 sats is refused (naming the required delta, the position it would
-// reach, and the floor) and exactly inc sats is accepted.
+// inc-1 sats is ADMITTED at CheckTx and committed as a void at delivery (naming
+// the required delta, the position it would reach, and the floor) while exactly
+// inc sats is accepted.
 func TestRaiseIsTwoPercentOfTopRoundedUp(t *testing.T) {
 	cases := []struct {
 		name string
@@ -176,19 +194,19 @@ func TestRaiseIsTwoPercentOfTopRoundedUp(t *testing.T) {
 			mustBid(t, a, tx, 11, tNow+1)
 
 			_, short := m.bidTx(t, a, alice, id, tc.inc-1, "bb")
-			ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: short})
-			if ck.Code != 2 {
-				t.Fatalf("a raise of %d (one below the %d raise) must be refused, got code %d (%q)",
+			if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: short}); ck.Code != 0 {
+				t.Fatalf("a raise of %d (one below the %d raise) must be ADMITTED for delivery, got code %d (%q)",
 					tc.inc-1, tc.inc, ck.Code, ck.Log)
 			}
-			want := fmt.Sprintf("bid must add at least %d sats: your position would reach %d, the floor is %d",
+			want := fmt.Sprintf("void: bid must add at least %d sats: your position would reach %d, the floor is %d",
 				tc.inc, tc.top+tc.inc-1, tc.top+tc.inc)
-			if ck.Log != want {
-				t.Fatalf("refusal = %q, want %q", ck.Log, want)
+			res := finalize(t, a, 12, tNow+2, short)
+			if r := res.TxResults[0]; r.Code != 0 || r.Log != want {
+				t.Fatalf("void = %q, want %q", r.Log, want)
 			}
 
 			_, exact := m.bidTx(t, a, alice, id, tc.inc, "cc")
-			mustBid(t, a, exact, 12, tNow+2)
+			mustBid(t, a, exact, 13, tNow+3)
 			if au := a.st.Auctions[id]; au.HighAmount != tc.top+tc.inc {
 				t.Fatalf("position = %d, want %d", au.HighAmount, tc.top+tc.inc)
 			}
@@ -588,12 +606,17 @@ func TestSnapshotRoundTripAfterRebid(t *testing.T) {
 	}
 }
 
-// --- R3: the floor is a refusal at admission ------------------------------
+// --- R3: a below-floor bid commits as a refundable void -------------------
 
-// 16. A below-floor bid is REFUSED at CheckTx: never committed, no state entry
-// (bid, used proofs, void list), and the escrow is untouched. A delta that
-// reaches the floor is admitted.
-func TestBelowFloorBidIsRefusedAtAdmission(t *testing.T) {
+// 16. A below-floor bid is ADMITTED at CheckTx (Code 0): a mempool refusal is
+// invisible to the client and commits nothing, so the bidder could never learn
+// the reason nor get their escrow back. Admission still writes nothing -- the
+// escrow is verified but the decision is deferred to delivery. At delivery the
+// bid is committed as a void: recorded in au.Voids with Status "void", its
+// proofs marked used so the escrow is refundable, AND a Rejection appended
+// carrying the bid's event id and the verbatim late reason (which the publisher
+// turns into a kind-1450 fact). A delta that reaches the floor takes the lead.
+func TestBelowFloorBidIsAdmittedThenVoidAtDelivery(t *testing.T) {
 	a, m, id := liveApp(t)
 	alice, bob := newBidder(t), newBidder(t)
 	ev1, tx1 := m.bidTx(t, a, alice, id, 200, "aa")
@@ -602,20 +625,31 @@ func TestBelowFloorBidIsRefusedAtAdmission(t *testing.T) {
 
 	ev2, tx2 := m.bidTx(t, a, bob, id, 150, "bb")
 	ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx2})
-	if ck.Code != 2 {
-		t.Fatalf("a below-floor bid must be REFUSED at admission, got code %d (%q)", ck.Code, ck.Log)
+	if ck.Code != 0 {
+		t.Fatalf("a below-floor bid must be ADMITTED for delivery, got code %d (%q)", ck.Code, ck.Log)
 	}
-	if !strings.HasPrefix(ck.Log, "bid must add at least 204") ||
-		!strings.Contains(ck.Log, "the floor is 204") {
-		t.Fatalf("the refusal must state the required delta and the floor: %q", ck.Log)
+	// Admission writes nothing: the bid, its proofs, and the void list are
+	// untouched until the block decides.
+	if a.st.Bids[ev2.ID] != nil || len(a.st.UsedY) != usedBefore || len(a.st.Auctions[id].Voids) != 0 {
+		t.Fatal("CheckTx must not write the bid, its proofs, or the void list")
+	}
+	// The same tx is admitted again, still writing nothing.
+	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx2}); ck.Code != 0 {
+		t.Fatalf("CheckTx must stay a no-write preview, got %d", ck.Code)
 	}
 
-	// No state entry anywhere: the bid, its escrow's proofs, and the void list.
-	if a.st.Bids[ev2.ID] != nil {
-		t.Fatal("a refused bid must not be recorded")
+	res := finalize(t, a, 12, tNow+2, tx2)
+	if r := res.TxResults[0]; r.Code != 0 || !strings.HasPrefix(r.Log, "void: bid must add at least 204") {
+		t.Fatalf("the below-floor bid must be void at delivery: %d %q", r.Code, r.Log)
 	}
-	if len(a.st.UsedY) != usedBefore {
-		t.Fatalf("a refused bid must not consume its proofs (%d used before, %d now)", usedBefore, len(a.st.UsedY))
+	// Committed state: the void leg and its consumed escrow.
+	au := a.st.Auctions[id]
+	b := a.st.Bids[ev2.ID]
+	if b == nil || b.Status != "void" || len(au.Voids) != 1 || au.Voids[0] != ev2.ID {
+		t.Fatalf("the void leg must be recorded: bid=%+v voids=%v", b, au.Voids)
+	}
+	if au.HighBid != ev1.ID || au.HighAmount != 200 {
+		t.Fatalf("the lot must keep Alice's lead: high=%s/%d", au.HighBid, au.HighAmount)
 	}
 	var bc BidContent
 	if err := json.Unmarshal([]byte(ev2.Content), &bc); err != nil {
@@ -623,17 +657,25 @@ func TestBelowFloorBidIsRefusedAtAdmission(t *testing.T) {
 	}
 	for _, p := range bc.Proofs {
 		y, _ := proofY(p.Secret)
-		if a.st.UsedY[y] != "" {
-			t.Fatal("the refused escrow must be untouched, so the bidder can still spend it")
+		if a.st.UsedY[y] != ev2.ID {
+			t.Fatal("a committed void's escrow must be pinned to it, so the bidder can be refunded")
 		}
 	}
-	au := a.st.Auctions[id]
-	if len(au.Voids) != 0 || len(au.Bids) != 1 || au.HighBid != ev1.ID || au.HighAmount != 200 {
-		t.Fatalf("the lot must be untouched: voids=%v bids=%v high=%s/%d", au.Voids, au.Bids, au.HighBid, au.HighAmount)
+	// The client-facing half: a Rejection naming the bid and the verbatim reason.
+	var rej *Rejection
+	for i := range a.st.Rejections {
+		if a.st.Rejections[i].Event == ev2.ID {
+			rej = &a.st.Rejections[i]
+		}
 	}
-	// The same tx is refused again, still leaving nothing behind.
-	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx2}); ck.Code != 2 {
-		t.Fatalf("the refusal must be repeatable, got %d", ck.Code)
+	if rej == nil {
+		t.Fatal("a committed void must append a Rejection naming the bid")
+	}
+	if rej.Kind != KindBid || rej.Height != 12 || rej.Pubkey != ev2.Pubkey {
+		t.Fatalf("rejection = %+v, want the bid kind at height 12 by the bidder", *rej)
+	}
+	if want := "bid must add at least 204 sats: your position would reach 150, the floor is 204"; rej.Reason != want {
+		t.Fatalf("rejection reason = %q, want the verbatim late reason %q", rej.Reason, want)
 	}
 
 	// A delta that reaches the floor IS admitted, and the challenger takes the
@@ -642,37 +684,57 @@ func TestBelowFloorBidIsRefusedAtAdmission(t *testing.T) {
 	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx3}); ck.Code != 0 {
 		t.Fatalf("a reaching delta must be admitted: %d %q", ck.Code, ck.Log)
 	}
-	mustBid(t, a, tx3, 12, tNow+2)
+	mustBid(t, a, tx3, 13, tNow+3)
 	if au := a.st.Auctions[id]; au.HighBid != ev3.ID || au.HighAmount != 204 || au.HighBid != a.st.Bids[ev3.ID].ID {
 		t.Fatalf("the challenger must lead with 204: %+v", au)
 	}
 }
 
-// 17. The other economic refusals are refusals at admission too: a closed lot,
-// a lot whose end has passed, and the seller's own bid.
-func TestClosedLotAndSellerBidsRefusedAtAdmission(t *testing.T) {
+// 17. The other economic outcomes are admitted and committed as voids too: a
+// closed lot, a lot whose end has passed, and the seller's own bid are all
+// ADMITTED at CheckTx (Code 0) and voided at delivery, each carrying its own
+// reason in the committed state.
+func TestClosedLotAndSellerBidsVoidAtDelivery(t *testing.T) {
 	a, m, id := liveApp(t)
 	alice := newBidder(t)
-	_, tx := m.bidTx(t, a, alice, id, 200, "aa")
+	ev, tx := m.bidTx(t, a, alice, id, 200, "aa")
 	finalize(t, a, 11, tNow+101) // close the lot
-	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx}); ck.Code != 2 || ck.Log != "auction closed" {
-		t.Fatalf("a closed lot must refuse at admission: %d %q", ck.Code, ck.Log)
+	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx}); ck.Code != 0 {
+		t.Fatalf("a closed lot must be ADMITTED for delivery: %d %q", ck.Code, ck.Log)
+	}
+	res := finalize(t, a, 12, tNow+102, tx)
+	if r := res.TxResults[0]; r.Code != 0 || r.Log != "void: auction closed" {
+		t.Fatalf("a closed lot must be void at delivery: %d %q", r.Code, r.Log)
+	}
+	if b := a.st.Bids[ev.ID]; b == nil || b.Status != "void" {
+		t.Fatalf("the closed-lot void must be recorded: %+v", b)
 	}
 
 	// A lot whose committed end has passed but which no block has closed yet:
-	// the wall clock decides, because the delivering block closes it first.
+	// delivery closes it first, so the bid is voided as "auction closed".
 	b, m2, id2 := liveApp(t)
 	b.st.Auctions[id2].EndAt = time.Now().Unix() - 5
 	_, tx2 := m2.bidTx(t, b, alice, id2, 200, "bb")
-	if ck, _ := b.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx2}); ck.Code != 2 || ck.Log != "auction closed" {
-		t.Fatalf("a lot past its end must refuse at admission: %d %q", ck.Code, ck.Log)
+	if ck, _ := b.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx2}); ck.Code != 0 {
+		t.Fatalf("a lot past its end must be ADMITTED for delivery: %d %q", ck.Code, ck.Log)
+	}
+	res2 := finalize(t, b, 11, time.Now().Unix(), tx2)
+	if r := res2.TxResults[0]; r.Code != 0 || !strings.HasPrefix(r.Log, "void: auction closed") {
+		t.Fatalf("a bid past the end must be void at delivery: %d %q", r.Code, r.Log)
 	}
 
 	// The seller's own bid names the seller rule, not the floor.
 	c, m3, id3, seller := liveAppSeller(t)
-	_, sellerTx := m3.bidTx(t, c, seller, id3, 200, "cc")
-	if ck, _ := c.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: sellerTx}); ck.Code != 2 || ck.Log != "seller cannot bid on own lot" {
-		t.Fatalf("the seller's bid must refuse by name: %d %q", ck.Code, ck.Log)
+	evS, sellerTx := m3.bidTx(t, c, seller, id3, 200, "cc")
+	if ck, _ := c.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: sellerTx}); ck.Code != 0 {
+		t.Fatalf("the seller's bid must be ADMITTED for delivery: %d %q", ck.Code, ck.Log)
+	}
+	res3 := finalize(t, c, 11, tNow+1, sellerTx)
+	if r := res3.TxResults[0]; r.Code != 0 || r.Log != "void: seller cannot bid on own lot" {
+		t.Fatalf("the seller's bid must be void at delivery: %d %q", r.Code, r.Log)
+	}
+	if bb := c.st.Bids[evS.ID]; bb == nil || bb.Status != "void" {
+		t.Fatalf("the seller void must be recorded: %+v", bb)
 	}
 }
 
