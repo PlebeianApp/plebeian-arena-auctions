@@ -22,10 +22,29 @@ The mint listens on `127.0.0.1:3338`. Each validator's internal listener binds
 to `-mesh-host` (its FIPS address on a deployed node, `127.0.0.1` on a
 single-host run) and carries `/frost/commit`, `/frost/sign` plus the
 coordinator-facing read routes (`/state`, `/bid`, `/height`, `/due`, `/status`).
-The FIPS ACL is the only boundary on that listener: no route is public. The
+The FIPS ACL is the TRANSPORT boundary on that listener: no route is public. The
 `arena-frost.nft` drop-in below opens the listener's port to the other three
 validators, which admits the read routes on that port to those peers as well;
-they never leave the mesh. The settlement coordinator now lives INSIDE the
+they never leave the mesh.
+
+**Since 2026-12-03 the ACL is not the only boundary.** Every `/frost/commit` and
+`/frost/sign` request must also carry a **signed envelope** naming the sender's
+own roster identity (`chain/meshenvelope.go`; issue A1 of the security
+programme). The envelope is BIP-340 signed under the sender's per-validator
+verdict key and binds the route, the participant index, the session and the
+exact request body. The receiver refuses a request whose identity does not match
+the participant index it claims, **by name**, before any policy runs and before
+any FROST session is touched.
+
+The distinction matters: **the ACL proves which HOST called; the envelope proves
+which VALIDATOR called.** A firewall cannot distinguish one admitted peer from
+another, so before this a peer could speak in a round under another validator's
+identity, and an honest validator could not prove which peer sent it the bytes
+it received. The envelope is what makes a round message attributable — the
+prerequisite for any accusation or protest artefact, and why the programme's
+"provable" claims now have an implementation behind them.
+
+The settlement coordinator now lives INSIDE the
 elected validator node (the smallest `Params.Validators` pubkey): each node
 reaches the others' `/frost/commit` and `/frost/sign` on this same listener, and
 a deployed node names its peers with `-mesh-peers` (default

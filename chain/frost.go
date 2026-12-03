@@ -16,6 +16,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -23,6 +24,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/btcsuite/btcd/btcec/v2"
 )
 
 const frostMax, frostMin = 4, 3
@@ -319,6 +322,14 @@ type releaseCoordinator struct {
 	groupKey string
 	post     func(i int, path string, body any, out any) (int, error)
 	params   Params // genesis app state: the roster the election reads, and the keyset
+	// id is this node's OWN participant index (1-based) and sk signs its round
+	// messages.  Both are set by the caller after loadCoordinator: without them
+	// the coordinator cannot produce a signed envelope, and a peer would refuse
+	// its requests (meshenvelope.go, issue A1).
+	id     int
+	sk     *btcec.PrivateKey
+	peers  []string
+	client *http.Client
 }
 
 func loadCoordinator(root string, post func(int, string, any, any) (int, error)) (*releaseCoordinator, error) {
@@ -415,6 +426,25 @@ func pickSigners(commits []frostCommit) ([]frostCommit, string) {
 	return chosen, msg
 }
 
+// postSigned sends one signed round request. It wraps the injected poster so
+// every outgoing /frost/* message carries an envelope naming THIS validator
+// (meshenvelope.go, issue A1). If the coordinator has no signing identity this
+// fails closed: an unsigned round message would be refused by the peer anyway,
+// and silently falling back would hide a misconfiguration.
+func (rc *releaseCoordinator) postSigned(i int, path string, body any, out any, session string) (int, error) {
+	if rc.sk == nil || rc.id <= 0 {
+		return 0, errors.New("mesh envelope: this coordinator has no signing identity")
+	}
+	if rc.peers == nil || i < 0 || i >= len(rc.peers) {
+		return 0, fmt.Errorf("mesh envelope: no mesh address for peer %d", i+1)
+	}
+	cl := rc.client
+	if cl == nil {
+		cl = &http.Client{Timeout: 4 * time.Second}
+	}
+	return sendMeshRequest(cl, "http://"+rc.peers[i]+path, path, rc.sk, rc.id, session, body, out, time.Now())
+}
+
 // round is one commit + sign round. failed lists validators (0-based) whose
 // round-2 share failed, so the caller can retry without them.
 func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, res *releaseResult) (int, []int) {
@@ -429,7 +459,7 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 		go func(i int) {
 			defer wg.Done()
 			c := frostCommit{Validator: names[i]}
-			code, err := rc.post(i, "/frost/commit", req, &c)
+			code, err := rc.postSigned(i, "/frost/commit", req, &c, "")
 			if err != nil {
 				c.Error = "offline"
 			} else if code != 200 && c.Error == "" {
@@ -487,7 +517,7 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 				Share json.RawMessage `json:"share"`
 				Error string          `json:"error"`
 			}
-			code, err := rc.post(c.Participant-1, "/frost/sign", map[string]any{"session": c.Session, "signing_package": sp.SigningPackage}, &o)
+			code, err := rc.postSigned(c.Participant-1, "/frost/sign", map[string]any{"session": c.Session, "signing_package": sp.SigningPackage}, &o, c.Session)
 			smu.Lock()
 			defer smu.Unlock()
 			if err != nil || code != 200 || len(o.Share) == 0 {
