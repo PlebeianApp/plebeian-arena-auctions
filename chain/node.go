@@ -273,9 +273,12 @@ func cmdNode(args []string) {
 		log.Fatalf("node: %v", err)
 	}
 	// The mesh listener is NOT a public surface (handover §6.1/§6.2): it must
-	// name one interface.  The FIPS ACL is the peer firewall (handover §3.2),
-	// so there is no second auth scheme here -- binding 0.0.0.0/:: would expose
-	// the internal routes to everyone and is refused outright.
+	// name one interface.  The FIPS ACL is the peer firewall (handover §3.2) and
+	// binding 0.0.0.0/:: would expose the internal routes to everyone, so it is
+	// refused outright.  The ACL is the TRANSPORT boundary only: since
+	// 2026-12-03 every /frost/* request additionally carries a signed envelope
+	// naming the sender's own roster identity (meshenvelope.go, issue A1), so a
+	// peer cannot speak in a round under an identity it does not hold.
 	meshAddr := net.JoinHostPort(*meshHost, strconv.Itoa(httpPort(i)))
 	if err := validateBindAddr(meshAddr); err != nil {
 		log.Fatalf("node: %v", err)
@@ -350,6 +353,14 @@ func cmdNode(args []string) {
 				coordinator, err = loadCoordinator(*root, coordinatorPost(&http.Client{Timeout: 4 * time.Second}, meshPeerList))
 				if err != nil {
 					log.Printf("%s: settlement coordinator off: %v", names[i], err)
+				} else {
+					// The coordinator signs its round messages under this node's
+					// OWN verdict key, and names its own participant index, so a
+					// peer can prove which validator called (meshenvelope.go, A1).
+					coordinator.sk = vk
+					coordinator.id = i + 1
+					coordinator.peers = meshPeerList
+					coordinator.client = &http.Client{Timeout: 30 * time.Second}
 				}
 			}
 		}
@@ -441,12 +452,15 @@ func cmdNode(args []string) {
 		}
 		writeJSON(w, 200, out)
 	})
-	mux.HandleFunc("/frost/commit", func(w http.ResponseWriter, r *http.Request) { handleCommit(w, r, app, fk, sessions, i) })
-	mux.HandleFunc("/frost/sign", func(w http.ResponseWriter, r *http.Request) { handleShare(w, r, fk, sessions, i) })
+	mux.HandleFunc("/frost/commit", func(w http.ResponseWriter, r *http.Request) { handleCommit(w, r, app, fk, sessions, i, gp) })
+	mux.HandleFunc("/frost/sign", func(w http.ResponseWriter, r *http.Request) { handleShare(w, r, fk, sessions, i, gp) })
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
-	// so there is deliberately no second auth scheme on these routes.
+	// and since 2026-12-03 it is NOT the only boundary: every /frost/* request
+	// must also carry a signed envelope naming the sender's own roster identity
+	// (meshenvelope.go, issue A1).  A firewall proves which HOST called; the
+	// envelope proves which VALIDATOR called, and that is what the round needs.
 	srv := &http.Server{Addr: meshAddr, Handler: mux,
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() { log.Println(srv.ListenAndServe()) }()
@@ -570,13 +584,38 @@ func releasePolicy(app *App, req SignReq) (h [32]byte, code int, err error) {
 
 // handleCommit: FROST round 1. If policy allows the release, make fresh
 // one-time nonces bound to this exact release and publish their commitments.
-func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyFile, ss *frostSessions, i int) {
+//
+// The request must carry a SIGNED ENVELOPE naming the sender's own validator
+// identity (meshenvelope.go, issue A1).  Before that, the only boundary on this
+// route was the FIPS ACL, so an admitted peer could speak in a round claiming
+// to be a validator it is not.  The envelope is verified BEFORE the policy runs,
+// so an unauthenticated caller never reaches releasePolicy or mints nonces.
+func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyFile, ss *frostSessions, i int, params Params) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "POST only"})
 		return
 	}
+	body, err := readMeshBody(r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error(), "validator": names[i]})
+		return
+	}
+	// AUTHENTICATE FIRST.  This is the whole point of the change: the sender is
+	// bound to a roster identity before anything is signed or stored.
+	env, err := decodeMeshEnvelope(r)
+	if err != nil {
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": names[i]})
+		return
+	}
+	if err := verifyMeshEnvelope(env, "/frost/commit", body, time.Now(), params); err != nil {
+		log.Printf("refuse /frost/commit: %v", err)
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": names[i]})
+		return
+	}
+	// The envelope's participant is now PROVEN to be the sender's own index, so
+	// a peer cannot drive a round under another validator's identity.
 	var req SignReq
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad request"})
 		return
 	}
@@ -606,17 +645,42 @@ func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyF
 
 // handleShare: FROST round 2. Sign only the release agreed in round 1; the
 // nonces are deleted before use so they can never sign twice.
-func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *frostSessions, i int) {
+func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *frostSessions, i int, params Params) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "POST only"})
+		return
+	}
+	body, err := readMeshBody(r)
+	if err != nil {
+		writeJSON(w, 400, map[string]string{"error": err.Error(), "validator": names[i]})
+		return
+	}
+	// AUTHENTICATE BEFORE TAKING THE SESSION.  `ss.take` consumes the session
+	// (and its one-time nonces), so an unauthenticated caller must never reach
+	// it: otherwise any admitted peer could burn another validator's session and
+	// force a fresh round — a cheap denial.  Authenticating first removes that.
+	env, err := decodeMeshEnvelope(r)
+	if err != nil {
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": names[i]})
+		return
+	}
+	if err := verifyMeshEnvelope(env, "/frost/sign", body, time.Now(), params); err != nil {
+		log.Printf("refuse /frost/sign: %v", err)
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": names[i]})
 		return
 	}
 	var req struct {
 		Session        string          `json:"session"`
 		SigningPackage json.RawMessage `json:"signing_package"`
 	}
-	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&req); err != nil {
+	if err := json.Unmarshal(body, &req); err != nil {
 		writeJSON(w, 400, map[string]string{"error": "bad request"})
+		return
+	}
+	// The envelope's session must be the one the body names, or a peer could
+	// authorise one session and spend another.
+	if req.Session == "" || env.Session != req.Session {
+		writeJSON(w, 401, map[string]string{"error": "mesh envelope: session does not match the body", "validator": names[i]})
 		return
 	}
 	sess, ok := ss.take(req.Session)
