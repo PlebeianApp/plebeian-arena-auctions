@@ -415,11 +415,12 @@ func makeClose(id string, endAt, now int64) []byte {
 
 // lateBid marks a bid that lost the race on the ECONOMY alone: the lot was
 // closed, the bidder is the seller, or the delta left the bidder below the
-// position floor. At delivery it has already been verified in full (applyBid
-// runs the escrow before it commits anything), so the chain records it as
-// void and the validators can refund it at once (ADR 0007). At CheckTx the
-// same marker is what the mempool short-circuit returns BEFORE any escrow
-// work, so a refused-at-admission bid may never have had its escrow checked.
+// position floor. applyBid runs the escrow verification before it commits
+// anything, so at delivery the bid has been verified in full: the chain
+// records it as void and the validators can refund it at once (ADR 0007).
+// At CheckTx the marker is no longer a refusal -- the escrow is verified
+// first and a late bid is then ADMITTED, so delivery can record it as a
+// refundable void and the publisher can state the reason (kind 1450).
 type lateBid struct{ reason string }
 
 func (e *lateBid) Error() string { return e.reason }
@@ -870,15 +871,18 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	extends := s.bidExtends(au, now, takesLead)
 	// 1. Is it economically admissible? This is the CHEAP half of the
 	// transition -- pure arithmetic, no cryptography -- and it runs FIRST so a
-	// bid that is late ON ARRIVAL at CheckTx (apply == false) is refused
-	// before a single DLEQ or SIG_ALL is paid for: such a bid can never become
-	// valid (the position floor only rises, a closed lot stays closed, the
-	// seller never changes). A bid that CLEARS the economy is NOT admitted
-	// cheaply, though: it still pays the full escrow verification below, so the
-	// BID branch stays strict and no unverified bid reaches the mempool. At
-	// apply == true the escrow likewise runs BEFORE this bid is written or
-	// marked void -- that crypto/void ordering is load-bearing (a fabricated
-	// escrow must never become a committed void).
+	// bid that is late ON ARRIVAL can be recognised before a single DLEQ or
+	// SIG_ALL is paid for. Such a bid is NOT refused at CheckTx any more: a
+	// mempool refusal is invisible to the client and commits nothing, so the
+	// bidder could never learn why nor get their escrow back. It falls through
+	// to the escrow verification below and, if that clears, apply == false
+	// admits it (returns nil) so delivery can decide: delivery records it as a
+	// refundable void and the publisher states the reason as a kind-1450 fact.
+	// Admission stays strict about the ESCROW, though -- an unverified bid is
+	// refused by name below and never reaches the mempool. At apply == true the
+	// escrow likewise runs BEFORE this bid is written or marked void -- that
+	// crypto/void ordering is load-bearing (a fabricated escrow must never
+	// become a committed void).
 	//
 	// A bid's Amount is a DELTA added to the bidder's POSITION, never a
 	// resulting total (app doctrine: ui/auction/arena/bid-rules.ts:155-165; the
@@ -950,15 +954,14 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	if late != nil && len(au.Voids) >= maxVoids {
 		return errors.New(late.Error() + " (late-bid limit reached for this lot)")
 	}
-	// Mempool short-circuit: at CheckTx a bid that is late ON ARRIVAL is
-	// refused right here, before any DLEQ/SIG_ALL work. A bid that clears the
-	// economy does NOT return here -- it falls through to the escrow block
-	// below, because admission stays strict about unverified bids (CHAIN-STATE
-	// HALF §3.3: admitting them would multiply the crypto across every
-	// validator). Only apply == true reaches the write path that follows.
-	if !apply && late != nil {
-		return late
-	}
+	// A late bid does NOT stop here at CheckTx. The escrow verification below
+	// still gates admission -- a fabricated escrow is refused by name -- but
+	// once it clears, BOTH an economy-clean and an economically-late bid are
+	// admitted (apply == false returns nil): delivery decides the late one
+	// deterministically, records it as a refundable void, and the publisher
+	// states the reason (kind 1450). The old rule refused it in the mempool,
+	// where the refusal is invisible to the client, commits nothing, and leaves
+	// the bidder's escrow locked.
 	// 2. Is it a real, fully locked escrow? If not, refuse it outright. This
 	// runs for every apply == true bid AND for an economy-clean apply == false
 	// bid, and it MUST finish before the void/refuse commit on the write path:
@@ -1025,10 +1028,10 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 		return err
 	}
 	if !apply {
-		// Economy-clean CheckTx bid: the escrow just verified, but nothing may
-		// be written at admission (late is nil here, so this returns nil and
-		// CheckTx admits it for delivery to decide).
-		return late
+		// CheckTx: the escrow just verified and nothing may be written at
+		// admission. Return nil for an economy-clean AND an economically-late
+		// bid alike -- both are admitted for delivery to decide.
+		return nil
 	}
 	// From here the bid has cleared BOTH halves: the economy (step 1) and the
 	// escrow (step 2). Only now may it be recorded -- and only now is `late`
@@ -1172,40 +1175,28 @@ func (a *App) CheckTx(_ context.Context, req *abci.CheckTxRequest) (*abci.CheckT
 			return &abci.CheckTxResponse{Code: 0, Log: "will be decided at delivery: " + err.Error()}, nil
 		}
 	case KindBid:
-		// The BID branch decides the ECONOMY here (R3), and decides it FIRST:
-		// applyBid runs the cheap arithmetic (auction open? seller? position
-		// floor? overflow?) before any cryptography, so a bid that is late on
-		// arrival is refused without paying for a single DLEQ or SIG_ALL. Only
-		// when the economy passes does applyBid then verify the whole escrow
-		// (DLEQ per proof, one shared SIG_ALL lock, the bidder's two pre-signed
-		// outcome templates) -- so an unverified bid is still refused outright;
-		// what changes is what happens to a bid that is verified but LATE.
+		// The BID branch decides the ECONOMY inside applyBid, and decides it
+		// FIRST: the cheap arithmetic (auction open? seller? position floor?
+		// overflow?) runs before any cryptography, and only when the economy
+		// passes does applyBid verify the whole escrow (DLEQ per proof, one
+		// shared SIG_ALL lock, the bidder's two pre-signed outcome templates).
+		// So an unverified bid is still refused outright -- no unverified bid
+		// reaches the mempool.
 		//
-		// A bid that is late NOW can never become valid: the position floor
-		// only rises, a closed lot stays closed, and the seller never changes.
-		// So it is refused at admission and never committed -- no state entry,
-		// no void list entry, no escrow touched.  The reason goes back on the
-		// submit (`/api/tx`), NOT as a later kind-1450: a mempool refusal never
-		// reaches a block, so the chain has no committed height to anchor a
-		// refusal event to (exactly the reasoning the create branch records
-		// above).
+		// A bid that is late ON ARRIVAL is NOT refused here, though: once its
+		// escrow verifies, applyBid returns nil and this admits it for delivery
+		// to decide. A mempool refusal is invisible to the client and commits
+		// nothing, so the bidder could never learn the reason nor get their
+		// escrow back; admitting the bid lets delivery record it as a
+		// refundable void and the publisher state the reason as a kind-1450
+		// fact anchored at that committed height.
 		//
-		// The wall clock and the lot's clock are used (as checkClose does): a
-		// lot whose end has passed cannot be won by a bid the next block will
-		// close first.  This can only make CheckTx STRICTER than delivery, never
-		// looser: minLocktime is monotone in `now`, and a block's time is never
-		// earlier than the wall clock this validator saw.
-		//
-		// `void` still exists and is still what a genuine race produces: a bid
-		// that passed this filter and was overtaken before its block (another
-		// bid took the lead and raised the floor), or a bid only a Byzantine
-		// proposer could have included.  Those are decided at delivery, where
-		// applyBid marks them void and refundable.
+		// `void` is still what a genuine race produces too: a bid that passed
+		// this filter and was overtaken before its block (another bid took the
+		// lead and raised the floor), or a bid only a Byzantine proposer could
+		// have included. Those are decided at delivery, where applyBid marks
+		// them void and refundable.
 		err = a.st.applyBid(ev, time.Now().Unix(), a.st.Height, false, true)
-		var late *lateBid
-		if errors.As(err, &late) {
-			return &abci.CheckTxResponse{Code: 2, Log: late.reason}, nil
-		}
 	}
 	if err != nil {
 		return &abci.CheckTxResponse{Code: 2, Log: err.Error()}, nil
@@ -1261,6 +1252,18 @@ func (a *App) FinalizeBlock(_ context.Context, req *abci.FinalizeBlockRequest) (
 		var late *lateBid
 		if errors.As(err, &late) {
 			s.TxCount++
+			// The bid IS committed -- as a refundable void -- so the Code 0
+			// result and the ledger "void" line stay (ADR 0007: the validators
+			// can refund it at once). The SAME decision is ALSO recorded as a
+			// Rejection so the publisher can state the reason to the client as a
+			// kind-1450 fact: the void entry is the chain-state half, the
+			// refusal fact is the client-facing half, and a relay-only bidder
+			// reads the latter.
+			s.Rejections = append(s.Rejections, Rejection{Height: req.Height, Time: now, Kind: ev.Kind,
+				Pubkey: ev.Pubkey, Event: ev.ID, Reason: late.reason})
+			if len(s.Rejections) > 50 {
+				s.Rejections = s.Rejections[len(s.Rejections)-50:]
+			}
 			res[i] = &abci.ExecTxResult{Code: 0, Log: "void: " + late.reason}
 			lines = append(lines, ledgerLine{Height: req.Height, Time: now, Kind: ev.Kind, Event: ev.ID, Result: "void", Reason: late.reason})
 			continue

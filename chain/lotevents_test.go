@@ -729,11 +729,49 @@ func TestRefusedCreatePublishesKind1450(t *testing.T) {
 	}
 }
 
-// 4. The BID branch stays strict: a bid that clears the economy but carries an
-// escrow proof from an unpinned keyset is still refused by CheckTx with Code 2
-// and the ESCROW reason. applyBid decides the economy first, but a bid it
-// passes is not admitted cheaply -- the escrow is verified before CheckTx
-// admits it.
+// 5b. A bid the chain commits as a VOID also publishes one kind 1450: the
+// chain-state half (the refundable void) and the client-facing half (the
+// refusal fact naming the bid and the verbatim reason) describe the SAME
+// decision, so a relay-only bidder learns why their escrow is being returned.
+func TestRefusalEventForAVoidedBid(t *testing.T) {
+	a, m, id := liveApp(t)
+	alice, bob := newBidder(t), newBidder(t)
+	_, tx1 := m.bidTx(t, a, alice, id, 200, "aa")
+	mustBid(t, a, tx1, 11, tNow+1)
+	ev2, tx2 := m.bidTx(t, a, bob, id, 150, "bb") // below 200+4: void at delivery
+	finalize(t, a, 12, tNow+2, tx2)
+
+	rec := &recordingRelay{}
+	pub := newTestPublisher(t, a, rec, StateCommitEvery, 0, func() int64 { return tNow + 3 })
+	pub.Step(context.Background())
+
+	evs := eventsOfKind(rec, KindRefused)
+	if len(evs) != 1 {
+		t.Fatalf("refusal events = %d, want 1", len(evs))
+	}
+	c, err := ParseRefusedEvent(evs[0], nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if c.EventID != ev2.ID || c.Kind != KindBid {
+		t.Fatalf("refusal names %q/%d, want %q/%d", c.EventID, c.Kind, ev2.ID, KindBid)
+	}
+	if c.Reason != "bid must add at least 204 sats: your position would reach 150, the floor is 204" {
+		t.Fatalf("reason = %q, want the chain's verbatim reason", c.Reason)
+	}
+	if c.Height != 12 || c.BlockHash != testBlockHash(12) {
+		t.Fatalf("anchor = %d/%s, want 12/%s", c.Height, c.BlockHash, testBlockHash(12))
+	}
+	if got := countRecords(pub, "refusal"); got != 1 {
+		t.Fatalf("refusal records = %d, want 1", got)
+	}
+}
+
+// 4. The BID branch stays strict about the ESCROW: a bid carrying a proof from
+// an unpinned keyset is refused by CheckTx with Code 2 and the escrow reason,
+// whether or not it is ALSO economically late. applyBid decides the economy
+// first, but a bid it passes is not admitted cheaply -- the escrow is verified
+// before CheckTx admits it.
 func TestCheckTxStillRefusesAnUnverifiedBid(t *testing.T) {
 	a, _, coord := liveApp(t)
 	au := a.st.Auctions[coord]
@@ -741,13 +779,14 @@ func TestCheckTxStillRefusesAnUnverifiedBid(t *testing.T) {
 	unpinned := []Proof{{ID: "unpinned-keyset", Amount: 1, Secret: "s", C: "c"}}
 
 	// A bid that is BOTH economically late (below the opening price) and
-	// escrow-bad is refused by the economy short-circuit, before any escrow
-	// work: code stays 2, the reason is the economy's.
+	// escrow-bad is no longer refused by the economy: it falls through to the
+	// escrow check and is refused THERE, by name -- admission still never
+	// admits an unverified bid, and the reason is the escrow's.
 	late, _ := json.Marshal(BidContent{Auction: au.ID, Amount: 1, Wallet: alice.wallet, Name: "t", Proofs: unpinned})
 	lateEv := signEventTags(t, alice.sk, KindBid, string(late), tNow, [][]string{{"e", au.RootID}, {"a", au.ID}})
 	lateTx, _ := json.Marshal(lateEv)
-	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: lateTx}); ck.Code != 2 || !strings.Contains(ck.Log, "bid must add at least") {
-		t.Fatalf("a late, unverified bid must be refused for the economy: %d %q", ck.Code, ck.Log)
+	if ck, _ := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: lateTx}); ck.Code != 2 || !strings.Contains(ck.Log, "proof from unpinned keyset") {
+		t.Fatalf("a late, unverified bid must be refused for the escrow: %d %q", ck.Code, ck.Log)
 	}
 
 	// A bid that CLEARS the economy reaches the escrow check and is refused
