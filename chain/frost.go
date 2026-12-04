@@ -176,6 +176,118 @@ type frostKeyFile struct {
 	GroupKey    string          `json:"group_key"`
 }
 
+// groupKeyX returns the x-only form of a group key, so two encodings of the same
+// point compare equal. The parity byte is not part of the identity the chain
+// binds an escrow to, so a 03-prefixed and a 02-prefixed encoding of one point
+// are the SAME group and comparing them as strings would invent a mismatch.
+func groupKeyX(k string) string {
+	k = strings.ToLower(strings.TrimSpace(k))
+	if len(k) == 66 { // compressed: 33 bytes, one of which is the parity byte
+		return k[2:]
+	}
+	return k
+}
+
+// cohortKeyDir is where `arena dkg` writes one directory per cohort.
+func cohortKeyDir(home string) string {
+	return filepath.Join(home, "config", "cohorts")
+}
+
+// shareIsForChain refuses a share that is not for THIS chain.
+//
+// Without this a node can start holding a perfectly valid share for the WRONG
+// group, and it only finds out when its signature is rejected — long after the
+// ceremony it was supposed to complete. The failure then looks like a signing
+// fault rather than a key-selection one.
+func shareIsForChain(fk frostKeyFile, params Params, src string) error {
+	if params.GroupKey == "" || fk.GroupKey == "" {
+		return nil // nothing committed to compare against
+	}
+	if groupKeyX(fk.GroupKey) != groupKeyX(params.GroupKey) {
+		return fmt.Errorf("%s is for group %s but the chain is on %s",
+			src, shortHex(fk.GroupKey), shortHex(params.GroupKey))
+	}
+	return nil
+}
+
+// loadValidatorShare loads this node's FROST share for the chain it is about to
+// serve, choosing the cohort that THIS chain is on.
+//
+// TWO layouts exist and both must work:
+//
+//  1. config/frost_key.json — the single-cohort layout `arena init` writes on one
+//     host. The index is positional (participant == i+1).
+//  2. config/cohorts/<cohort>/frost_key.json — the distributed layout `arena dkg`
+//     writes, one directory per cohort. There is no `participant` field there,
+//     because the index is not a property of the file: it is a property of the
+//     ROSTER, so it is derived from the node's own identity and the committed
+//     Params.
+//
+// The cohort is selected by GROUP KEY, not by directory name. The directory name
+// is an operator's label; the group key is the thing the chain actually binds an
+// escrow to, so it is the only safe basis for the choice. Selecting by name would
+// let a rename silently change which key a node signs with.
+//
+// It returns the share and the path it came from, so startup can say WHERE the
+// key it is about to sign with was found.
+func loadValidatorShare(home string, params Params, myPub string, posIdx int) (frostKeyFile, string, error) {
+	legacy := filepath.Join(home, "config", "frost_key.json")
+	if kb, err := os.ReadFile(legacy); err == nil {
+		var fk frostKeyFile
+		if err := json.Unmarshal(kb, &fk); err != nil {
+			return frostKeyFile{}, "", fmt.Errorf("%s is not valid JSON: %w", legacy, err)
+		}
+		if fk.Participant != posIdx+1 {
+			return frostKeyFile{}, "", fmt.Errorf("%s belongs to another validator (it is participant %d, this node is %d)", legacy, fk.Participant, posIdx+1)
+		}
+		if err := shareIsForChain(fk, params, legacy); err != nil {
+			return frostKeyFile{}, "", err
+		}
+		return fk, legacy, nil
+	}
+
+	dir := cohortKeyDir(home)
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) == 0 {
+		return frostKeyFile{}, "", fmt.Errorf("no FROST share found: neither %s nor any %s/<cohort>/frost_key.json exists (run `arena init` on one host, or `arena dkg` to pair machines)", legacy, dir)
+	}
+
+	// Index from the ROSTER, not from the file or the directory name. The roster
+	// is committed Params, which is the identity root the mesh cannot forge.
+	idx, inRoster := validatorIndexFor(params, myPub)
+
+	var seen []string
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		path := filepath.Join(dir, e.Name(), "frost_key.json")
+		kb, err := os.ReadFile(path)
+		if err != nil {
+			continue // a cohort directory with no key yet is not an error
+		}
+		var fk frostKeyFile
+		if err := json.Unmarshal(kb, &fk); err != nil {
+			return frostKeyFile{}, "", fmt.Errorf("%s is not valid JSON: %w", path, err)
+		}
+		if groupKeyX(fk.GroupKey) != groupKeyX(params.GroupKey) {
+			seen = append(seen, fmt.Sprintf("%s (group %s)", e.Name(), shortHex(fk.GroupKey)))
+			continue
+		}
+		if !inRoster {
+			return frostKeyFile{}, "", fmt.Errorf("cohort %q is the chain's cohort, but this node's identity %s is not in the committed roster — it cannot sign for a set it is not a member of", e.Name(), shortHex(myPub))
+		}
+		fk.Participant = idx
+		return fk, path, nil
+	}
+
+	if len(seen) == 0 {
+		return frostKeyFile{}, "", fmt.Errorf("no cohort under %s holds a FROST key", dir)
+	}
+	return frostKeyFile{}, "", fmt.Errorf("no cohort key matches the chain's group key %s; the cohorts present are: %s",
+		shortHex(params.GroupKey), strings.Join(seen, ", "))
+}
+
 // frostDKG runs the three-round key ceremony for four participants. Each
 // participant's secret packages stay with that participant's step; round-2
 // packages go only to their recipient.

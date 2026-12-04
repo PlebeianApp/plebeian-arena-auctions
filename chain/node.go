@@ -290,19 +290,31 @@ func cmdNode(args []string) {
 	pv := privval.LoadFilePV(c.PrivValidatorKeyFile(), c.PrivValidatorStateFile())
 	nk, err := p2p.LoadOrGenNodeKey(c.NodeKeyFile())
 	check(err)
-	var fk frostKeyFile
-	kb, err := os.ReadFile(filepath.Join(home, "config", "frost_key.json"))
+	// The share is selected by the CHAIN's group key, so the committed params must
+	// be read FIRST: a node holds one share per cohort it belongs to, and only the
+	// committed GroupKey says which cohort this chain is on. Reading it after the
+	// key would leave nothing to select by.
+	gp, err := genesisParams(filepath.Join(home, "config", "genesis.json"))
 	check(err)
-	check(json.Unmarshal(kb, &fk))
-	if fk.Participant != i+1 {
-		log.Fatal("frost_key.json belongs to another validator")
+	// This node's own roster identity, used to derive its participant index in the
+	// distributed layout. Absent on a single-host chain, where the index is
+	// positional, so a missing verdict key is not fatal here.
+	myPub := ""
+	if vk, verr := loadVerdictKey(filepath.Join(home, "config", "verdict_key.json")); verr == nil {
+		myPub = NostrPubkeyHex(vk)
 	}
+	fk, keyPath, err := loadValidatorShare(home, gp, myPub, i)
+	if err != nil {
+		log.Fatalf("%s: %v", names[i], err)
+	}
+	// Say WHERE the key came from and which cohort it belongs to, so "which key is
+	// this node actually signing with" is answerable from the startup log alone
+	// rather than by reading the filesystem and guessing.
+	log.Printf("%s: FROST share %s (participant %d, group %s)", names[i], keyPath, fk.Participant, shortHex(fk.GroupKey))
 	// A node must not run against a mint the chain does not trust (handover
 	// §6.4): the committed Params.MintURL must advertise NUT-10 (P2PK) and
 	// NUT-11 (SIG_ALL).  Fatal, and deliberately not a warning: an untrusted or
 	// downgraded mint silently weakens every escrow this node signs for.
-	gp, err := genesisParams(filepath.Join(home, "config", "genesis.json"))
-	check(err)
 	if err := requireMintCapabilities(context.Background(), gp.MintURL); err != nil {
 		log.Fatalf("%s: %v", names[i], err)
 	}
