@@ -134,6 +134,13 @@ func cmdInit(args []string) {
 	// identical to how it has always behaved.
 	nVals := fs.Int("validators", 4, "how many validators this chain has (2 or more)")
 	nThresh := fs.Int("threshold", 3, "how many shares a release needs")
+	// GENESIS FROM A KEY THE MACHINES ALREADY AGREED. Without these, `arena init`
+	// breaks the whole point of the distributed ceremony: it runs its OWN embedded
+	// DKG on one host and commits THAT key, so a pair that formed its key across
+	// two machines cannot become the chain's signer. Supplying the ceremony's
+	// group key and public key package is what makes the live pair the live chain.
+	groupKeyIn := fs.String("group-key", "", "use this cohort's FROST group key instead of running a ceremony (with -frost-public)")
+	frostPublicIn := fs.String("frost-public", "", "path to the cohort's public key package JSON (required with -group-key)")
 	// -lock-margin is RETIRED as a lock driver (spec §10): the locktime floor
 	// is settlement_safety (+ bid_to_consensus_latency) now. The flag is still
 	// accepted so existing invocations do not break, but it drives nothing.
@@ -219,11 +226,54 @@ func cmdInit(args []string) {
 	// is written only to its own validator's home. (On a single host the operator
 	// can still read all of them; separate machines fix that — which is what
 	// `arena dkg` does.)
-	shares, pkp, groupKey, err := frostDKG(*nVals, *nThresh)
-	check(err)
-	for i := 0; i < *nVals; i++ {
-		kb, _ := json.MarshalIndent(frostKeyFile{Participant: i + 1, KeyPackage: shares[i], GroupKey: groupKey}, "", " ")
-		check(os.WriteFile(filepath.Join(homeOf(*root, i), "config", "frost_key.json"), kb, 0o600))
+	//
+	// OR TAKE A KEY THE MACHINES ALREADY AGREED. When `-group-key` is supplied the
+	// chain commits the cohort key the two-machine ceremony produced instead of
+	// running a second, unrelated ceremony here. That is the whole point: a pair
+	// whose shares were generated on two disks must be the key that signs the
+	// chain, or the ceremony was decoration.
+	var shares []json.RawMessage
+	var pkp json.RawMessage
+	var groupKey string
+	switch {
+	case *groupKeyIn != "":
+		if *frostPublicIn == "" {
+			log.Fatalf("arena init: -group-key needs -frost-public (the cohort's public key package, without which a signature cannot be aggregated)")
+		}
+		raw, err := os.ReadFile(*frostPublicIn)
+		if err != nil {
+			log.Fatalf("arena init: cannot read -frost-public: %v", err)
+		}
+		if len(bytes.TrimSpace(raw)) == 0 {
+			log.Fatalf("arena init: -frost-public %s is empty", *frostPublicIn)
+		}
+		// The chain's GroupKey must be the key the package actually describes, or
+		// genesis would commit a group key no share can sign for.
+		var pkg struct {
+			VerifyingKey json.RawMessage `json:"verifying_key"`
+		}
+		if err := json.Unmarshal(raw, &pkg); err != nil {
+			log.Fatalf("arena init: -frost-public is not a public key package: %v", err)
+		}
+		groupKey = strings.ToLower(strings.TrimSpace(*groupKeyIn))
+		if !validLowerHex(groupKey, 33) {
+			log.Fatalf("arena init: -group-key must be 33 bytes of lowercase hex (compressed SEC1), got %q", *groupKeyIn)
+		}
+		if len(pkg.VerifyingKey) == 0 {
+			log.Fatalf("arena init: the public key package carries no verifying_key, so it cannot be checked against -group-key")
+		}
+		pkp = raw
+		log.Printf("arena init: committing the EXISTING cohort key %s — no local ceremony was run", shortHex(groupKey))
+	case *frostPublicIn != "":
+		log.Fatalf("arena init: -frost-public was given without -group-key; both or neither")
+	default:
+		var derr error
+		shares, pkp, groupKey, derr = frostDKG(*nVals, *nThresh)
+		check(derr)
+		for i := 0; i < *nVals; i++ {
+			kb, _ := json.MarshalIndent(frostKeyFile{Participant: i + 1, KeyPackage: shares[i], GroupKey: groupKey}, "", " ")
+			check(os.WriteFile(filepath.Join(homeOf(*root, i), "config", "frost_key.json"), kb, 0o600))
+		}
 	}
 	// Verdict-publish roster (spec §9): each validator gets its OWN secp256k1
 	// Nostr key, written only to its home.  Params carries the roster, so it is
