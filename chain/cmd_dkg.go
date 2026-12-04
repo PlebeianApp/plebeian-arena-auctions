@@ -170,7 +170,7 @@ func cmdDKG(args []string) {
 	if _, err := svc.Round1(); err != nil {
 		log.Fatalf("dkg: round 1 failed: %v", err)
 	}
-	if err := pushAnnouncement(svc, vk, *id, peersByID); err != nil {
+	if err := pushAnnouncement(svc, vk, *id, peersByID, *deadline); err != nil {
 		log.Fatalf("dkg: pushing our announcement failed: %v", err)
 	}
 
@@ -184,7 +184,7 @@ func cmdDKG(args []string) {
 	if err != nil {
 		log.Fatalf("dkg: round 2 failed: %v", err)
 	}
-	if err := pushRound2(svc, vk, *id, peersByID, outs); err != nil {
+	if err := pushRound2(svc, vk, *id, peersByID, outs, *deadline); err != nil {
 		log.Fatalf("dkg: pushing round-2 packages failed: %v", err)
 	}
 
@@ -271,40 +271,61 @@ func awaitReady(what string, limit time.Duration, ready func() bool) bool {
 	return false
 }
 
+// pushUntilAccepted posts one round message to a peer, retrying until it is
+// accepted or the deadline passes.
+//
+// WHY A RETRY. Each side binds its listener and pushes in the same breath, so
+// across a real network the first push can arrive before the peer's listener is
+// up — or before the mesh has learned that the port is open — and is refused.
+// On loopback that race is always won, which is why it only shows up on two
+// machines. A refused push is retried rather than fatal: a ceremony that dies on
+// a sub-second startup race is not "rehearsed", it is lucky.
+func pushUntilAccepted(what, url, path string, sk *btcec.PrivateKey, id int, body map[string]any, deadline time.Duration) error {
+	until := time.Now().Add(deadline)
+	var last error
+	for {
+		code, err := sendMeshRequest(dkgClient, url, path, sk, id, "", body, nil, time.Now())
+		if err == nil && code == 200 {
+			return nil
+		}
+		if err != nil {
+			last = err
+		} else {
+			last = fmt.Errorf("refused (HTTP %d)", code)
+		}
+		if !time.Now().Before(until) {
+			return fmt.Errorf("%s not accepted within %s: %w", what, deadline, last)
+		}
+		time.Sleep(500 * time.Millisecond)
+	}
+}
+
 // pushAnnouncement sends our round-1 announcement to every peer, each request
 // signed by us under our own participant id.
-func pushAnnouncement(svc *dkgService, sk *btcec.PrivateKey, id int, peers map[int]dkgPeer) error {
+func pushAnnouncement(svc *dkgService, sk *btcec.PrivateKey, id int, peers map[int]dkgPeer, deadline time.Duration) error {
 	ann, err := svc.Announcement()
 	if err != nil {
 		return err
 	}
 	body := map[string]any{"from": id, "ann": ann}
 	for pid, p := range peers {
-		code, err := sendMeshRequest(dkgClient, "http://"+p.addr+"/dkg/round1/accept", "/dkg/round1/accept", sk, id, "", body, nil, time.Now())
-		if err != nil {
+		if err := pushUntilAccepted("announcement", "http://"+p.addr+"/dkg/round1/accept", "/dkg/round1/accept", sk, id, body, deadline); err != nil {
 			return fmt.Errorf("peer %d at %s: %w", pid, p.addr, err)
-		}
-		if code != 200 {
-			return fmt.Errorf("peer %d at %s refused our announcement: HTTP %d", pid, p.addr, code)
 		}
 	}
 	return nil
 }
 
 // pushRound2 sends each peer the package ADDRESSED TO IT.
-func pushRound2(svc *dkgService, sk *btcec.PrivateKey, id int, peers map[int]dkgPeer, outs map[int]json.RawMessage) error {
+func pushRound2(svc *dkgService, sk *btcec.PrivateKey, id int, peers map[int]dkgPeer, outs map[int]json.RawMessage, deadline time.Duration) error {
 	for to, pkg := range outs {
 		p, ok := peers[to]
 		if !ok {
 			return fmt.Errorf("round 2 produced a package for %d, which is not a known peer", to)
 		}
 		body := map[string]any{"from": id, "package": pkg}
-		code, err := sendMeshRequest(dkgClient, "http://"+p.addr+"/dkg/round2/accept", "/dkg/round2/accept", sk, id, "", body, nil, time.Now())
-		if err != nil {
+		if err := pushUntilAccepted("round-2 package", "http://"+p.addr+"/dkg/round2/accept", "/dkg/round2/accept", sk, id, body, deadline); err != nil {
 			return fmt.Errorf("peer %d at %s: %w", to, p.addr, err)
-		}
-		if code != 200 {
-			return fmt.Errorf("peer %d at %s refused our round-2 package: HTTP %d", to, p.addr, code)
 		}
 	}
 	return nil
