@@ -116,15 +116,15 @@ func TestPushPolicySignsCommittedTemplate(t *testing.T) {
 
 func TestPickSignersMajority(t *testing.T) {
 	c := func(msg string) frostCommit { return frostCommit{Message: msg} }
-	got, msg := pickSigners([]frostCommit{c("m"), c("x"), c("m"), c("m")})
+	got, msg := pickSigners([]frostCommit{c("m"), c("x"), c("m"), c("m")}, 3)
 	if msg != "m" || len(got) != 3 {
 		t.Fatalf("majority: %q %d", msg, len(got))
 	}
-	if _, msg := pickSigners([]frostCommit{c("m"), c("m"), c("x"), c("y")}); msg != "" {
+	if _, msg := pickSigners([]frostCommit{c("m"), c("m"), c("x"), c("y")}, 3); msg != "" {
 		t.Fatal("no three agree: nothing to sign")
 	}
 	e := frostCommit{Message: "m", Error: "down"}
-	if got, msg := pickSigners([]frostCommit{e, c("m"), c("m"), c("m")}); msg != "m" || len(got) != 3 {
+	if got, msg := pickSigners([]frostCommit{e, c("m"), c("m"), c("m")}, 3); msg != "m" || len(got) != 3 {
 		t.Fatal("a refusing validator is skipped")
 	}
 }

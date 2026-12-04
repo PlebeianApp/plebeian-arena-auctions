@@ -98,7 +98,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 				w.Header().Set("ETag", tag)
 				w.Header().Set("Cache-Control", "no-cache")
 			}
-			w.Header().Set("X-Served-By", names[i])
+			w.Header().Set("X-Served-By", validatorLabel(i))
 			if resp.StatusCode == http.StatusNotModified {
 				w.WriteHeader(http.StatusNotModified)
 				return
@@ -149,7 +149,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				m := map[string]any{"name": names[i], "index": i + 1, "up": false, "process": d.sup.running(i)}
+				m := map[string]any{"name": validatorLabel(i), "index": i + 1, "up": false, "process": d.sup.running(i)}
 				if d.sup.running(i) {
 					resp, err := client.Get(validatorURL(d.meshHost, i) + "/status")
 					if err == nil {
@@ -178,7 +178,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
-				m := map[string]any{"name": names[i], "index": i + 1, "up": false}
+				m := map[string]any{"name": validatorLabel(i), "index": i + 1, "up": false}
 				if d.sup.running(i) {
 					resp, err := client.Get(validatorURL(d.meshHost, i) + "/status")
 					if err == nil {
@@ -233,7 +233,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 		validators := make([]validatorRPC, 0, 4)
 		for i := range 4 {
 			if d.sup.running(i) {
-				validators = append(validators, validatorRPC{Name: names[i], URL: "http://" + net.JoinHostPort(d.meshHost, fmt.Sprint(rpcPort(i)))})
+				validators = append(validators, validatorRPC{Name: validatorLabel(i), URL: "http://" + net.JoinHostPort(d.meshHost, fmt.Sprint(rpcPort(i)))})
 			}
 		}
 		// Keep a nil publisher a nil interface, so submitTx skips the relay

@@ -28,7 +28,14 @@ import (
 	"github.com/btcsuite/btcd/btcec/v2"
 )
 
-const frostMax, frostMin = 4, 3
+// A set's size and quorum are COMMITTED DATA on the chain (Params.Validators and
+// Params.Threshold), not properties of this binary. These two remain only as the
+// legacy fallback for a genesis that predates the roster, and as the default a
+// single-host `arena init` uses.
+const (
+	frostLegacyMax = 4
+	frostLegacyMin = 3
+)
 
 func frostBin() string {
 	if b := os.Getenv("ARENA_FROST"); b != "" {
@@ -291,16 +298,16 @@ func loadValidatorShare(home string, params Params, myPub string, posIdx int) (f
 // frostDKG runs the three-round key ceremony for four participants. Each
 // participant's secret packages stay with that participant's step; round-2
 // packages go only to their recipient.
-func frostDKG() (keys []json.RawMessage, pkp json.RawMessage, groupKey string, err error) {
+func frostDKG(n, min int) (keys []json.RawMessage, pkp json.RawMessage, groupKey string, err error) {
 	type r1out struct {
 		Secret  json.RawMessage `json:"secret"`
 		Package json.RawMessage `json:"package"`
 	}
-	secrets1 := make([]json.RawMessage, frostMax)
+	secrets1 := make([]json.RawMessage, n)
 	round1 := map[string]json.RawMessage{}
-	for i := 1; i <= frostMax; i++ {
+	for i := 1; i <= n; i++ {
 		var o r1out
-		if err = frostCall("dkg1", map[string]int{"id": i, "max": frostMax, "min": frostMin}, &o); err != nil {
+		if err = frostCall("dkg1", map[string]int{"id": i, "max": n, "min": min}, &o); err != nil {
 			return
 		}
 		secrets1[i-1], round1[strconv.Itoa(i)] = o.Secret, o.Package
@@ -314,12 +321,12 @@ func frostDKG() (keys []json.RawMessage, pkp json.RawMessage, groupKey string, e
 		}
 		return out
 	}
-	secrets2 := make([]json.RawMessage, frostMax)
-	inbox := make([]map[string]json.RawMessage, frostMax)
+	secrets2 := make([]json.RawMessage, n)
+	inbox := make([]map[string]json.RawMessage, n)
 	for i := range inbox {
 		inbox[i] = map[string]json.RawMessage{}
 	}
-	for i := 1; i <= frostMax; i++ {
+	for i := 1; i <= n; i++ {
 		var o struct {
 			Secret json.RawMessage            `json:"secret"`
 			Round2 map[string]json.RawMessage `json:"round2"`
@@ -329,15 +336,17 @@ func frostDKG() (keys []json.RawMessage, pkp json.RawMessage, groupKey string, e
 		}
 		secrets2[i-1] = o.Secret
 		for to, p := range o.Round2 {
-			n, _ := strconv.Atoi(to)
-			if n < 1 || n > frostMax || n == i {
+			// `recip`, NOT `n`: the outer n is this ceremony's set size, and
+			// shadowing it here would compare a recipient against itself.
+			recip, _ := strconv.Atoi(to)
+			if recip < 1 || recip > n || recip == i {
 				return nil, nil, "", errors.New("dkg: bad recipient")
 			}
-			inbox[n-1][strconv.Itoa(i)] = p
+			inbox[recip-1][strconv.Itoa(i)] = p
 		}
 	}
-	keys = make([]json.RawMessage, frostMax)
-	for i := 1; i <= frostMax; i++ {
+	keys = make([]json.RawMessage, n)
+	for i := 1; i <= n; i++ {
 		var o struct {
 			KeyPackage json.RawMessage `json:"key_package"`
 			PKP        json.RawMessage `json:"public_key_package"`
@@ -484,6 +493,13 @@ func (rc *releaseCoordinator) Release(req SignReq) (int, releaseResult) {
 func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) {
 	res := releaseResult{GroupKey: rc.groupKey, Cosigners: []string{}, Refusals: []map[string]string{}}
 	exclude := map[int]bool{}
+	// How many validators may be dropped and still reach the quorum. Derived, so
+	// a larger set tolerates proportionally more refusals instead of being capped
+	// by a number the binary was built with.
+	maxRetries := rc.groupMax()
+	if m, err := rc.groupMin(); err == nil {
+		maxRetries = rc.groupMax() - m
+	}
 	var code int
 	for attempt := 0; attempt < 2; attempt++ {
 		var failed []int
@@ -494,7 +510,7 @@ func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) 
 		for _, f := range failed {
 			exclude[f] = true
 		}
-		if len(exclude) > frostMax-frostMin {
+		if len(exclude) > maxRetries {
 			break
 		}
 		res.Cosigners, res.Error = []string{}, ""
@@ -511,9 +527,11 @@ type frostCommit struct {
 	Error       string          `json:"error"`
 }
 
-// pickSigners groups the commitments by message and returns the first three
-// that share the message at least three validators agreed on.
-func pickSigners(commits []frostCommit) ([]frostCommit, string) {
+// pickSigners returns the first `min` commitments that all carry the same release
+// message, where at least `min` validators produced that message. `min` is the
+// chain's declared quorum, passed in rather than read from a constant, so the same
+// code serves a 2-of-2 and a 7-of-9.
+func pickSigners(commits []frostCommit, min int) ([]frostCommit, string) {
 	count := map[string]int{}
 	for _, c := range commits {
 		if c.Error == "" {
@@ -522,7 +540,7 @@ func pickSigners(commits []frostCommit) ([]frostCommit, string) {
 	}
 	var msg string
 	for m, n := range count {
-		if n >= frostMin {
+		if n >= min {
 			msg = m
 		}
 	}
@@ -531,7 +549,7 @@ func pickSigners(commits []frostCommit) ([]frostCommit, string) {
 	}
 	var chosen []frostCommit
 	for _, c := range commits {
-		if c.Error == "" && c.Message == msg && len(chosen) < frostMin {
+		if c.Error == "" && c.Message == msg && len(chosen) < min {
 			chosen = append(chosen, c)
 		}
 	}
@@ -557,20 +575,76 @@ func (rc *releaseCoordinator) postSigned(i int, path string, body any, out any, 
 	return sendMeshRequest(cl, "http://"+rc.peers[i]+path, path, rc.sk, rc.id, session, body, out, time.Now())
 }
 
+// validatorNames produces the roster's display names for a set of ANY size. The
+// committed Params carries these, so a chain's roster is self-describing rather
+// than relying on a four-element table compiled into the binary.
+func validatorNames(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf("Validator %d", i+1)
+	}
+	return out
+}
+
+// validatorLabel names a participant for a human reading a refusal. The roster
+// carries names for chains that have them; the fallback is by index, so a set of
+// any size still produces a readable message instead of indexing off the end of a
+// four-element table.
+func validatorLabel(i int) string {
+	if i >= 0 && i < len(names) {
+		return names[i]
+	}
+	return fmt.Sprintf("Validator %d", i+1)
+}
+
+// groupMax is how many validators THIS chain declares. It is read from the
+// committed roster, never compiled in: a set has to be extensible past four, and
+// any count baked into the binary would cap it at whatever the binary was built
+// for.
+func (rc *releaseCoordinator) groupMax() int {
+	if n := len(rc.params.Validators); n > 0 {
+		return n
+	}
+	return frostLegacyMax
+}
+
+// groupMin is the quorum the chain declares.
+//
+// It REFUSES rather than guessing when the chain declares none. A quorum is the
+// one number that decides how many validators have to collude, so inventing a
+// default here would silently weaken every escrow the node signs for — the exact
+// failure this constant existed to prevent, arriving by a different door.
+func (rc *releaseCoordinator) groupMin() (int, error) {
+	m := rc.params.Threshold
+	if m <= 0 {
+		return 0, fmt.Errorf("the chain declares no threshold, so this node cannot know how many shares a release needs (roster of %d)", rc.groupMax())
+	}
+	if m > rc.groupMax() {
+		return 0, fmt.Errorf("the chain declares threshold %d for a roster of only %d", m, rc.groupMax())
+	}
+	return m, nil
+}
+
 // round is one commit + sign round. failed lists validators (0-based) whose
 // round-2 share failed, so the caller can retry without them.
 func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, res *releaseResult) (int, []int) {
-	commits := make([]frostCommit, frostMax)
+	n := rc.groupMax()
+	thresh, err := rc.groupMin()
+	if err != nil {
+		res.Error = err.Error()
+		return 409, nil
+	}
+	commits := make([]frostCommit, n)
 	var wg sync.WaitGroup
-	for i := 0; i < frostMax; i++ {
+	for i := 0; i < n; i++ {
 		if exclude[i] {
-			commits[i] = frostCommit{Validator: names[i], Error: "left out after a failed share"}
+			commits[i] = frostCommit{Validator: validatorLabel(i), Error: "left out after a failed share"}
 			continue
 		}
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			c := frostCommit{Validator: names[i]}
+			c := frostCommit{Validator: validatorLabel(i)}
 			code, err := rc.postSigned(i, "/frost/commit", req, &c, "")
 			if err != nil {
 				c.Error = "offline"
@@ -592,18 +666,18 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 			reasons = append(reasons, c.Validator+": "+c.Error)
 		}
 	}
-	chosen, msg := pickSigners(commits)
-	if len(chosen) < frostMin {
-		n := 0
+	chosen, msg := pickSigners(commits, thresh)
+	if len(chosen) < thresh {
+		nok := 0
 		for _, c := range commits {
 			if c.Error == "" {
-				n++
+				nok++
 			}
 		}
-		if n >= frostMin {
+		if nok >= thresh {
 			reasons = append(reasons, "validators computed different release messages")
 		}
-		res.Error = fmt.Sprintf("only %d of 4 validators agreed: %s", len(chosen), strings.Join(reasons, "; "))
+		res.Error = fmt.Sprintf("only %d of %d validators agreed: %s", len(chosen), n, strings.Join(reasons, "; "))
 		return 409, nil
 	}
 	cm := map[string]json.RawMessage{}
