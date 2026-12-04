@@ -1,0 +1,329 @@
+package main
+
+// `arena dkg` — run ONE participant's side of a distributed key ceremony.
+//
+// SYMMETRIC BY DESIGN. There is no coordinator role: every node runs this same
+// command, pushes its own announcement, polls until it has everyone's, pushes
+// its round-2 packages, polls again, and then computes its own final key and
+// prints a signed receipt. Nothing decides the outcome except the receipts,
+// which is the whole point — a coordinator would be one more party to trust.
+//
+// HOW TO USE IT (one command per machine, identical except -id and -peers):
+//
+//	arena dkg -root <dir> -id 1 -cohort pair-1 -max 2 -min 2 \
+//	  -peer 2:<npub>:<host:port> -peer 1:<npub>:<host:port> \
+//	  -port 7201
+//
+// `-peer` carries three things in one flag — the participant id, its roster
+// npub (which the envelope is verified against), and where to reach it — because
+// a ceremony missing any one of them cannot admit the peer anyway.
+//
+// WHAT IT WRITES. Only this participant's own key package, to `-out` (default
+// `config/cohorts/<cohort>/frost_key.json` under -root's v<id>). It never writes
+// another participant's material, and nothing it prints contains a secret.
+//
+// WHAT IT PRINTS. A one-line receipt summary and the receipt JSON, so an
+// operator can compare the two machines by eye: the GROUP KEY and SPEC HASH must
+// be identical on both, and a mismatch means the ceremony did not complete.
+
+import (
+	"encoding/json"
+	"flag"
+	"fmt"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/btcsuite/btcd/btcec/v2"
+)
+
+// dkgPeer is one declared peer: who it is, and where it is.
+type dkgPeer struct {
+	id   int
+	npub string
+	addr string // host:port of its dkg listener
+}
+
+// parsePeerFlag reads "id:npub:host:port". The npub contains no colon, and the
+// address holds exactly one, so the split is unambiguous.
+func parsePeerFlag(s string) (dkgPeer, error) {
+	parts := strings.SplitN(s, ":", 3)
+	if len(parts) != 3 {
+		return dkgPeer{}, fmt.Errorf("-peer must be id:npub:host:port, got %q", s)
+	}
+	id, err := strconv.Atoi(parts[0])
+	if err != nil || id < 1 {
+		return dkgPeer{}, fmt.Errorf("-peer id %q is not a positive integer", parts[0])
+	}
+	npub := strings.ToLower(parts[1])
+	if !validLowerHex(npub, 32) {
+		return dkgPeer{}, fmt.Errorf("-peer npub for id %d must be 32 bytes of lowercase hex, got %q", id, parts[1])
+	}
+	addr := parts[2]
+	if _, _, err := net.SplitHostPort(addr); err != nil {
+		return dkgPeer{}, fmt.Errorf("-peer address for id %d is not host:port: %q", id, addr)
+	}
+	return dkgPeer{id: id, npub: npub, addr: addr}, nil
+}
+
+func cmdDKG(args []string) {
+	fs := flag.NewFlagSet("dkg", flag.ExitOnError)
+	root := fs.String("root", "run/chain", "chain root dir (holds v<id>/config/verdict_key.json)")
+	id := fs.Int("id", 1, "this participant's id in the ceremony (1-based, dense)")
+	cohort := fs.String("cohort", "", "cohort id this ceremony produces a key for (required)")
+	max := fs.Int("max", 2, "declared set size")
+	min := fs.Int("min", 2, "declared threshold")
+	port := fs.Int("port", 7201, "port this node's dkg listener binds")
+	meshHost := fs.String("mesh-host", "127.0.0.1", "address the listener binds (the FIPS address on a deployed node)")
+	out := fs.String("out", "", "where to write this participant's key package")
+	deadline := fs.Duration("deadline", 3*time.Minute, "how long to wait for peers before giving up")
+	wait := fs.Bool("serve-only", false, "serve the endpoint and wait; do not run the ceremony (for a manual drive)")
+	var peers multiFlag
+	fs.Var(&peers, "peer", "a declared peer as id:npub:host:port (repeatable; include yourself for the roster)")
+	fs.Parse(args)
+
+	if *cohort == "" {
+		log.Fatal("dkg: -cohort is required: it binds the receipt to the set it is for")
+	}
+
+	// ---- the declaration. Every participant states it INDEPENDENTLY, from its
+	// own configuration. This is the value the whole ceremony is bound to, so it
+	// is built here and never taken from a peer's message.
+	spec := dkgSpec{Max: *max, Min: *min, Members: denseIDs(*max)}
+	if err := spec.check(); err != nil {
+		log.Fatalf("dkg: %v", err)
+	}
+
+	// ---- who we are: the roster npub is this node's verdict key, which is also
+	// what signs the envelope and the receipt.
+	home := homeOf(*root, *id-1)
+	vk, err := loadVerdictKey(filepath.Join(home, "config", "verdict_key.json"))
+	if err != nil {
+		log.Fatalf("dkg: this node has no verdict key at %s: %v", filepath.Join(home, "config"), err)
+	}
+	me := NostrPubkeyHex(vk)
+
+	// ---- the roster: every declared peer plus ourselves, so the envelope check
+	// can resolve each caller's participant index.
+	params := Params{}
+	peersByID := map[int]dkgPeer{}
+	for _, raw := range peers {
+		p, err := parsePeerFlag(raw)
+		if err != nil {
+			log.Fatalf("dkg: %v", err)
+		}
+		if p.id == *id {
+			continue // ourselves
+		}
+		if !containsID(spec.Members, p.id) {
+			log.Fatalf("dkg: -peer %d is not a declared member of a %d-member set", p.id, spec.Max)
+		}
+		if _, dup := peersByID[p.id]; dup {
+			log.Fatalf("dkg: -peer %d given twice", p.id)
+		}
+		peersByID[p.id] = p
+	}
+	if len(peersByID) != spec.Max-1 {
+		log.Fatalf("dkg: a %d-member set needs %d peers, got %d", spec.Max, spec.Max-1, len(peersByID))
+	}
+	params.Validators = append(params.Validators,
+		ValidatorKey{Pubkey: me, Name: fmt.Sprintf("v%d", *id), Index: *id})
+	for pid, p := range peersByID {
+		params.Validators = append(params.Validators,
+			ValidatorKey{Pubkey: p.npub, Name: fmt.Sprintf("v%d", pid), Index: pid})
+	}
+
+	svc, err := newDKGService(spec, *id, vk, frostCall)
+	if err != nil {
+		log.Fatalf("dkg: %v", err)
+	}
+
+	mux := http.NewServeMux()
+	dkgServe(mux, svc, func() Params { return params })
+	addr := net.JoinHostPort(*meshHost, strconv.Itoa(*port))
+	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	ln, err := net.Listen("tcp", addr)
+	if err != nil {
+		log.Fatalf("dkg: cannot bind %s: %v", addr, err)
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
+			log.Printf("dkg listener stopped: %v", err)
+		}
+	}()
+	log.Printf("dkg: participant %d of %d (threshold %d), cohort %q", *id, spec.Max, spec.Min, *cohort)
+	log.Printf("dkg: listener on %s; spec hash %s", addr, shortHash(spec.Hash()))
+	log.Printf("dkg: roster: %s", rosterLine(me, peersByID))
+
+	if *wait {
+		log.Printf("dkg: -serve-only: serving until interrupted")
+		select {} // wait for a signal; the driver is external
+	}
+
+	// ---- ROUND 1. Run locally, then push our announcement to every peer.
+	if _, err := svc.Round1(); err != nil {
+		log.Fatalf("dkg: round 1 failed: %v", err)
+	}
+	if err := pushAnnouncement(svc, vk, *id, peersByID); err != nil {
+		log.Fatalf("dkg: pushing our announcement failed: %v", err)
+	}
+
+	// ---- wait for the full set, rather than sleeping and hoping.
+	if !awaitReady("round-1 announcements", *deadline, svc.Round1Ready) {
+		log.Fatalf("dkg: timed out after %s waiting for every member's announcement — another node is not running, or the mesh is not admitting it", *deadline)
+	}
+
+	// ---- ROUND 2. Compute the packages addressed to each peer and push them.
+	outs, err := svc.Round2Push()
+	if err != nil {
+		log.Fatalf("dkg: round 2 failed: %v", err)
+	}
+	if err := pushRound2(svc, vk, *id, peersByID, outs); err != nil {
+		log.Fatalf("dkg: pushing round-2 packages failed: %v", err)
+	}
+
+	if !awaitReady("round-2 packages", *deadline, svc.InboxReady) {
+		log.Fatalf("dkg: timed out after %s waiting for every peer's round-2 package", *deadline)
+	}
+
+	// ---- FINAL. This yields only OUR key, and a signed statement of it.
+	f, receipt, err := svc.FinalFromInbox(*cohort)
+	if err != nil {
+		log.Fatalf("dkg: the final round failed: %v", err)
+	}
+
+	// ---- persist, for us only. The WHOLE final record is written, not just the
+	// key package: a signing round needs the public key package to aggregate, so
+	// a file holding only key_package would be unusable the moment it is needed.
+	wf := struct {
+		Cohort    string          `json:"cohort"`
+		GroupKey  string          `json:"group_key"`
+		KeyPkg    json.RawMessage `json:"key_package"`
+		PublicPkg json.RawMessage `json:"public_key_package"`
+	}{Cohort: *cohort, GroupKey: f.GroupKey, KeyPkg: f.KeyPackage, PublicPkg: f.PublicKeyP}
+	blob, err := json.Marshal(wf)
+	if err != nil {
+		log.Fatalf("dkg: cannot encode this participant's key record: %v", err)
+	}
+
+	dest := *out
+	if dest == "" {
+		dest = filepath.Join(home, "config", "cohorts", *cohort, "frost_key.json")
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
+		log.Fatalf("dkg: cannot create %s: %v", filepath.Dir(dest), err)
+	}
+	if err := os.WriteFile(dest, blob, 0o600); err != nil {
+		log.Fatalf("dkg: cannot write %s: %v", dest, err)
+	}
+
+	// ---- THE RECEIPT: what the other machine must agree with.
+	rb, _ := json.Marshal(receipt)
+	fmt.Println()
+	fmt.Println("=== DKG RECEIPT — compare this line on BOTH machines ===")
+	fmt.Printf("  participant : %d of %d (threshold %d)\n", *id, spec.Max, spec.Min)
+	fmt.Printf("  cohort      : %s\n", *cohort)
+	fmt.Printf("  spec hash   : %s\n", receipt.SpecHash)
+	fmt.Printf("  transcript  : %s\n", receipt.Transcript)
+	fmt.Printf("  GROUP KEY   : %s\n", receipt.GroupKey)
+	fmt.Printf("  key written : %s\n", dest)
+	fmt.Printf("  receipt     : %s\n", rb)
+	fmt.Println()
+	fmt.Println("The GROUP KEY and SPEC HASH must be IDENTICAL on every machine.")
+	fmt.Println("If they differ, the ceremony did NOT complete.")
+}
+
+// denseIDs returns 1..n, the dense id space the signing tool requires
+// (frost/src/main.rs num_of scans 1..=max).
+func denseIDs(n int) []int {
+	out := make([]int, 0, n)
+	for i := 1; i <= n; i++ {
+		out = append(out, i)
+	}
+	return out
+}
+
+func rosterLine(me string, peers map[int]dkgPeer) string {
+	parts := []string{fmt.Sprintf("%s=self", shortHash(me))}
+	for _, p := range peers {
+		parts = append(parts, fmt.Sprintf("%s=peer%d@%s", shortHash(p.npub), p.id, p.addr))
+	}
+	return strings.Join(parts, " ")
+}
+
+// awaitReady polls a readiness predicate, so a slow peer is waited for rather
+// than raced. A sleep long enough to be safe would be a guess; a poll is a fact.
+func awaitReady(what string, limit time.Duration, ready func() bool) bool {
+	deadline := time.Now().Add(limit)
+	for time.Now().Before(deadline) {
+		if ready() {
+			log.Printf("dkg: %s complete", what)
+			return true
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	return false
+}
+
+// pushAnnouncement sends our round-1 announcement to every peer, each request
+// signed by us under our own participant id.
+func pushAnnouncement(svc *dkgService, sk *btcec.PrivateKey, id int, peers map[int]dkgPeer) error {
+	ann, err := svc.Announcement()
+	if err != nil {
+		return err
+	}
+	body := map[string]any{"from": id, "ann": ann}
+	for pid, p := range peers {
+		code, err := sendMeshRequest(dkgClient, "http://"+p.addr+"/dkg/round1/accept", "/dkg/round1/accept", sk, id, "", body, nil, time.Now())
+		if err != nil {
+			return fmt.Errorf("peer %d at %s: %w", pid, p.addr, err)
+		}
+		if code != 200 {
+			return fmt.Errorf("peer %d at %s refused our announcement: HTTP %d", pid, p.addr, code)
+		}
+	}
+	return nil
+}
+
+// pushRound2 sends each peer the package ADDRESSED TO IT.
+func pushRound2(svc *dkgService, sk *btcec.PrivateKey, id int, peers map[int]dkgPeer, outs map[int]json.RawMessage) error {
+	for to, pkg := range outs {
+		p, ok := peers[to]
+		if !ok {
+			return fmt.Errorf("round 2 produced a package for %d, which is not a known peer", to)
+		}
+		body := map[string]any{"from": id, "package": pkg}
+		code, err := sendMeshRequest(dkgClient, "http://"+p.addr+"/dkg/round2/accept", "/dkg/round2/accept", sk, id, "", body, nil, time.Now())
+		if err != nil {
+			return fmt.Errorf("peer %d at %s: %w", to, p.addr, err)
+		}
+		if code != 200 {
+			return fmt.Errorf("peer %d at %s refused our round-2 package: HTTP %d", to, p.addr, code)
+		}
+	}
+	return nil
+}
+
+// dkgClient is the HTTP client for ceremony calls. The deadline is per-REQUEST
+// (a whole ceremony can legitimately take minutes), and redirects are refused
+// so a peer cannot point this node at another address.
+var dkgClient = &http.Client{
+	Timeout: 20 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	},
+}
+
+// multiFlag collects a repeatable string flag.
+type multiFlag []string
+
+func (m *multiFlag) String() string { return strings.Join(*m, ",") }
+func (m *multiFlag) Set(v string) error {
+	*m = append(*m, v)
+	return nil
+}

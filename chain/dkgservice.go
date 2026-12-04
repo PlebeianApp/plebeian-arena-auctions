@@ -74,6 +74,9 @@ type dkgService struct {
 	// the later rounds can re-verify the same declaration. It never contains a
 	// secret: dkgAnnounce carries a package only.
 	round1 map[int]dkgAnnounce
+	// inbox holds the round-2 packages ADDRESSED TO this participant, keyed by
+	// sender. It is what the final round consumes.
+	inbox  map[int]json.RawMessage
 	opened time.Time
 	done   bool
 
@@ -105,11 +108,108 @@ func newDKGService(spec dkgSpec, id int, sk *btcec.PrivateKey, call func(string,
 		spec:   spec,
 		part:   part,
 		round1: map[int]dkgAnnounce{},
+		inbox:  map[int]json.RawMessage{},
 		sk:     sk,
 		pub:    NostrPubkeyHex(sk),
 		call:   call,
 		now:    time.Now,
 	}, nil
+}
+
+// acceptRound2 records a round-2 package ADDRESSED TO this participant.
+//
+// The package is verified for shape only here — its cryptographic validity is
+// checked by the tool in the final round, which is the only place that can. What
+// matters at this boundary is that it came from a declared peer (proven by the
+// envelope at the HTTP layer) and that it is not a duplicate that could shift
+// the effective set.
+func (s *dkgService) acceptRound2(from int, pkg json.RawMessage) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.done {
+		return errors.New("dkg: this ceremony has already completed")
+	}
+	if s.expired() {
+		return errors.New("dkg: the ceremony expired; restart it")
+	}
+	if from == s.id {
+		return errors.New("dkg: a peer cannot deliver this participant's own package")
+	}
+	if !containsID(s.spec.Members, from) {
+		return fmt.Errorf("dkg: participant %d is not a declared member", from)
+	}
+	if len(pkg) == 0 {
+		return fmt.Errorf("dkg: round-2 package from %d is empty", from)
+	}
+	if prev, ok := s.inbox[from]; ok && string(prev) != string(pkg) {
+		return fmt.Errorf("dkg: participant %d sent two different round-2 packages", from)
+	}
+	s.inbox[from] = pkg
+	return nil
+}
+
+// Round1Ready reports whether every declared member's announcement is in, so a
+// driver can poll rather than guess at a sleep.
+func (s *dkgService) Round1Ready() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.round1) != s.spec.Max {
+		return false
+	}
+	for _, id := range s.spec.Members {
+		if _, ok := s.round1[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// InboxReady reports whether every declared peer's round-2 package is in.
+func (s *dkgService) InboxReady() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.inbox) != s.spec.Max-1 {
+		return false
+	}
+	for _, id := range s.spec.Members {
+		if id == s.id {
+			continue
+		}
+		if _, ok := s.inbox[id]; !ok {
+			return false
+		}
+	}
+	return true
+}
+
+// Announcement returns this participant's own round-1 announcement, for pushing
+// to peers.
+func (s *dkgService) Announcement() (dkgAnnounce, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	ann, ok := s.round1[s.id]
+	if !ok {
+		return dkgAnnounce{}, errors.New("dkg: round 1 has not run")
+	}
+	return ann, nil
+}
+
+// Round2Push runs round 2 and returns the packages keyed by RECIPIENT, for the
+// driver to push. Same computation as Round2, named for the push model.
+func (s *dkgService) Round2Push() (map[int]json.RawMessage, error) {
+	return s.Round2()
+}
+
+// FinalFromInbox runs the final round from the collected inbox. It is the
+// symmetric entry point: every node reaches it the same way, with no leader.
+func (s *dkgService) FinalFromInbox(cohort string) (dkgFinal, dkgReceipt, error) {
+	s.mu.Lock()
+	cp := make(map[int]json.RawMessage, len(s.inbox))
+	for k, v := range s.inbox {
+		cp[k] = v
+	}
+	s.mu.Unlock()
+	return s.Final(cp, cohort)
 }
 
 // expired reports whether the ceremony has outlived dkgRoundTTL, so half-kept
@@ -317,6 +417,31 @@ func dkgServe(mux *http.ServeMux, svc *dkgService, params func() Params) {
 			byID[fmt.Sprint(to)] = pkg
 		}
 		writeJSON(w, 200, map[string]any{"participant": svc.id, "round2": byID})
+	})
+
+	mux.HandleFunc("/dkg/round2/accept", func(w http.ResponseWriter, r *http.Request) {
+		body, from, err := dkgAuth(w, r, "/dkg/round2/accept", params)
+		if err != nil {
+			return
+		}
+		var req struct {
+			From    int             `json:"from"`
+			Package json.RawMessage `json:"package"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "bad request"})
+			return
+		}
+		if req.From != from {
+			writeJSON(w, 401, map[string]string{"error": fmt.Sprintf("envelope names participant %d, body claims %d", from, req.From)})
+			return
+		}
+		if err := svc.acceptRound2(from, req.Package); err != nil {
+			log.Printf("dkg: refused round-2 package from %d: %v", from, err)
+			writeJSON(w, 409, map[string]string{"error": err.Error()})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"accepted": from})
 	})
 
 	mux.HandleFunc("/dkg/final", func(w http.ResponseWriter, r *http.Request) {
