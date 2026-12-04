@@ -67,7 +67,38 @@ func parsePeerFlag(s string) (dkgPeer, error) {
 	}
 	addr := parts[2]
 	if _, _, err := net.SplitHostPort(addr); err != nil {
-		return dkgPeer{}, fmt.Errorf("-peer address for id %d is not host:port: %q", id, addr)
+		// An UNBRACKETED IPv6 address — the FIPS form the operator actually has,
+		// e.g. fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb:7201 — is refused by
+		// SplitHostPort, which cannot tell the port from the address. The FIPS
+		// transport IS IPv6, so requiring brackets would put the trap on the most
+		// common form: the operator copies the address fipsctl printed, it fails,
+		// and the message does not say why.
+		//
+		// The port is unambiguously the LAST field, because neither the id nor the
+		// npub contains a colon and the address is everything between them. Rebuild
+		// in canonical bracketed form, which also makes the push URL legal (an
+		// unbracketed IPv6 host in a URL is not a valid URL).
+		if i := strings.LastIndex(addr, ":"); i > 0 {
+			host, port := addr[:i], addr[i+1:]
+			if _, perr := strconv.Atoi(port); perr == nil {
+				addr = net.JoinHostPort(host, port)
+			}
+		}
+	}
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return dkgPeer{}, fmt.Errorf("-peer address for id %d is not host:port: %q", id, parts[2])
+	}
+	// SplitHostPort TOLERATES an empty port ("host:") and an empty host (":7201"),
+	// so without this check they parse cleanly and then fail at dial time with a
+	// message about the NETWORK rather than about the argument. Refusing them here
+	// keeps the complaint attached to the thing the operator can fix.
+	if host == "" {
+		return dkgPeer{}, fmt.Errorf("-peer address for id %d has no host: %q", id, parts[2])
+	}
+	portNum, perr := strconv.Atoi(port)
+	if perr != nil || portNum < 1 || portNum > 65535 {
+		return dkgPeer{}, fmt.Errorf("-peer port for id %d is not a port number (1-65535): %q", id, port)
 	}
 	return dkgPeer{id: id, npub: npub, addr: addr}, nil
 }

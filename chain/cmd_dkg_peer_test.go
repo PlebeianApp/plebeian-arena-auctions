@@ -1,0 +1,76 @@
+package main
+
+import "testing"
+
+// The operator copies the address that `fipsctl address` printed, which for the
+// FIPS mesh is a bare IPv6 address with no brackets. Requiring brackets would put
+// the trap on the most common form and is exactly the defect the two-box run
+// surfaced — so the parser must accept BOTH forms.
+func TestPeerAddressAcceptsBracketedAndBareIPv6(t *testing.T) {
+	const npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	const bare = "fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb"
+	const want = "[fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb]:7201"
+
+	// The evidence that this is a real defect rather than a hypothetical: the
+	// BARE form is what the two-box run tripped over, and it must now work.
+	for _, form := range []string{
+		"[" + bare + "]:7201", // bracketed (what the runbook originally demanded)
+		bare + ":7201",        // bare — the form the operator actually has
+	} {
+		p, err := parsePeerFlag("2:" + npub + ":" + form)
+		if err != nil {
+			t.Fatalf("parsePeerFlag(%q) failed: %v", form, err)
+		}
+		if p.addr != want {
+			t.Errorf("address %q normalised to %q, want %q", form, p.addr, want)
+		}
+		if p.id != 2 {
+			t.Errorf("id = %d, want 2", p.id)
+		}
+		if p.npub != npub {
+			t.Errorf("npub = %q, want %q", p.npub, npub)
+		}
+	}
+}
+
+// A normalised address must be usable as a URL host, which is how the round push
+// reaches the peer. A bare IPv6 host in a URL is not a valid URL, so the push
+// would fail for a reason unrelated to the network.
+func TestNormalisedPeerAddressIsURLSafe(t *testing.T) {
+	const npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	p, err := parsePeerFlag("2:" + npub + ":fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb:7201")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A bracketed host is the only form that is legal here.
+	if p.addr[0] != '[' {
+		t.Errorf("address %q is not bracketed, so http://%s/... is a malformed URL", p.addr, p.addr)
+	}
+}
+
+// Ordinary IPv4 and hostname forms must keep working — this is a widening of what
+// is accepted, never a narrowing.
+func TestPeerAddressStillAcceptsIPv4AndHostnames(t *testing.T) {
+	const npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	for _, form := range []string{"127.0.0.1:7201", "peer.example:7201", "[::1]:7201"} {
+		p, err := parsePeerFlag("1:" + npub + ":" + form)
+		if err != nil {
+			t.Errorf("parsePeerFlag(%q) regressed: %v", form, err)
+			continue
+		}
+		if p.addr != form {
+			t.Errorf("address %q was rewritten to %q; an already-valid form must be left alone", form, p.addr)
+		}
+	}
+}
+
+// A genuinely malformed address must still be refused rather than half-parsed
+// into something that later fails obscurely at dial time.
+func TestPeerAddressStillRefusesGarbage(t *testing.T) {
+	const npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	for _, form := range []string{"", "noseparator", "host:", ":7201notaport"} {
+		if p, err := parsePeerFlag("1:" + npub + ":" + form); err == nil {
+			t.Errorf("parsePeerFlag accepted %q as %q, want a refusal", form, p.addr)
+		}
+	}
+}
