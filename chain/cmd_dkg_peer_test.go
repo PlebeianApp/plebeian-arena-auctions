@@ -75,6 +75,41 @@ func TestPeerAddressStillRefusesGarbage(t *testing.T) {
 	}
 }
 
+// The bare-IPv6 split is a HEURISTIC — "take the last colon-field as the port" —
+// and the audit reproduced four inputs where it guesses wrong, all of which were
+// ACCEPTED and then failed inside the push URL, where the retry loop treats a
+// parse error as transient. Each therefore cost the full deadline and reported a
+// network fault. Taking the wrong field must be refused, not forwarded.
+func TestBareIPv6SplitRefusesAnImpossibleHost(t *testing.T) {
+	const npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	// Each of these has NO port, or an extra colon-field: the split cannot know
+	// which, so it must refuse rather than guess.
+	for _, form := range []string{"2001:db8::1234", "::1", "fd85::1", "127.0.0.1:80:8080"} {
+		p, err := parsePeerFlag("1:" + npub + ":" + form)
+		if err == nil {
+			t.Errorf("accepted %q as %q — no port was given, so this fails later, slowly, as a network error", form, p.addr)
+		}
+	}
+	// The intended forms must all still work.
+	ok := map[string]string{
+		"fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb:7201":   "[fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb]:7201",
+		"[fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb]:7201": "[fd85:4474:5d85:e1f1:5e9f:9ab4:58e7:94fb]:7201",
+		"[::1]:7201":        "[::1]:7201",
+		"127.0.0.1:7201":    "127.0.0.1:7201",
+		"peer.example:7201": "peer.example:7201",
+	}
+	for form, want := range ok {
+		p, err := parsePeerFlag("1:" + npub + ":" + form)
+		if err != nil {
+			t.Errorf("refused a valid address %q: %v", form, err)
+			continue
+		}
+		if p.addr != want {
+			t.Errorf("%q normalised to %q, want %q", form, p.addr, want)
+		}
+	}
+}
+
 // A signed port is ACCEPTED BY Atoi, so it passed a numeric range check and then
 // produced an address whose URL would not parse — and the retry loop hammered that
 // unparseable address for the whole deadline. The operator's stray "+" therefore

@@ -80,7 +80,7 @@ func parsePeerFlag(s string) (dkgPeer, error) {
 		// unbracketed IPv6 host in a URL is not a valid URL).
 		if i := strings.LastIndex(addr, ":"); i > 0 {
 			host, port := addr[:i], addr[i+1:]
-			if _, perr := strconv.Atoi(port); perr == nil {
+			if allDigits(port) {
 				addr = net.JoinHostPort(host, port)
 			}
 		}
@@ -88,6 +88,19 @@ func parsePeerFlag(s string) (dkgPeer, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return dkgPeer{}, fmt.Errorf("-peer address for id %d is not host:port: %q", id, parts[2])
+	}
+	// THE SPLIT ABOVE IS A HEURISTIC, so its RESULT must be checked. Taking the last
+	// colon-field as the port is right for the intended form
+	// (fd85:4474:…:94fb:7201) and wrong when the port is absent or there is an
+	// extra field: "2001:db8::1234" splits to host "2001:db8:" and "fd85::1" to
+	// "fd85:", and "127.0.0.1:80:8080" to "127.0.0.1:80". None of those is a host,
+	// but every one of them used to be ACCEPTED, and then failed inside the push
+	// URL where the retry loop treats a parse error as transient — so the operator
+	// got a three-minute wait and a message about the network instead of about
+	// their typo. Refusing an impossible host here keeps the complaint attached to
+	// the argument.
+	if !validHost(host) {
+		return dkgPeer{}, fmt.Errorf("-peer host for id %d is not a host — if it is an IPv6 address, bracket it ([fd85::1]:7201) so the port is unambiguous: %q", id, parts[2])
 	}
 	// SplitHostPort TOLERATES an empty port ("host:") and an empty host (":7201"),
 	// so without this check they parse cleanly and then fail at dial time with a
@@ -120,6 +133,29 @@ func allDigits(s string) bool {
 	}
 	for _, r := range s {
 		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// validHost reports whether h can be a host at all: a literal IP (v4 or v6) or a
+// DNS name. It exists because the bare-IPv6 split above is a GUESS — a leftover
+// colon in the "host" means the guess took the wrong field, and a DNS name cannot
+// contain one.
+func validHost(h string) bool {
+	if h == "" {
+		return false
+	}
+	if net.ParseIP(h) != nil {
+		return true // covers both IPv4 and IPv6 literals
+	}
+	if strings.ContainsAny(h, ":[]/ 	") {
+		return false
+	}
+	for _, r := range h {
+		alnum := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9')
+		if !alnum && r != '.' && r != '-' && r != '_' {
 			return false
 		}
 	}
