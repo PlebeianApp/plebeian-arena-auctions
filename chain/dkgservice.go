@@ -83,6 +83,16 @@ type dkgService struct {
 	// sk signs this participant's receipt; pub is its roster identity.
 	sk  *btcec.PrivateKey
 	pub string
+	// receipt is this participant's signed attestation, published once the
+	// ceremony finalises so the peer can fetch and verify it. It is what the
+	// receipt exchange compares — see judgePair.
+	receipt *dkgReceipt
+	// served counts how many times our receipt has been fetched by a peer. It is
+	// the exchange's rendezvous: we fetch the peer's only AFTER serving ours, so
+	// each side knows the other has finalised and is still listening. Without it a
+	// side finished first, exited, closed its listener, and the other got
+	// "connection refused" — the race this replaces.
+	served int
 
 	call func(string, any, any) error
 	now  func() time.Time
@@ -339,6 +349,10 @@ func (s *dkgService) Final(inbox map[int]json.RawMessage, cohort string) (dkgFin
 		return dkgFinal{}, dkgReceipt{}, err
 	}
 	s.done = true
+	// PUBLISH, so the peer can fetch it in the exchange. Doing it here rather than
+	// in the caller means no code path can finalise without the receipt becoming
+	// available — the exchange cannot silently be skipped.
+	s.receipt = &r
 	return f, r, nil
 }
 
@@ -442,6 +456,41 @@ func dkgServe(mux *http.ServeMux, svc *dkgService, params func() Params) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"accepted": from})
+	})
+
+	// /dkg/receipt serves THIS participant's signed receipt so the peer can
+	// complete the exchange. It carries no secret: a receipt is a signature over
+	// the public terms (cohort, spec hash, transcript, group key, participant).
+	// Until the ceremony finalises there is nothing to serve, so it says so
+	// rather than answering an empty 200 that a peer would have to interpret.
+	mux.HandleFunc("/dkg/receipt", func(w http.ResponseWriter, r *http.Request) {
+		body, _, err := dkgAuth(w, r, "/dkg/receipt", params)
+		if err != nil {
+			return
+		}
+		var req struct {
+			From   int    `json:"from"`
+			Cohort string `json:"cohort"`
+		}
+		if err := json.Unmarshal(body, &req); err != nil {
+			writeJSON(w, 400, map[string]string{"error": "bad request"})
+			return
+		}
+		svc.mu.Lock()
+		rc := svc.receipt
+		svc.mu.Unlock()
+		if rc == nil {
+			writeJSON(w, 409, map[string]string{"error": "this participant has not finalised yet, so it has no receipt to publish"})
+			return
+		}
+		if req.Cohort != "" && req.Cohort != rc.Cohort {
+			writeJSON(w, 409, map[string]string{"error": fmt.Sprintf("this receipt is for cohort %q, not %q", rc.Cohort, req.Cohort)})
+			return
+		}
+		svc.mu.Lock()
+		svc.served++
+		svc.mu.Unlock()
+		writeJSON(w, 200, map[string]any{"receipt": rc})
 	})
 
 	mux.HandleFunc("/dkg/final", func(w http.ResponseWriter, r *http.Request) {

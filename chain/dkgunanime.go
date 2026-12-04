@@ -43,6 +43,7 @@ import (
 	"fmt"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 	"github.com/btcsuite/btcd/btcec/v2/schnorr"
@@ -136,6 +137,102 @@ func signDKGReceipt(sk *btcec.PrivateKey, cohort string, spec dkgSpec, round1 ma
 	}
 	r.Sig = hex.EncodeToString(sig.Serialize())
 	return r, nil
+}
+
+// ---------------------------------------------------------------------------
+// THE RECEIPT EXCHANGE — the ceremony's own verdict.
+//
+// Each side already signs a receipt attesting its own group key, spec hash and
+// round-1 transcript. Nothing ever exchanged them, so two machines could derive
+// DIFFERENT group keys and both exit 0; agreement was verified only by an operator
+// comparing printed receipts by eye. That is not a check, and what is at stake is
+// an escrow key: the two nodes would hold shares of two different keys and fail at
+// signing time, long after the ceremony, on money.
+//
+// So each side publishes its receipt and fetches the peer's, then the pair is
+// judged on the receipts ALONE via tallyDKGReceipts — the code path that until now
+// only tests reached. Using the function the tests already exercise is the point:
+// the production path and the tested path become the same path.
+
+// dkgPairCheck is the verdict a side reaches about the pair.
+type dkgPairCheck struct {
+	GroupKey   string       `json:"group_key"`
+	SpecHash   string       `json:"spec_hash"`
+	Transcript string       `json:"transcript"`
+	Receipts   []dkgReceipt `json:"receipts"`
+	Peers      int          `json:"peers"`
+}
+
+// judgePair runs the unanimity tally over our own receipt plus every peer receipt
+// we hold, and returns the verdict. A set that did not agree returns an error —
+// there is no "mostly agreed" state for a key ceremony.
+func judgePair(mine dkgReceipt, theirs []dkgReceipt) (dkgPairCheck, error) {
+	if err := verifyDKGReceipt(mine); err != nil {
+		return dkgPairCheck{}, fmt.Errorf("our own receipt does not verify: %w", err)
+	}
+	rs := append([]dkgReceipt{mine}, theirs...)
+	// RequireAll: every receipt we hold must agree. Requiring one fewer would let
+	// a silent minority hold a different key and still pass.
+	out, err := tallyDKGReceipts(rs, dkgTally{RequireAll: true})
+	if err != nil {
+		return dkgPairCheck{}, err
+	}
+	return dkgPairCheck{
+		GroupKey:   out.GroupKey,
+		SpecHash:   out.SpecHash,
+		Transcript: out.Transcript,
+		Receipts:   rs,
+		Peers:      len(theirs),
+	}, nil
+}
+
+// ReceiptServed reports whether a peer has fetched our receipt — the signal that
+// it has finalised and is listening. A readiness PREDICATE, so the exchange waits
+// for a fact rather than sleeping and hoping.
+func (s *dkgService) ReceiptServed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.served > 0
+}
+
+// fetchPeerReceipt fetches one peer's signed receipt and RE-VERIFIES it. It is not
+// trusted because of where it came from: the mesh ACL proves the HOST, not the
+// VALIDATOR, so a receipt is only worth what its signature says.
+func fetchPeerReceipt(sk *btcec.PrivateKey, p dkgPeer, self int, cohort string, deadline time.Duration) (dkgReceipt, error) {
+	var got struct {
+		Receipt dkgReceipt `json:"receipt"`
+	}
+	body := map[string]any{"from": self, "cohort": cohort}
+	const path = "/dkg/receipt"
+	url := "http://" + p.addr + path
+	until := time.Now().Add(deadline)
+	var last error
+	for {
+		// sk SIGNS the envelope. Passing nil here meant every fetch was refused
+		// with "no signing key" and the ceremony fail-closed on a bug of ours
+		// rather than on a real disagreement — the gate held, but for the wrong
+		// reason, so both had to be fixed to see a true pass.
+		code, err := sendMeshRequest(dkgClient, url, path, sk, self, "", body, &got, time.Now())
+		if err == nil && code == 200 {
+			break
+		}
+		if err != nil {
+			last = err
+		} else {
+			last = fmt.Errorf("refused (HTTP %d)", code)
+		}
+		if time.Now().After(until) {
+			return dkgReceipt{}, fmt.Errorf("no receipt from %d at %s: %w", p.id, p.addr, last)
+		}
+		time.Sleep(300 * time.Millisecond)
+	}
+	if err := verifyDKGReceipt(got.Receipt); err != nil {
+		return dkgReceipt{}, fmt.Errorf("receipt from %d does not verify: %w", p.id, err)
+	}
+	if got.Receipt.Participant != p.id {
+		return dkgReceipt{}, fmt.Errorf("receipt from %d claims to be participant %d", p.id, got.Receipt.Participant)
+	}
+	return got.Receipt, nil
 }
 
 // verifyDKGReceipt checks one receipt against nothing but its own pubkey.

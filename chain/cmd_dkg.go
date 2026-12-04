@@ -313,20 +313,52 @@ func cmdDKG(args []string) {
 		log.Fatalf("dkg: cannot write %s: %v", dest, err)
 	}
 
-	// ---- THE RECEIPT: what the other machine must agree with.
+	// ---- THE EXCHANGE AND THE VERDICT. Until this existed, the two sides never
+	// compared anything and a split pair exited 0 — the operator compared printed
+	// receipts by eye. Now each side fetches the peer's signed receipt, the pair is
+	// judged on the receipts alone, and a disagreement is a FAILURE, not a note.
+	// The fetch RETRIES, so the side that finalises first waits for the other
+	// instead of deadlocking against a symmetric barrier.
+	theirReceipts := make([]dkgReceipt, 0, len(peersByID))
+	for pid, p := range peersByID {
+		if pid == *id {
+			continue
+		}
+		r, err := fetchPeerReceipt(vk, p, *id, *cohort, *deadline)
+		if err != nil {
+			log.Fatalf("dkg: the exchange failed, so the pair is NOT verified: %v", err)
+		}
+		theirReceipts = append(theirReceipts, r)
+	}
+	// AND DO NOT EXIT UNTIL THE PEER HAS OURS. The fetch above retries, so neither
+	// side can deadlock waiting for the other to go first; this wait is what stops
+	// the winner of the race from closing its listener while the peer is still
+	// trying to fetch. Both facts must hold before either side declares a verdict.
+	if !awaitReady("the peer fetched our receipt", *deadline, svc.ReceiptServed) {
+		log.Fatalf("dkg: we fetched the peer's receipt but it never fetched ours within %s — the exchange is one-sided, so the pair is NOT verified", *deadline)
+	}
+
+	verdict, err := judgePair(receipt, theirReceipts)
+	if err != nil {
+		log.Fatalf("dkg: THE SET DID NOT AGREE — do not use this key: %v", err)
+	}
+
+	// ---- THE RECEIPT: what the other machine must agree with, now CHECKED here
+	// rather than left to the operator's eye.
 	rb, _ := json.Marshal(receipt)
 	fmt.Println()
-	fmt.Println("=== DKG RECEIPT — compare this line on BOTH machines ===")
+	fmt.Println("=== DKG RECEIPT — compared in code, not by eye ===")
 	fmt.Printf("  participant : %d of %d (threshold %d)\n", *id, spec.Max, spec.Min)
 	fmt.Printf("  cohort      : %s\n", *cohort)
-	fmt.Printf("  spec hash   : %s\n", receipt.SpecHash)
-	fmt.Printf("  transcript  : %s\n", receipt.Transcript)
-	fmt.Printf("  GROUP KEY   : %s\n", receipt.GroupKey)
+	fmt.Printf("  spec hash   : %s\n", verdict.SpecHash)
+	fmt.Printf("  transcript  : %s\n", verdict.Transcript)
+	fmt.Printf("  GROUP KEY   : %s\n", verdict.GroupKey)
 	fmt.Printf("  key written : %s\n", dest)
+	fmt.Printf("  verdict     : %d receipt(s) verified and unanimous\n", len(verdict.Receipts))
 	fmt.Printf("  receipt     : %s\n", rb)
 	fmt.Println()
-	fmt.Println("The GROUP KEY and SPEC HASH must be IDENTICAL on every machine.")
-	fmt.Println("If they differ, the ceremony did NOT complete.")
+	fmt.Println("The pair is VERIFIED: every receipt agrees on the group key, the spec hash")
+	fmt.Println("and the round-1 transcript. A disagreement would have failed the ceremony.")
 }
 
 // denseIDs returns 1..n, the dense id space the signing tool requires
