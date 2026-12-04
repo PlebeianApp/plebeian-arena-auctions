@@ -3,7 +3,7 @@
 Status: proposed (2026-12-03, @ChiefmonkeyArt; review @maxime-tt)
 Builds on: ADR 0012 (the chain holds no settlement record), which stands unchanged
 Replaces: PR #1 "Validators carry out outbid refunds again (v0.5.4, ADR 0012)"
-Companion: Reckless ADR-0072 "Validators refund every outbid bid at once"
+Companion: Kobo ADR-0072 "Validators refund every outbid bid at once"
 
 ## Context
 

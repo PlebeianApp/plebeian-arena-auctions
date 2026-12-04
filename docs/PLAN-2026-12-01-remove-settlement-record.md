@@ -4,7 +4,7 @@
 2026-12-01).
 **Worktree:** `/home/admin_maxime/work/wt-settle-removal`, branch `feat/remove-settlement-record`,
 base `main` = `62ab805` (= `ngit/main` = `origin/main`; green per handover §0).
-**Repos in scope:** chain (`~/work/arena-merged-ref`, this worktree) · app (`PlebeianApp/Reckless`,
+**Repos in scope:** chain (`~/work/arena-merged-ref`, this worktree) · app (`PlebeianApp/Kobo`,
 `upstream/main` of `~/work/market`). The executor/facilitator journal is a *separate* handover
 (`HANDOVER-2026-12-01-settlement-executor-authority.md`) — not this task.
 
