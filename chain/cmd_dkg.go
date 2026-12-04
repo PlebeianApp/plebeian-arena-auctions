@@ -96,11 +96,34 @@ func parsePeerFlag(s string) (dkgPeer, error) {
 	if host == "" {
 		return dkgPeer{}, fmt.Errorf("-peer address for id %d has no host: %q", id, parts[2])
 	}
+	// The port must be ALL DIGITS, and that is stricter than Atoi on purpose:
+	// Atoi accepts a sign, so "+7201" became 7201 and passed a numeric range
+	// check — then the push URL failed to parse and pushUntilAccepted retried the
+	// unparseable address for the WHOLE deadline. An operator's stray "+" cost
+	// three minutes and then reported a parse error, which reads like a network
+	// fault. Rejecting the character, not just the value, is the difference
+	// between a typo that fails instantly and one that fails slowly and obscurely.
+	if !allDigits(port) {
+		return dkgPeer{}, fmt.Errorf("-peer port for id %d must be digits only: %q", id, port)
+	}
 	portNum, perr := strconv.Atoi(port)
 	if perr != nil || portNum < 1 || portNum > 65535 {
 		return dkgPeer{}, fmt.Errorf("-peer port for id %d is not a port number (1-65535): %q", id, port)
 	}
 	return dkgPeer{id: id, npub: npub, addr: addr}, nil
+}
+
+// allDigits reports whether s is a non-empty run of ASCII digits.
+func allDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 func cmdDKG(args []string) {

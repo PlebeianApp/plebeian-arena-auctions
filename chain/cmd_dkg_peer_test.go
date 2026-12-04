@@ -74,3 +74,30 @@ func TestPeerAddressStillRefusesGarbage(t *testing.T) {
 		}
 	}
 }
+
+// A signed port is ACCEPTED BY Atoi, so it passed a numeric range check and then
+// produced an address whose URL would not parse — and the retry loop hammered that
+// unparseable address for the whole deadline. The operator's stray "+" therefore
+// cost three minutes and then read like a network fault. The port must be digits,
+// not merely a number.
+func TestPeerPortMustBeDigitsNotMerelyNumeric(t *testing.T) {
+	const npub = "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff"
+	for _, port := range []string{"+7201", "-7201", "7 201", "0x1c21", "7201\n"} {
+		p, err := parsePeerFlag("1:" + npub + ":host:" + port)
+		if err == nil {
+			t.Errorf("accepted port %q as %q — this fails at dial time, slowly, and looks like a network fault", port, p.addr)
+		}
+	}
+	// And the ordinary forms must still work.
+	for _, port := range []string{"1", "7201", "65535"} {
+		if _, err := parsePeerFlag("1:" + npub + ":host:" + port); err != nil {
+			t.Errorf("refused a valid port %q: %v", port, err)
+		}
+	}
+	// The range is still enforced.
+	for _, port := range []string{"0", "65536"} {
+		if _, err := parsePeerFlag("1:" + npub + ":host:" + port); err == nil {
+			t.Errorf("accepted out-of-range port %q", port)
+		}
+	}
+}
