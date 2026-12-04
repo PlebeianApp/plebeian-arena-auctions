@@ -431,3 +431,34 @@ func TestItem1BinaryGenesisWritesLegacyCohort(t *testing.T) {
 		}
 	}
 }
+
+// Acceptance 5 (extended) -- a bid whose key names NO cohort, on a chain that
+// HAS cohorts, is REFUSED. This is the case the first version of this item got
+// wrong: it fell back to rendering the legacy set from the top-level fields,
+// which after a repoint describe the NEW cohort, so an unknown-key bid was
+// silently misattributed to the newest group and labelled "cohort-1".
+func TestAcc5UnmatchedKeyOnCohortBearingChainRefused(t *testing.T) {
+	p := genesisParamsNoCohorts()
+	oldKey := p.GroupKey
+	p.GroupKey = "02" + strings.Repeat("77", 32) // repointed: top level is the NEW set
+	p.Cohorts = []Cohort{{
+		ID: legacyCohortID, Members: p.Validators, Threshold: p.Threshold,
+		Max: len(p.Validators), GroupKey: oldKey, FrostPublic: p.FrostPublic, CreatedH: 1,
+	}}
+
+	// A key that is in NO cohort and is not the legacy key.
+	unknown := fixtureBidWithPubkeysTag("03" + strings.Repeat("11", 32))
+	if _, err := p.ResolveBidCohort("", unknown.Proofs); !errors.Is(err, ErrMembershipUnknownCohort) {
+		t.Fatalf("an unmatched key on a cohort-bearing chain must be refused with ErrMembershipUnknownCohort, got %v", err)
+	}
+
+	// The legacy key itself is still found by the scan (it is an entry now).
+	legacyBid := fixtureBidWithPubkeysTag(oldKey)
+	got, err := p.ResolveBidCohort("", legacyBid.Proofs)
+	if err != nil {
+		t.Fatalf("the legacy key must still resolve once materialised, got %v", err)
+	}
+	if got.ID != legacyCohortID || groupKeyX(got.GroupKey) != groupKeyX(oldKey) {
+		t.Fatalf("legacy key resolved to the wrong entry: %+v", got)
+	}
+}

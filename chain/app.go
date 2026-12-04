@@ -173,7 +173,13 @@ func (p Params) legacyCohort() Cohort {
 //     is refused with ErrMembershipUnknownCohort;
 //  2. with no id, the key in the bid's own committed proofs' `pubkeys` tag
 //     selects the cohort by group key, compared x-only;
-//  3. if no cohort matches, the bid is on the legacy set.
+//  3. if no cohort matches AND Params.Cohorts is empty, the bid is on the
+//     LEGACY set, which the top-level fields still describe. If Cohorts is NOT
+//     empty the legacy set is already an entry of it, so an unmatched key is
+//     UNKNOWN and the bid is refused with ErrMembershipUnknownCohort --
+//     resolving it from the top-level fields would name whichever set is
+//     current (the NEW one after a repoint) and silently misattribute the
+//     escrow, which is the class of error this item exists to remove.
 //
 // The legacy case is NEVER resolved by comparing the bid's key to
 // Params.GroupKey: after a repoint Params.GroupKey names the NEW cohort, so
@@ -195,7 +201,16 @@ func (p Params) ResolveBidCohort(cohortID string, proofs []Proof) (Cohort, error
 		if c, ok := p.CohortByGroupKey(key); ok {
 			return c, nil
 		}
+		// Cohorts exist and the bid's key names none of them. Once anything has
+		// been materialised the legacy set IS an entry, so this key is unknown,
+		// not legacy: refuse it rather than attributing the escrow to whatever
+		// the top-level fields happen to describe now.
+		if len(p.Cohorts) > 0 {
+			return Cohort{}, ErrMembershipUnknownCohort
+		}
 	}
+	// Only while Cohorts is nil do the top-level fields themselves constitute
+	// the legacy set.
 	return p.legacyCohort(), nil
 }
 
