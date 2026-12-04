@@ -101,10 +101,18 @@ type Cohort struct {
 	CreatedH    int64           `json:"createdH"`
 }
 
-// ErrMembershipUnknownCohort is the refusal for a bid that names a non-empty
-// cohort id which is not in Params.Cohorts. It belongs to the RESOLUTION path
-// (a bid now names a cohort), never to a membership fact: an ADDITION fact
-// creates a cohort, so it cannot name an unknown one (spec Item 2).
+// ErrMembershipUnknownCohort is the refusal for a bid that cannot be attributed
+// to a cohort of this chain. Two shapes reach it, both on the RESOLUTION path:
+//
+//   - the bid names a non-empty cohort id that is not in Params.Cohorts; or
+//   - Params.Cohorts is NOT empty (so the legacy set is an entry of it) and the
+//     bid's own committed `pubkeys` tag matches no cohort -- or it carries no
+//     usable tag at all.
+//
+// In both cases the bid's escrow cannot be placed, and resolving it from the
+// top-level fields would name whichever set is current (the NEW one after a
+// repoint) and silently misattribute it. It never belongs to a membership FACT:
+// an ADDITION fact creates a cohort, so it cannot name an unknown one.
 var ErrMembershipUnknownCohort = errors.New("membership_unknown_cohort")
 
 // legacyCohortID is the id the pre-cohort top-level set is materialised under
@@ -201,13 +209,18 @@ func (p Params) ResolveBidCohort(cohortID string, proofs []Proof) (Cohort, error
 		if c, ok := p.CohortByGroupKey(key); ok {
 			return c, nil
 		}
-		// Cohorts exist and the bid's key names none of them. Once anything has
-		// been materialised the legacy set IS an entry, so this key is unknown,
-		// not legacy: refuse it rather than attributing the escrow to whatever
-		// the top-level fields happen to describe now.
-		if len(p.Cohorts) > 0 {
-			return Cohort{}, ErrMembershipUnknownCohort
-		}
+	}
+	// Cohorts exist and the bid matched none of them -- whether it carried a
+	// `pubkeys` tag naming an unknown key, or no usable tag at all. Once
+	// anything has been materialised the legacy set IS an entry of Cohorts, so
+	// neither kind of bid is a legacy bid: refuse it rather than attributing
+	// the escrow to whatever the top-level fields happen to describe now.
+	//
+	// The guard must sit HERE and not inside the tag branch above: a bid with no
+	// usable tag would otherwise reach the fallback below and be attributed to
+	// the current -- i.e. after a repoint, the NEW -- cohort.
+	if len(p.Cohorts) > 0 {
+		return Cohort{}, ErrMembershipUnknownCohort
 	}
 	// Only while Cohorts is nil do the top-level fields themselves constitute
 	// the legacy set.

@@ -462,3 +462,31 @@ func TestAcc5UnmatchedKeyOnCohortBearingChainRefused(t *testing.T) {
 		t.Fatalf("legacy key resolved to the wrong entry: %+v", got)
 	}
 }
+
+// A bid that carries NO usable `pubkeys` tag is the same class as one naming an
+// unknown key: on a cohort-bearing chain it cannot be attributed either, so it
+// is refused rather than resolved from the top-level fields (which, after a
+// repoint, are the NEW set). A cohort-less chain must still resolve it.
+func TestAcc5UntaggedKeyOnCohortBearingChainRefused(t *testing.T) {
+	p := genesisParamsNoCohorts()
+	oldKey := p.GroupKey
+	p.GroupKey = "02" + strings.Repeat("77", 32) // repointed
+	p.Cohorts = []Cohort{{
+		ID: legacyCohortID, Members: p.Validators, Threshold: p.Threshold,
+		Max: len(p.Validators), GroupKey: oldKey, FrostPublic: p.FrostPublic, CreatedH: 1,
+	}}
+
+	untagged := []Proof{{Secret: `["nonce",{"tags":[["locktime","1000"]]}]`}}
+	if _, err := p.ResolveBidCohort("", untagged); !errors.Is(err, ErrMembershipUnknownCohort) {
+		t.Fatalf("an untagged bid on a cohort-bearing chain must be refused with ErrMembershipUnknownCohort, got %v", err)
+	}
+	if _, err := p.ResolveBidCohort("", nil); !errors.Is(err, ErrMembershipUnknownCohort) {
+		t.Fatalf("a bid with no proofs on a cohort-bearing chain must be refused, got %v", err)
+	}
+
+	// The same bid on a chain with no cohorts at all IS the legacy set.
+	p2 := genesisParamsNoCohorts()
+	if _, err := p2.ResolveBidCohort("", nil); err != nil {
+		t.Fatalf("a cohort-less chain must still resolve the legacy set, got %v", err)
+	}
+}
