@@ -62,10 +62,37 @@ func newNostrKey(t *testing.T) (*btcec.PrivateKey, string) {
 	return sk, hex.EncodeToString(schnorr.SerializePubKey(sk.PubKey()))
 }
 
-// pkpFor is a minimal FROST public key package: the chain only ever reads the
-// verifying key out of it (the shares are the ceremony's business).
-func pkpFor(groupKey string) json.RawMessage {
-	return json.RawMessage(`{"verifying_key":"` + groupKey + `"}`)
+// pkpFor is a structurally SOUND FROST public key package: the verifying key
+// plus one verifying share per participant id 1..n, each a real compressed
+// point. The chain checks the structure (the shares themselves are the
+// ceremony's business), and this is the shape `arena dkg` emits, so a fixture
+// package and a real one are indistinguishable to the parser.
+func pkpFor(t *testing.T, groupKey string, n int) json.RawMessage {
+	t.Helper()
+	var b strings.Builder
+	b.WriteString(`{"verifying_key":"` + groupKey + `"`)
+	if n > 0 {
+		b.WriteString(`,"verifying_shares":{`)
+		for i := 1; i <= n; i++ {
+			if i > 1 {
+				b.WriteString(",")
+			}
+			b.WriteString(`"` + participantID(i) + `":"` + newPoint(t) + `"`)
+		}
+		b.WriteString("}")
+	}
+	b.WriteString("}")
+	return json.RawMessage(b.String())
+}
+
+// participantID renders a FROST participant index the way a REAL ceremony's
+// public key package keys its shares: the index as 32 bytes of big-endian hex
+// (frost/src/main.rs:35-39 builds ids 1..=max, and the packages on this host
+// key their shares "000…001".."000…00N"). The tests use the same encoding the
+// chain's own check uses, so a test package and a real one are indistinguishable
+// by shape.
+func participantID(i int) string {
+	return fmt.Sprintf("%064x", i)
 }
 
 func newMembershipFixture(t *testing.T) *membershipFixture {
@@ -88,7 +115,7 @@ func newMembershipFixture(t *testing.T) *membershipFixture {
 		MintURL: "https://mint.example.test", KeysetID: "00testkeyset0001",
 		Keys:           map[string]string{"1": newPoint(t)},
 		GroupKey:       curKey,
-		FrostPublic:    pkpFor(curKey),
+		FrostPublic:    pkpFor(t, curKey, 2),
 		ValidatorNames: names, MinWindowSec: 60, MaxWindowSec: 900,
 		SettlementSafetySec: 900, BidToConsensusLatencySec: 15,
 		MinDurationSec: 20, MaxDurationSec: 259200, MaxProofs: 64,
@@ -99,27 +126,35 @@ func newMembershipFixture(t *testing.T) *membershipFixture {
 	}
 	return &membershipFixture{
 		state: s, roster: roster, keys: keys, joinerSk: joinerSk, joiner: joiner,
-		nextKey: nextKey, nextPKP: pkpFor(nextKey),
+		nextKey: nextKey, nextPKP: pkpFor(t, nextKey, 2),
 		request: strings.Repeat("7e", 32), anchor: 5, hash: strings.Repeat("ab", 32),
 	}
 }
 
-// approvals builds one approval from each named roster member over the
-// fixture's request id. The signature is BIP-340 over the request id's 32
-// bytes, which is what the fact's approval set is defined as.
-func (f *membershipFixture) approvals(t *testing.T, members ...ValidatorKey) []MembershipApproval {
+// approvalsFor signs ONE approval from each named member over the fact's
+// ADMISSION DIGEST -- the message the chain binds an approval to (review
+// FIX 1). It is deliberately the SINGLE place the tests obtain that rule, so
+// the rule cannot drift between the fixture and the applier.
+//
+// It used to sign the raw request id, which was the bug's signature in the
+// test: the request id is a free field the submitter chooses, so one approval
+// round then authorised any cohort.
+func (f *membershipFixture) approvalsFor(t *testing.T, c *MembershipFactContent, members ...ValidatorKey) []MembershipApproval {
 	t.Helper()
-	req, err := hex.DecodeString(f.request)
+	msg, err := c.admissionDigest()
 	if err != nil {
 		t.Fatal(err)
 	}
 	out := make([]MembershipApproval, 0, len(members))
 	for _, m := range members {
 		sk, ok := f.keys[m.Pubkey]
-		if !ok {
+		if !ok && m.Pubkey == f.joiner {
+			sk = f.joinerSk
+		}
+		if sk == nil {
 			t.Fatalf("no key held for %s", m.Pubkey)
 		}
-		sig, err := schnorr.Sign(sk, req)
+		sig, err := schnorr.Sign(sk, msg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -128,12 +163,19 @@ func (f *membershipFixture) approvals(t *testing.T, members ...ValidatorKey) []M
 	return out
 }
 
+// approvals builds one approval from each named roster member over the
+// fixture's fact content.
+func (f *membershipFixture) approvals(t *testing.T, members ...ValidatorKey) []MembershipApproval {
+	t.Helper()
+	return f.approvalsFor(t, &MembershipFactContent{RequestID: f.request}, members...)
+}
+
 // defaultFactContent is a VALID fact: a second cohort of two members (the
 // current validator plus the joiner), threshold 2, a new group key with a
 // matching package, and one approval from every pre-change roster member.
 func (f *membershipFixture) defaultFactContent(t *testing.T) MembershipFactContent {
 	t.Helper()
-	return MembershipFactContent{
+	c := MembershipFactContent{
 		Schema:      MembershipFactSchema,
 		CohortID:    "cohort-2",
 		Members:     []ValidatorKey{{Pubkey: f.roster[0].Pubkey, Name: "v1", Index: 1}, {Pubkey: f.joiner, Name: "v3", Index: 2}},
@@ -142,10 +184,11 @@ func (f *membershipFixture) defaultFactContent(t *testing.T) MembershipFactConte
 		GroupKey:    f.nextKey,
 		FrostPublic: f.nextPKP,
 		RequestID:   f.request,
-		Approvals:   f.approvals(t, f.roster...),
 		Height:      f.anchor,
 		BlockHash:   f.hash,
 	}
+	c.Approvals = f.approvalsFor(t, &c, f.roster...)
+	return c
 }
 
 // factWith builds the fact signed by signer, with mutate applied to the content.
@@ -280,7 +323,7 @@ func item2RefusalCases() []refusalCase {
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
 				f.state.Params.Cohorts = []Cohort{{
 					ID: "cohort-2", Members: f.roster, Threshold: 2, Max: 2,
-					GroupKey: newPoint(t), FrostPublic: pkpFor(newPoint(t)), CreatedH: 1,
+					GroupKey: newPoint(t), FrostPublic: pkpFor(t, newPoint(t), 2), CreatedH: 1,
 				}}
 				ev, _ := f.fact(t, nil)
 				return f.state, ev, f.env(), f.lookup()
@@ -290,7 +333,13 @@ func item2RefusalCases() []refusalCase {
 			name: "3 the reserved legacy id cohort-1 (before materialisation)",
 			want: ErrMembershipDuplicateCohort,
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
-				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.CohortID = legacyCohortID })
+				ev, _ := f.fact(t, func(c *MembershipFactContent) {
+					c.CohortID = legacyCohortID
+					// The id is part of the admission digest, so the approvals are
+					// re-made over it: the refusal under test is the state check,
+					// not the approval binding.
+					c.Approvals = f.approvalsFor(t, c, f.roster...)
+				})
 				return f.state, ev, f.env(), f.lookup()
 			},
 		},
@@ -300,7 +349,7 @@ func item2RefusalCases() []refusalCase {
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
 				f.state.Params.Cohorts = []Cohort{{
 					ID: "cohort-7", Members: f.roster, Threshold: 2, Max: 2,
-					GroupKey: f.nextKey, FrostPublic: pkpFor(f.nextKey), CreatedH: 1,
+					GroupKey: f.nextKey, FrostPublic: pkpFor(t, f.nextKey, 2), CreatedH: 1,
 				}}
 				ev, _ := f.fact(t, nil)
 				return f.state, ev, f.env(), f.lookup()
@@ -311,7 +360,10 @@ func item2RefusalCases() []refusalCase {
 			want: ErrMembershipKeyCollision,
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
 				// The 03 form of the SAME point: the parity byte is not part of
-				// the identity, so this must collide.
+				// the identity, so this must collide. The mutation changes the
+				// admission, so the approvals are re-made over it -- otherwise
+				// the digest would refuse this before the collision is reached
+				// and the case would no longer test what it names.
 				legacy := f.state.Params.GroupKey
 				flipped := "03" + legacy[2:]
 				if legacy[:2] == "03" {
@@ -319,7 +371,8 @@ func item2RefusalCases() []refusalCase {
 				}
 				ev, _ := f.fact(t, func(c *MembershipFactContent) {
 					c.GroupKey = flipped
-					c.FrostPublic = pkpFor(flipped)
+					c.FrostPublic = pkpFor(t, flipped, 2)
+					c.Approvals = f.approvalsFor(t, c, f.roster...)
 				})
 				return f.state, ev, f.env(), f.lookup()
 			},
@@ -357,7 +410,12 @@ func item2RefusalCases() []refusalCase {
 			},
 		},
 		{
-			name: "6 indices are not a dense 1..Max permutation (a gap)",
+			// A "gap" (say indices 1,3 with Max 3) cannot be constructed while
+			// Max == len(Members) and every index must lie in 1..Max without
+			// duplicates -- those three rules TOGETHER are what forces a dense
+			// permutation, so the case that reaches this code path is the range
+			// check. The name says what it actually exercises.
+			name: "6 an index above Max breaks the dense 1..Max range",
 			want: ErrMembershipBadMember,
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
 				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.Members[1].Index = 3 })
@@ -417,8 +475,9 @@ func item2RefusalCases() []refusalCase {
 			want: ErrMembershipApprovalIncomplete,
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
 				ev, _ := f.fact(t, func(c *MembershipFactContent) {
-					// A valid signature by the RIGHT member, over the WRONG
-					// request: the set is not over one request id.
+					// A valid signature by the RIGHT member, over a DIFFERENT
+					// message than the admission digest: the set is not over
+					// this admission.
 					other, _ := hex.DecodeString(strings.Repeat("11", 32))
 					sig, err := schnorr.Sign(f.keys[f.roster[1].Pubkey], other)
 					if err != nil {
@@ -434,8 +493,13 @@ func item2RefusalCases() []refusalCase {
 			want: ErrMembershipApprovalIncomplete,
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
 				ev, _ := f.fact(t, func(c *MembershipFactContent) {
-					req, _ := hex.DecodeString(c.RequestID)
-					sig, err := schnorr.Sign(f.joinerSk, req)
+					// A valid signature (over the right digest) from a key that
+					// is not in the pre-change roster -- the joiner.
+					digest, err := c.admissionDigest()
+					if err != nil {
+						t.Fatal(err)
+					}
+					sig, err := schnorr.Sign(f.joinerSk, digest)
 					if err != nil {
 						t.Fatal(err)
 					}
@@ -448,7 +512,7 @@ func item2RefusalCases() []refusalCase {
 			name: "9 the package's verifying key is not the claimed group key",
 			want: ErrMembershipBadPublicKeyPackage,
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
-				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.FrostPublic = pkpFor(newPoint(t)) })
+				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.FrostPublic = pkpFor(t, newPoint(t), 2) })
 				return f.state, ev, f.env(), f.lookup()
 			},
 		},
@@ -465,6 +529,150 @@ func item2RefusalCases() []refusalCase {
 			want: ErrMembershipBadPublicKeyPackage,
 			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
 				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.FrostPublic = json.RawMessage(`{"verifying_shares":{}}`) })
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// FIX 4 (a): the package is checked on verifying_key ALONE today, so a
+			// package with no verifying_shares is committed and can never aggregate.
+			name: "9 the package carries no verifying shares at all",
+			want: ErrMembershipBadPublicKeyPackage,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				ev, _ := f.fact(t, func(c *MembershipFactContent) {
+					c.FrostPublic = json.RawMessage(fmt.Sprintf(`{"verifying_key":%q}`, c.GroupKey))
+				})
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// One member short: two members, one share.
+			name: "9 the package has fewer shares than members",
+			want: ErrMembershipBadPublicKeyPackage,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				ev, _ := f.fact(t, func(c *MembershipFactContent) {
+					c.FrostPublic = json.RawMessage(fmt.Sprintf(`{"verifying_key":%q,"verifying_shares":{%q:%q}}`,
+						c.GroupKey, participantID(1), newPoint(t)))
+				})
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// The reviewer's probe: the shares are present and are real points, but
+			// they are keyed by something that is not the cohort's participant ids.
+			name: "9 the package's shares are keyed by foreign participant ids",
+			want: ErrMembershipBadPublicKeyPackage,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				ev, _ := f.fact(t, func(c *MembershipFactContent) {
+					c.FrostPublic = json.RawMessage(fmt.Sprintf(`{"verifying_key":%q,"verifying_shares":{"1":%q,"2":%q}}`,
+						c.GroupKey, newPoint(t), newPoint(t)))
+				})
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			name: "9 a verifying share is not a compressed point",
+			want: ErrMembershipBadPublicKeyPackage,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				ev, _ := f.fact(t, func(c *MembershipFactContent) {
+					c.FrostPublic = json.RawMessage(fmt.Sprintf(`{"verifying_key":%q,"verifying_shares":{%q:"zz"}}`,
+						c.GroupKey, participantID(1)))
+				})
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// FIX 3: groupKeyX (frost.go:190-196) strips the first two bytes of any
+			// 66-char string, so a parity byte no encoder produces (0xff) was
+			// committed as the chain's group key. The package's verifying key is a
+			// REAL point with the same x, so the x-only comparison passed.
+			name: "the group key is not a compressed point (parity byte 0xff)",
+			want: ErrMembershipBadSchema,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				real := newPoint(t)
+				ev, _ := f.fact(t, func(c *MembershipFactContent) {
+					c.GroupKey = "ff" + real[2:]
+					c.FrostPublic = pkpFor(t, real, 2)
+				})
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			name: "the group key is not hex at all",
+			want: ErrMembershipBadSchema,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				real := newPoint(t)
+				ev, _ := f.fact(t, func(c *MembershipFactContent) {
+					c.GroupKey = "zz" + real[2:]
+					c.FrostPublic = pkpFor(t, real, 2)
+				})
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// Coverage: the anchor TAGS are missing entirely (membershipfact.go:181).
+			name: "2a the fact carries no height/hash tag",
+			want: ErrFactUnanchored,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				c := f.defaultFactContent(t)
+				body, err := json.Marshal(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ev, err := SignEvent(f.keys[f.roster[0].Pubkey], KindMembership, string(body), [][]string{
+					{"d", c.CohortID}, {"p", f.roster[0].Pubkey},
+				}, tNow)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// Coverage: a block hash that is the wrong length/charset (:205).
+			name: "2a the block hash is not 64 lowercase hex",
+			want: ErrFactUnanchored,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.BlockHash = strings.Repeat("zz", 32) })
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// Coverage: a request id that is not 64 lowercase hex (:208).
+			name: "the request id is not 64 lowercase hex",
+			want: ErrMembershipBadSchema,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.RequestID = "not-64-hex" })
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// Coverage: no cohort named at all (:168).
+			name: "the fact names no cohort",
+			want: ErrMembershipBadSchema,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				ev, _ := f.fact(t, func(c *MembershipFactContent) { c.CohortID = "" })
+				return f.state, ev, f.env(), f.lookup()
+			},
+		},
+		{
+			// Coverage: the p tag names a key that did not sign the fact (:187).
+			name: "the p tag names a different validator than the signer",
+			want: ErrMembershipBadSchema,
+			build: func(t *testing.T, f *membershipFixture) (*State, *Event, membershipEnv, BlockHashLookup) {
+				c := f.defaultFactContent(t)
+				body, err := json.Marshal(c)
+				if err != nil {
+					t.Fatal(err)
+				}
+				ev, err := SignEvent(f.keys[f.roster[0].Pubkey], KindMembership, string(body), [][]string{
+					{"d", c.CohortID},
+					{"height", fmt.Sprintf("%d", c.Height)},
+					{"hash", c.BlockHash},
+					{"p", f.roster[1].Pubkey}, // NOT the signer
+				}, tNow)
+				if err != nil {
+					t.Fatal(err)
+				}
 				return f.state, ev, f.env(), f.lookup()
 			},
 		},
@@ -506,6 +714,254 @@ func TestItem2EveryRefusalByName(t *testing.T) {
 				t.Fatalf("a refused fact mutated Params:\n before %s\n after  %s", beforeParams, afterParams)
 			}
 		})
+	}
+}
+
+// TestItem2ApprovalsBindToTheAdmittedPayload reproduces the review's probe for
+// the AUTHORIZATION BREAK: one GENUINE approval round -- the same signatures,
+// the same request id -- attached to a payload whose cohort id, members and
+// group key were never approved. The approvals are an authorisation of the
+// admission, so the fact must be REFUSED, and the chain's committed top-level
+// GroupKey must not become the attacker's key.
+//
+// This test FAILS before the fix: with the approvals verified over the free
+// request id alone, the attack payload is ACCEPTED (err=<nil>) and the top-level
+// key is repointed at it.
+func TestItem2ApprovalsBindToTheAdmittedPayload(t *testing.T) {
+	f := newMembershipFixture(t)
+	genuine := f.defaultFactContent(t)
+	if len(genuine.Approvals) != len(f.roster) {
+		t.Fatalf("the fixture must start from a COMPLETE approval round: %d approvals for %d roster members",
+			len(genuine.Approvals), len(f.roster))
+	}
+	oldKey := f.state.Params.GroupKey
+
+	// The attacker's payload: a whole cohort the approvals never covered, with
+	// the SAME request id and the SAME signatures attached.
+	attackerKey := newPoint(t)
+	_, attackerMember := newNostrKey(t)
+	attack := genuine
+	attack.CohortID = "cohort-attacker"
+	attack.GroupKey = attackerKey
+	attack.FrostPublic = pkpFor(t, attackerKey, 2)
+	attack.Members = []ValidatorKey{
+		{Pubkey: f.joiner, Name: "a1", Index: 1},
+		{Pubkey: attackerMember, Name: "a2", Index: 2},
+	}
+	// Approvals and request id are the genuine ones, untouched.
+	ev, err := BuildMembershipFactEvent(f.keys[f.roster[0].Pubkey], attack, tNow)
+	if err != nil {
+		t.Fatalf("build the attack fact: %v", err)
+	}
+	withSeam(t, f.lookup())
+
+	before := f.state.canonical()
+	got := f.state.applyMembershipFact(ev, f.env())
+	if !errors.Is(got, ErrMembershipApprovalIncomplete) {
+		t.Fatalf("one approval round must not authorise a payload it never approved: err = %v, want %v",
+			got, ErrMembershipApprovalIncomplete)
+	}
+	if after := f.state.canonical(); !bytes.Equal(before, after) {
+		t.Fatalf("a refused fact mutated the state:\n before %s\n after  %s", before, after)
+	}
+	if groupKeyX(f.state.Params.GroupKey) == groupKeyX(attackerKey) {
+		t.Fatalf("the chain's top-level GroupKey became the attacker's key: %s", f.state.Params.GroupKey)
+	}
+	if groupKeyX(f.state.Params.GroupKey) != groupKeyX(oldKey) {
+		t.Fatalf("the top-level key moved on a refused fact: %s", f.state.Params.GroupKey)
+	}
+
+	// The same approvals DO still authorise the payload they were made for: the
+	// binding is to the admission, not a blanket refusal of the round.
+	f2 := newMembershipFixture(t)
+	ev2, _ := f2.fact(t, nil)
+	withSeam(t, f2.lookup())
+	if err := f2.state.applyMembershipFact(ev2, f2.env()); err != nil {
+		t.Fatalf("the genuine payload must still apply, got %v", err)
+	}
+}
+
+// TestItem2AdmissionDigestCoversTheAdmission pins WHAT an approval signs: every
+// field of the fact EXCEPT the approvals themselves. If any one of these ever
+// stopped changing the digest, that field would be unauthenticated again --
+// which is the whole defect FIX 1 closes.
+func TestItem2AdmissionDigestCoversTheAdmission(t *testing.T) {
+	f := newMembershipFixture(t)
+	base := f.defaultFactContent(t)
+	baseDigest, err := base.admissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(baseDigest) != 32 {
+		t.Fatalf("the admission digest must be 32 bytes, got %d", len(baseDigest))
+	}
+	again, err := base.admissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(baseDigest, again) {
+		t.Fatal("the admission digest is not deterministic")
+	}
+
+	// The approvals are excluded BY DEFINITION (they are what signs it).
+	noApprovals := base
+	noApprovals.Approvals = nil
+	if d, err := noApprovals.admissionDigest(); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(d, baseDigest) {
+		t.Fatal("the approval set itself must not change the digest it is made over")
+	}
+
+	// schema is a constant of the wire format, normalised before hashing: the
+	// parser refuses any other value before a digest is ever checked, so a
+	// caller's Schema field -- blank, or even wrong -- must not change the
+	// digest a validator signs. (Leaving it raw is what made the binary test
+	// fail with "did not sign this admission".)
+	blankSchema := base
+	blankSchema.Schema = ""
+	if d, err := blankSchema.admissionDigest(); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(d, baseDigest) {
+		t.Fatal("the digest must not depend on the caller's Schema field: the builder fills it in on commit")
+	}
+	otherSchema := base
+	otherSchema.Schema = "arena.membership.v2"
+	if d, err := otherSchema.admissionDigest(); err != nil {
+		t.Fatal(err)
+	} else if !bytes.Equal(d, baseDigest) {
+		t.Fatal("schema is normalised to the one value the parser accepts, so it cannot vary the digest")
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(cx *MembershipFactContent)
+	}{
+		{"cohortId", func(cx *MembershipFactContent) { cx.CohortID = "cohort-9" }},
+		{"a member's pubkey", func(cx *MembershipFactContent) { cx.Members[1].Pubkey = strings.Repeat("12", 32) }},
+		{"a member's name", func(cx *MembershipFactContent) { cx.Members[0].Name = "someone else" }},
+		{"a member's index", func(cx *MembershipFactContent) { cx.Members[1].Index = 1; cx.Members[0].Index = 2 }},
+		{"the member order", func(cx *MembershipFactContent) { cx.Members[0], cx.Members[1] = cx.Members[1], cx.Members[0] }},
+		{"threshold", func(cx *MembershipFactContent) { cx.Threshold = 1 }},
+		{"max", func(cx *MembershipFactContent) { cx.Max = 3 }},
+		{"groupKey", func(cx *MembershipFactContent) { cx.GroupKey = newPoint(t) }},
+		{"frostPublic", func(cx *MembershipFactContent) { cx.FrostPublic = pkpFor(t, cx.GroupKey, 3) }},
+		{"requestId", func(cx *MembershipFactContent) { cx.RequestID = strings.Repeat("00", 32) }},
+		{"height (the anchor cannot be moved after approval)", func(cx *MembershipFactContent) { cx.Height++ }},
+		{"blockHash", func(cx *MembershipFactContent) { cx.BlockHash = strings.Repeat("cd", 32) }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			c := base
+			c.Members = append([]ValidatorKey(nil), base.Members...) // do not share backing arrays
+			tc.mutate(&c)
+			got, err := c.admissionDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if bytes.Equal(got, baseDigest) {
+				t.Fatalf("changing %s left the admission digest unchanged: that field would not be authorised", tc.name)
+			}
+		})
+	}
+}
+
+// TestItem2SecondFactOnARepointedChain closes the coverage gap the reviewer
+// named: a SECOND fact against a chain that has already materialised and
+// repointed. Every state-dependent refusal is re-evaluated against the NEW
+// pre-change state, and none of them may panic.
+func TestItem2SecondFactOnARepointedChain(t *testing.T) {
+	f := newMembershipFixture(t)
+	ev, c := f.fact(t, nil)
+	withSeam(t, f.lookup())
+	if err := f.state.applyMembershipFact(ev, f.env()); err != nil {
+		t.Fatalf("the first fact must apply, got %v", err)
+	}
+	// The new pre-change roster is the cohort just added: v1 and the joiner.
+	newRoster := f.state.Params.Roster()
+	if len(newRoster) != 2 {
+		t.Fatalf("the repointed roster must be the new cohort's two members, got %d", len(newRoster))
+	}
+
+	// (1) a SECOND, VALID fact applies -- a third cohort, approved by the NEW
+	// pre-change roster, and the chain moves again.
+	approveBy := func(t *testing.T, content MembershipFactContent, members ...ValidatorKey) []MembershipApproval {
+		t.Helper()
+		return f.approvalsFor(t, &content, members...)
+	}
+	thirdKey := newPoint(t)
+	thirdSk, thirdPub := newNostrKey(t)
+	f.keys[f.joiner] = f.joinerSk
+	f.keys[thirdPub] = thirdSk
+	joiner := ValidatorKey{Pubkey: f.joiner, Name: "v3", Index: 1}
+	third := ValidatorKey{Pubkey: thirdPub, Name: "v4", Index: 2}
+	v1 := ValidatorKey{Pubkey: c.Members[0].Pubkey, Name: "v1", Index: 1}
+	second := MembershipFactContent{
+		Schema: MembershipFactSchema, CohortID: "cohort-3",
+		Members:   []ValidatorKey{joiner, third},
+		Threshold: 2, Max: 2, GroupKey: thirdKey, FrostPublic: pkpFor(t, thirdKey, 2),
+		RequestID: strings.Repeat("3c", 32), Height: f.anchor, BlockHash: f.hash,
+	}
+	second.Approvals = approveBy(t, second, joiner, v1)
+	ev2, err := BuildMembershipFactEvent(f.keys[c.Members[0].Pubkey], second, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.state.applyMembershipFact(ev2, f.env()); err != nil {
+		t.Fatalf("a second valid fact must apply against the repointed chain, got %v", err)
+	}
+	if len(f.state.Params.Cohorts) != 3 {
+		t.Fatalf("want three cohorts, got %d: %+v", len(f.state.Params.Cohorts), f.state.Params.Cohorts)
+	}
+	if groupKeyX(f.state.Params.GroupKey) != groupKeyX(thirdKey) {
+		t.Fatalf("the top-level key was not repointed again: %s", f.state.Params.GroupKey)
+	}
+
+	// (2) re-using the cohort id just committed -> a named refusal.
+	dup := second
+	dup.CohortID = c.CohortID
+	dup.GroupKey = newPoint(t)
+	dup.FrostPublic = pkpFor(t, dup.GroupKey, 2)
+	dup.RequestID = strings.Repeat("4d", 32)
+	dup.Approvals = approveBy(t, dup, joiner, third)
+	ev3, err := BuildMembershipFactEvent(f.keys[f.state.Params.Validators[0].Pubkey], dup, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.state.applyMembershipFact(ev3, f.env()); !errors.Is(err, ErrMembershipDuplicateCohort) {
+		t.Fatalf("a second fact re-using a committed cohort id = %v, want %v", err, ErrMembershipDuplicateCohort)
+	}
+
+	// (3) re-using the key the chain is now ON, compared x-only -> a named refusal.
+	collide := dup
+	collide.CohortID = "cohort-4"
+	collide.GroupKey = "02" + groupKeyX(f.state.Params.GroupKey)
+	collide.FrostPublic = pkpFor(t, collide.GroupKey, 2)
+	collide.RequestID = strings.Repeat("5e", 32)
+	collide.Approvals = approveBy(t, collide, joiner, third)
+	ev4, err := BuildMembershipFactEvent(f.keys[f.state.Params.Validators[0].Pubkey], collide, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.state.applyMembershipFact(ev4, f.env()); !errors.Is(err, ErrMembershipKeyCollision) {
+		t.Fatalf("a second fact re-using the current key = %v, want %v", err, ErrMembershipKeyCollision)
+	}
+
+	// (4) approvals from the SUPERSEDED roster no longer complete anything.
+	stale := dup
+	stale.CohortID = "cohort-5"
+	stale.GroupKey = newPoint(t)
+	stale.FrostPublic = pkpFor(t, stale.GroupKey, 2)
+	stale.RequestID = strings.Repeat("6f", 32)
+	stale.Approvals = f.approvalsFor(t, &stale, f.roster...) // the PRE-fact roster, now superseded
+	ev5, err := BuildMembershipFactEvent(f.keys[f.state.Params.Validators[0].Pubkey], stale, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.state.applyMembershipFact(ev5, f.env()); !errors.Is(err, ErrMembershipApprovalIncomplete) {
+		t.Fatalf("approvals from a superseded roster = %v, want %v", err, ErrMembershipApprovalIncomplete)
+	}
+	if len(f.state.Params.Cohorts) != 3 {
+		t.Fatalf("a refused second fact moved the state: %+v", f.state.Params.Cohorts)
 	}
 }
 
@@ -753,17 +1209,25 @@ func TestItem2CheckTxRefusesNamedStructuralErrors(t *testing.T) {
 	cases := []struct {
 		name   string
 		want   string
-		mutate func(c *MembershipFactContent)
+		mutate func(t *testing.T, f *membershipFixture, c *MembershipFactContent)
 	}{
-		{"incomplete approvals", ErrMembershipApprovalIncomplete.Error(), func(c *MembershipFactContent) { c.Approvals = c.Approvals[:1] }},
-		{"bad threshold", ErrMembershipBadThreshold.Error(), func(c *MembershipFactContent) { c.Threshold = 5 }},
-		{"bad member", ErrMembershipBadMember.Error(), func(c *MembershipFactContent) { c.Members[1].Index = 7 }},
-		{"duplicate cohort id", ErrMembershipDuplicateCohort.Error(), func(c *MembershipFactContent) { c.CohortID = legacyCohortID }},
+		{"incomplete approvals", ErrMembershipApprovalIncomplete.Error(), func(t *testing.T, f *membershipFixture, c *MembershipFactContent) {
+			c.Approvals = c.Approvals[:1]
+		}},
+		{"bad threshold", ErrMembershipBadThreshold.Error(), func(t *testing.T, f *membershipFixture, c *MembershipFactContent) { c.Threshold = 5 }},
+		{"bad member", ErrMembershipBadMember.Error(), func(t *testing.T, f *membershipFixture, c *MembershipFactContent) { c.Members[1].Index = 7 }},
+		{"duplicate cohort id", ErrMembershipDuplicateCohort.Error(), func(t *testing.T, f *membershipFixture, c *MembershipFactContent) {
+			// The cohort id is part of the admission digest, so the approvals
+			// are re-made over the mutated admission: the refusal under test
+			// is the state check, not the approval binding.
+			c.CohortID = legacyCohortID
+			c.Approvals = f.approvalsFor(t, c, f.roster...)
+		}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newMembershipFixture(t)
-			ev, _ := f.fact(t, tc.mutate)
+			ev, _ := f.fact(t, func(c *MembershipFactContent) { tc.mutate(t, f, c) })
 			tx, err := EventTransaction(*ev)
 			if err != nil {
 				t.Fatal(err)

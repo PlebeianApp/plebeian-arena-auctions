@@ -58,13 +58,15 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 
 	// Ceremony A: the chain's own key (2-of-2). Ceremony B: an unrelated FROST
 	// group for the cohort the fact adds. Ceremony C: another, for the refused
-	// fact (so the ONLY defect in that fact is its approval set).
+	// fact (so the ONLY defect in that fact is its approval set) -- sized like
+	// the cohort it describes, because the package must carry one verifying
+	// share per member (FIX 4).
 	root := t.TempDir()
 	runItem2Arena(t, bin, frost, "init", "-root", root, "-mint", mint, "-validators", "2", "-threshold", "2")
 	cerB := t.TempDir()
 	runItem2Arena(t, bin, frost, "init", "-root", cerB, "-mint", mint, "-validators", "3", "-threshold", "2")
 	cerC := t.TempDir()
-	runItem2Arena(t, bin, frost, "init", "-root", cerC, "-mint", mint, "-validators", "2", "-threshold", "2")
+	runItem2Arena(t, bin, frost, "init", "-root", cerC, "-mint", mint, "-validators", "3", "-threshold", "2")
 
 	// A LEGACY chain: `arena init` writes an explicit cohort-1, so stripping it
 	// is what proves the fact MATERIALISES the pre-change set before repointing
@@ -114,10 +116,12 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 
 	// The fact: a second cohort of three members (both current validators plus
 	// the joiner), threshold 2, the second ceremony's key and package, and one
-	// approval from EVERY member of the pre-change roster.
-	approve := func(members ...ValidatorKey) []MembershipApproval {
+	// approval from EVERY member of the pre-change roster. The signature is over
+	// the fact's ADMISSION DIGEST (FIX 1) -- so the approvals are made after the
+	// content is final, exactly as an off-chain approval round must be.
+	approve := func(content MembershipFactContent, members ...ValidatorKey) []MembershipApproval {
 		t.Helper()
-		req, err := hex.DecodeString(request)
+		digest, err := content.admissionDigest()
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -130,7 +134,7 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 			if sk == nil {
 				t.Fatalf("no key held for %s", m.Pubkey)
 			}
-			sig, err := schnorr.Sign(sk, req)
+			sig, err := schnorr.Sign(sk, digest)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -146,9 +150,9 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 	fact := MembershipFactContent{
 		CohortID: "cohort-2", Members: members, Threshold: 2, Max: 3,
 		GroupKey: added.GroupKey, FrostPublic: added.FrostPublic,
-		RequestID: request, Approvals: approve(chain.Validators...),
-		Height: anchorH, BlockHash: anchorHash,
+		RequestID: request, Height: anchorH, BlockHash: anchorHash,
 	}
+	fact.Approvals = approve(fact, chain.Validators...)
 	ev, err := BuildMembershipFactEvent(signer, fact, time.Now().Unix())
 	if err != nil {
 		t.Fatalf("build the fact: %v", err)
@@ -197,9 +201,11 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 		CohortID: "cohort-3", Members: members, Threshold: 2, Max: 3,
 		GroupKey: third.GroupKey, FrostPublic: third.FrostPublic,
 		RequestID: strings.Repeat("5b", 32),
-		Approvals: approve(members[0], members[1]), // the joiner never approved
 		Height:    anchorH, BlockHash: anchorHash,
 	}
+	// Two of the three members of the roster now in force sign the admission
+	// itself, so the ONLY defect in this fact is the missing third approval.
+	refused.Approvals = approve(refused, members[0], members[1])
 	ev2, err := BuildMembershipFactEvent(signer, refused, time.Now().Unix())
 	if err != nil {
 		t.Fatal(err)

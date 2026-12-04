@@ -347,8 +347,21 @@ func cmdInit(args []string) {
 }
 
 // nodeDBProvider hands the node the block-store handle cmdNode already opened
-// (so the anchor seam is live before the handshake) and the ordinary provider
-// for every other database.
+// and the ordinary provider for every other database.
+//
+// WHY THE HANDLE IS PRE-OPENED -- and it is the DB LOCK, not a missing API. The
+// block store's database is file-locked BY THE PROCESS rather than by the
+// handle, and CometBFT opens that same directory itself inside NewNode
+// (node/setup.go:163, dbProvider with ID "blockstore"); with the default
+// backend (Pebble) the second open in this process fails with "lock held by
+// current process" (cockroachdb/pebble vfs/file_lock_unix.go). One directory,
+// one handle: it is opened once, before NewNode, and given back through here.
+//
+// It is NOT because n.BlockStore() "does not exist before NewNode". It exists
+// (node/node.go:943); it simply cannot be CALLED until the node is built, and
+// the anchor seam must be live before the handshake -- so the store the seam
+// reads is built from this handle instead. An earlier comment said otherwise
+// and was wrong.
 func nodeDBProvider(blockStoreDB dbm.DB) cfg.DBProvider {
 	return func(ctx *cfg.DBContext) (dbm.DB, error) {
 		if ctx != nil && ctx.ID == "blockstore" {
@@ -477,12 +490,15 @@ func cmdNode(args []string) {
 	//     started without -relay would never install the seam and would diverge on
 	//     any membership fact.
 	//
-	// The block store it reads is therefore opened HERE too: CometBFT opens it
-	// inside NewNode (node/setup.go initDBs, the first thing NewNode does) and its
-	// default provider cannot hand the same directory to a second handle, so the
-	// handle is opened here and given back to the node through the provider
-	// below. One handle, one block store state, and the seam is live before the
-	// handshake instead of merely before Start.
+	// The block store it reads is therefore opened HERE too. THE REASON IS THE DB
+	// LOCK, not a missing API: n.BlockStore() exists (node/node.go:943) but
+	// cannot be CALLED before the node is constructed, and the store's database
+	// is file-locked by the PROCESS -- CometBFT opens that same directory inside
+	// NewNode (node/setup.go:163), and a second open in this process fails with
+	// "lock held by current process" (the default backend is Pebble). So the
+	// handle is opened once, here, and given back to the node through the
+	// provider below: one handle, one block store state, and the seam is live
+	// before the handshake instead of merely before Start.
 	blockStoreDB, err := cfg.DefaultDBProvider(&cfg.DBContext{ID: "blockstore", Config: c})
 	check(err)
 	blockStore := store.NewBlockStore(blockStoreDB,

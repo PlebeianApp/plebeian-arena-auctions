@@ -35,7 +35,7 @@ package main
 // because Cohort.FrostPublic is one object (Item 1).
 
 import (
-	"encoding/hex"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -97,10 +97,65 @@ var (
 )
 
 // MembershipApproval is one current roster member's signature over the fact's
-// request id. The signature is BIP-340 over the request id's 32 bytes.
+// ADMISSION DIGEST (BIP-340 over those 32 bytes), naming its own pubkey.
 type MembershipApproval struct {
 	Pubkey string `json:"pubkey"`
 	Sig    string `json:"sig"`
+}
+
+// membershipApprovalDomain separates this digest from every other 32-byte value
+// a validator is asked to sign, so a signature made here can never be replayed
+// as a signature made elsewhere in the protocol.
+const membershipApprovalDomain = "arena.membership.approval.v1"
+
+// admissionDigest returns the 32 bytes every approval signs -- the canonical
+// admission digest of the fact's OWN admission content (review FIX 1).
+//
+// WHY IT IS NOT A NONCE. The approvals used to be verified over c.RequestID
+// alone -- a free 64-hex field the SUBMITTER chooses and nothing else in the
+// chain reads. So one genuine approval round authorised ANY cohort: the same
+// signatures with the same request id attached to a payload whose cohort id,
+// members and group key were never approved were accepted, and the chain's
+// committed top-level GroupKey became the attacker's key. An approval is an
+// authorisation of an ADMISSION, so it must sign the admission.
+//
+// WHAT IT COVERS -- everything the fact commits EXCEPT the approvals
+// themselves, in one stated canonical order:
+//
+//	schema, cohortId, members[{pubkey,name,index}] in declared order,
+//	threshold, max, groupKey, frostPublic, requestId, height, blockHash
+//
+// so a re-anchor (height/blockHash), a payload swap (cohortId, members,
+// groupKey, frostPublic), a threshold change or a different request id all
+// invalidate every signature. The anchor is therefore fixed at approval time
+// and cannot be moved afterwards.
+//
+// It is computed by marshalling a copy with Approvals cleared rather than over
+// a second, hand-maintained field list: encoding/json emits struct fields in
+// declaration order (the order above) and compacts a RawMessage, so the
+// encoding is canonical and deterministic, and a field added to the fact later
+// is covered automatically instead of silently left unbound.
+//
+// schema is NORMALISED to the one value the parser accepts before hashing. It
+// is a constant of the wire format -- ParseMembershipFact refuses anything but
+// MembershipFactSchema -- and BuildMembershipFactEvent fills it in on the
+// committed copy, so an approver that computes the digest from a content value
+// whose Schema field happens to be left empty must still get the digest the
+// chain will check. Leaving it raw made the binary test fail with
+// "did not sign this admission", which is exactly the sort of mismatch this
+// normalisation removes.
+func (c *MembershipFactContent) admissionDigest() ([]byte, error) {
+	stripped := *c
+	stripped.Schema = MembershipFactSchema
+	stripped.Approvals = nil
+	body, err := json.Marshal(stripped)
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	h.Write([]byte(membershipApprovalDomain))
+	h.Write(body)
+	return h.Sum(nil), nil
 }
 
 // MembershipFactContent is the exact content JSON of a kind-1453 membership
@@ -208,6 +263,17 @@ func ParseMembershipFact(ev *Event, roster map[string]ValidatorKey) (*Membership
 	if !lowerHex(c.RequestID, 64) {
 		return nil, fmt.Errorf("%w: requestId %q is not 64 lowercase hex", ErrMembershipBadSchema, c.RequestID)
 	}
+	// The cohort's own group key must be a REAL compressed point before anything
+	// compares it (review FIX 3). groupKeyX (frost.go:190-196) strips the first
+	// two bytes of any 66-char string, so without this a key whose parity byte is
+	// 0xff -- which no encoder produces -- was faithful to every x-only
+	// comparison and was committed as the chain's group key. Every other entry
+	// point for a group key (`arena init -group-key`, genesis) validates a
+	// 66-hex 02/03 compressed point, and a malformed field of the fact is
+	// ErrMembershipBadSchema, as a non-64-hex requestId already is.
+	if !isPubHex(c.GroupKey) {
+		return nil, fmt.Errorf("%w: groupKey %q is not a compressed secp256k1 point", ErrMembershipBadSchema, c.GroupKey)
+	}
 	if err := c.checkMembers(); err != nil {
 		return nil, err
 	}
@@ -262,16 +328,47 @@ func (c *MembershipFactContent) checkMembers() error {
 	return nil
 }
 
+// frostParticipantID renders a FROST participant index the way the ceremony's
+// public key package keys its own shares: the index as 32 bytes of big-endian
+// hex. `arena dkg` builds ids 1..=max (frost/src/main.rs:35-39,
+// Identifier::try_from) and the packages the tool emits key their shares
+// "000...001".."000...00N", so this is the encoding the chain is looking for.
+func frostParticipantID(i int) string {
+	return fmt.Sprintf("%064x", i)
+}
+
 // checkFrostPublic refuses a fact whose public key package does not describe the
-// group key the fact claims (compared x-only). The package is the ONLY source of
-// the new cohort's Cohort.FrostPublic: without it the aggregate cannot be
-// produced and the cohort can never sign.
+// group key the fact claims (compared x-only), or whose shares are not
+// structurally sound. The package is the ONLY source of the new cohort's
+// Cohort.FrostPublic: without it the aggregate cannot be produced and the cohort
+// can never sign.
+//
+// STRUCTURE OF verifying_shares (review FIX 4, option (a)). The check used to
+// read verifying_key alone, so a package whose shares belonged to something else
+// -- or did not exist -- was committed verbatim and could never aggregate, which
+// is the exact failure this check exists to prevent. The chain does not need
+// FROST arithmetic for this half: "one share per member, each a real compressed
+// point, keyed by the cohort's participant ids" is a structural property of the
+// package and of the fact's own Max.
+//
+// RESIDUAL RISK, stated rather than left silent (FIX 4, option (b)). The chain
+// still cannot prove that the shares INTERPOLATE to the verifying key: a FROST
+// public key package carries no polynomial commitments, so the only way to test
+// it is to reconstruct shares the chain does not have and must never hold. A
+// package whose shares are individually well-formed but were produced for a
+// DIFFERENT group therefore still passes here and would still fail to aggregate.
+// That gap is closed operationally, not here: the ceremony's receipts are
+// exchanged and verified before the fact is submitted (spec Item 6 step 6 / §4
+// of the handover), and the fact is submitted by a validator who ran it.
+//
+// checkMembers has already established Max == len(Members) >= 1.
 func (c *MembershipFactContent) checkFrostPublic() error {
 	if len(c.FrostPublic) == 0 {
 		return fmt.Errorf("%w: the fact carries no frostPublic", ErrMembershipBadPublicKeyPackage)
 	}
 	var pkg struct {
-		VerifyingKey string `json:"verifying_key"`
+		VerifyingKey    string            `json:"verifying_key"`
+		VerifyingShares map[string]string `json:"verifying_shares"`
 	}
 	if err := json.Unmarshal(c.FrostPublic, &pkg); err != nil {
 		return fmt.Errorf("%w: frostPublic is not a public key package: %v", ErrMembershipBadPublicKeyPackage, err)
@@ -283,18 +380,33 @@ func (c *MembershipFactContent) checkFrostPublic() error {
 		return fmt.Errorf("%w: the package's verifying key %s is not the cohort's group key %s",
 			ErrMembershipBadPublicKeyPackage, groupKeyX(pkg.VerifyingKey), groupKeyX(c.GroupKey))
 	}
+	// One share per member: a package with N members must key exactly ids 1..N.
+	// len == Max together with every id 1..Max present means the id set is
+	// exactly the cohort's, so an extra, foreign share is refused too.
+	if len(pkg.VerifyingShares) != c.Max {
+		return fmt.Errorf("%w: the package carries %d verifying shares for a cohort of %d members",
+			ErrMembershipBadPublicKeyPackage, len(pkg.VerifyingShares), c.Max)
+	}
+	for i := 1; i <= c.Max; i++ {
+		share, ok := pkg.VerifyingShares[frostParticipantID(i)]
+		if !ok {
+			return fmt.Errorf("%w: the package has no verifying share for participant %d", ErrMembershipBadPublicKeyPackage, i)
+		}
+		if !isPubHex(share) {
+			return fmt.Errorf("%w: the verifying share for participant %d (%q) is not a compressed secp256k1 point",
+				ErrMembershipBadPublicKeyPackage, i, share)
+		}
+	}
 	return nil
 }
 
 // checkApprovals refuses an approval set that is not exactly one valid
-// signature from each member of the PRE-CHANGE roster over the fact's request
-// id. A partial set is refused: completeness is the whole point of carrying the
-// set in the fact.
+// signature from each member of the PRE-CHANGE roster over the fact's ADMISSION
+// DIGEST (admissionDigest). A partial set is refused: completeness is the whole
+// point of carrying the set in the fact. The digest is what binds the approval
+// to the payload it authorises -- see admissionDigest for the break that made
+// that necessary.
 func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) error {
-	request, err := hex.DecodeString(c.RequestID)
-	if err != nil {
-		return fmt.Errorf("%w: requestId %q is not hex", ErrMembershipBadSchema, c.RequestID)
-	}
 	if len(roster) == 0 {
 		if len(c.Approvals) != 0 {
 			return fmt.Errorf("%w: %d approvals for a chain with no roster", ErrMembershipApprovalIncomplete, len(c.Approvals))
@@ -304,6 +416,10 @@ func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) e
 	if len(c.Approvals) != len(roster) {
 		return fmt.Errorf("%w: %d approvals for %d roster members", ErrMembershipApprovalIncomplete, len(c.Approvals), len(roster))
 	}
+	digest, err := c.admissionDigest()
+	if err != nil {
+		return fmt.Errorf("%w: the admission digest cannot be computed: %v", ErrMembershipBadSchema, err)
+	}
 	seen := make(map[string]bool, len(roster))
 	for _, a := range c.Approvals {
 		if _, ok := roster[a.Pubkey]; !ok {
@@ -312,8 +428,8 @@ func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) e
 		if seen[a.Pubkey] {
 			return fmt.Errorf("%w: %s approved twice", ErrMembershipApprovalIncomplete, a.Pubkey)
 		}
-		if !schnorrVerifyHash(request, a.Pubkey, a.Sig) {
-			return fmt.Errorf("%w: %s did not sign request %s", ErrMembershipApprovalIncomplete, a.Pubkey, c.RequestID)
+		if !schnorrVerifyHash(digest, a.Pubkey, a.Sig) {
+			return fmt.Errorf("%w: %s did not sign this admission (request %s)", ErrMembershipApprovalIncomplete, a.Pubkey, c.RequestID)
 		}
 		seen[a.Pubkey] = true
 	}
