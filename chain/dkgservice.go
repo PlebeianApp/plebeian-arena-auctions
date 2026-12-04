@@ -468,13 +468,20 @@ func dkgServe(mux *http.ServeMux, svc *dkgService, params func() Params) {
 			writeJSON(w, 409, map[string]string{"error": err.Error(), "from": fmt.Sprint(from)})
 			return
 		}
+		// NO key_package HERE. f.KeyPackage is this participant's SECRET material:
+		// the tool's key package carries `signing_share`, a 64-hex private share
+		// (confirmed by driving a real 2-of-2 through arena-frost). Returning it
+		// means any roster-authenticated peer — exactly the party the shares exist
+		// to be hidden from — can fetch our share on request, and a holder of both
+		// shares signs ALONE, so the 2-of-2 would stop being a 2-of-2. The caller
+		// needs the receipt and the public terms, not our secret. The documented
+		// contract never included it either (see the route table above).
 		writeJSON(w, 200, map[string]any{
 			"participant": svc.id,
 			"pubkey":      svc.pub,
 			"spec_hash":   receipt.SpecHash,
 			"transcript":  receipt.Transcript,
 			"group_key":   f.GroupKey,
-			"key_package": f.KeyPackage,
 			"receipt":     receipt,
 		})
 	})

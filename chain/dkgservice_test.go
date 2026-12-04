@@ -160,6 +160,30 @@ func TestTwoServicesCompleteAPairOverHTTP(t *testing.T) {
 		t.Fatalf("b final: %d %v", code, fb)
 	}
 
+	// NO SECRET LEAVES THE SERVICE, and this is the only place that can assert it:
+	// the call above drives /dkg/final AS A PEER, which is exactly the position an
+	// attacker who wants the other share would occupy. The response once carried
+	// the participant's full key package, which holds `signing_share` — so a caller
+	// could fetch the peer's private share, and a holder of both shares signs
+	// ALONE, meaning the 2-of-2 would not be one. Asserting it here is what makes
+	// the disclosure visible to the suite instead of only to a reader.
+	for name, out := range map[string]map[string]any{"a": fa, "b": fb} {
+		if _, ok := out["key_package"]; ok {
+			t.Errorf("the /dkg/final response to %s carries key_package, which is this participant's SECRET share", name)
+		}
+		blob, err := json.Marshal(out)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(blob), "signing_share") {
+			t.Errorf("the /dkg/final response to %s carries signing_share: %s", name, blob)
+		}
+		// The refusal must not have removed what a caller legitimately needs.
+		if out["group_key"] == nil || out["receipt"] == nil {
+			t.Errorf("the response to %s is missing the public terms a caller needs: %v", name, out)
+		}
+	}
+
 	// THE ACCEPTANCE TEST: the two receipts must agree on one key.
 	ga, _ := fa["group_key"].(string)
 	gb, _ := fb["group_key"].(string)
