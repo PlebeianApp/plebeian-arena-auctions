@@ -27,6 +27,7 @@ package main
 // be identical on both, and a mismatch means the ceremony did not complete.
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"flag"
 	"fmt"
@@ -317,6 +318,71 @@ var dkgClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
 	},
+}
+
+// cmdKeygen creates THIS machine's own validator identity: the verdict key that
+// signs its round envelopes and its DKG receipts.
+//
+// WHY IT MUST BE LOCAL. `arena init` generates all four verdict keys on ONE
+// machine, which is exactly what a distributed pairing cannot use: whoever runs
+// it would hold every identity. So each box creates its own here, and only its
+// PUBLIC key is ever exchanged.
+//
+// It refuses to overwrite an existing key. An identity that can be silently
+// replaced is not an identity, and the peer's ACL entry — written against the
+// old npub — would still look correct while no longer describing this node.
+func cmdKeygen(args []string) {
+	fs := flag.NewFlagSet("keygen", flag.ExitOnError)
+	root := fs.String("root", "run/chain", "chain root dir")
+	id := fs.Int("id", 1, "this node's participant id (1-based)")
+	force := fs.Bool("force", false, "replace an existing identity (destroys the old npub)")
+	fs.Parse(args)
+
+	if *id < 1 {
+		log.Fatalf("keygen: -id must be >= 1")
+	}
+	home := homeOf(*root, *id-1)
+	cfgDir := filepath.Join(home, "config")
+	path := filepath.Join(cfgDir, "verdict_key.json")
+
+	if _, err := os.Stat(path); err == nil && !*force {
+		// Read the existing npub so the operator can see what this node already
+		// is, rather than being told only that it failed.
+		if vk, lerr := loadVerdictKey(path); lerr == nil {
+			fmt.Printf("this node already has an identity: %s\n", NostrPubkeyHex(vk))
+			fmt.Printf("  (use -force to replace it — that changes the npub and any ACL entry for it)\n")
+			return
+		}
+		log.Fatalf("keygen: %s exists but does not load; use -force to replace it", path)
+	}
+
+	sk, err := btcec.NewPrivateKey()
+	if err != nil {
+		log.Fatalf("keygen: %v", err)
+	}
+	kb, err := json.MarshalIndent(verdictKeyFile{
+		Pubkey: NostrPubkeyHex(sk),
+		Secret: hex.EncodeToString(sk.Serialize()),
+	}, "", " ")
+	if err != nil {
+		log.Fatalf("keygen: %v", err)
+	}
+	if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+		log.Fatalf("keygen: cannot create %s: %v", cfgDir, err)
+	}
+	if err := os.WriteFile(path, kb, 0o600); err != nil {
+		log.Fatalf("keygen: cannot write %s: %v", path, err)
+	}
+
+	fmt.Println()
+	fmt.Println("=== THIS NODE'S IDENTITY — exchange only the npub ===")
+	fmt.Printf("  participant id : %d\n", *id)
+	fmt.Printf("  verdict npub   : %s\n", NostrPubkeyHex(sk))
+	fmt.Printf("  key written    : %s (0600)\n", path)
+	fmt.Println()
+	fmt.Println("Send the VERDICT NPUB to the other operator. Do NOT send the file.")
+	fmt.Println("Note this is NOT your FIPS npub: FIPS identity is the host, the")
+	fmt.Println("verdict key is the validator, and the pairing needs both.")
 }
 
 // multiFlag collects a repeatable string flag.

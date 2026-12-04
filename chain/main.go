@@ -22,7 +22,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("usage: arena init|node|gateway|dkg [flags]")
+		fmt.Println("usage: arena init|node|gateway|keygen|dkg [flags]")
 		os.Exit(1)
 	}
 	switch os.Args[1] {
@@ -34,6 +34,8 @@ func main() {
 		cmdGateway(os.Args[2:])
 	case "dkg":
 		cmdDKG(os.Args[2:])
+	case "keygen":
+		cmdKeygen(os.Args[2:])
 	default:
 		log.Fatal("unknown command")
 	}
