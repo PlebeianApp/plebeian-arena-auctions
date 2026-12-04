@@ -295,7 +295,21 @@ func cmdInit(args []string) {
 		MinWindowSec: 60, MaxWindowSec: 900,
 		SettlementSafetySec: 900, BidToConsensusLatencySec: 15,
 		MinDurationSec: 20, MaxDurationSec: 259200,
-		MaxProofs: 64, Threshold: *nThresh, Validators: roster}
+		MaxProofs: 64, Threshold: *nThresh, Validators: roster,
+		// A fresh chain is born with an EXPLICIT cohort-1 entry rather than a
+		// legacy key, so the first membership fact's materialisation is a
+		// no-op instead of a special case (spec Item 1 rule 3). CreatedH is 0:
+		// no fact exists at genesis and the spec does not say what it should
+		// record, so the zero height ("present from genesis") is used.
+		Cohorts: []Cohort{{
+			ID:          legacyCohortID,
+			Members:     roster,
+			Threshold:   *nThresh,
+			Max:         len(roster),
+			GroupKey:    groupKey,
+			FrostPublic: pkp,
+			CreatedH:    0,
+		}}}
 	ab, _ := json.Marshal(params)
 	// PBTS (v0.4.0): block time is the proposer's clock, checked by every
 	// validator against its own within 505 ms + message delay. Under the old

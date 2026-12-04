@@ -71,6 +71,169 @@ type Params struct {
 	// verification in this increment.  A verdict is signed under the validator's
 	// OWN key from this list, never a shared publisher key.
 	Validators []ValidatorKey `json:"validators,omitempty"`
+	// Cohorts is the durable, APPEND-ONLY history of the validator sets the
+	// chain has been on (spec Item 1). The top-level fields above are the
+	// CURRENT set; a Cohort is a set that some committed bid may still be
+	// escrowed under, so it must never be lost when the top-level fields are
+	// repointed at a new cohort. A nil slice means the LEGACY state: the
+	// top-level fields ARE the legacy key, until the first membership fact
+	// materialises them as an entry (rule 3).
+	//
+	// omitempty and append-at-the-END are load-bearing, not style: a nil slice
+	// is omitted by json.Marshal and Go emits fields in declaration order, so a
+	// chain with no cohorts re-encodes byte-identically to one that predates
+	// this field. snapshot.go refuses any state whose canonical encoding does
+	// not re-encode byte-identically, so a field that changed the encoding of
+	// existing state would be a hard fault.
+	Cohorts []Cohort `json:"cohorts,omitempty"`
+}
+
+// Cohort is one durable validator set in Params.Cohorts: a snapshot of the
+// set the chain was on, kept so a bid escrowed under it still resolves after
+// the top-level fields have been repointed at a newer cohort.
+type Cohort struct {
+	ID          string          `json:"id"`
+	Members     []ValidatorKey  `json:"members"`
+	Threshold   int             `json:"threshold"`
+	Max         int             `json:"max"`
+	GroupKey    string          `json:"groupKey"`
+	FrostPublic json.RawMessage `json:"frostPublic"`
+	CreatedH    int64           `json:"createdH"`
+}
+
+// ErrMembershipUnknownCohort is the refusal for a bid that names a non-empty
+// cohort id which is not in Params.Cohorts. It belongs to the RESOLUTION path
+// (a bid now names a cohort), never to a membership fact: an ADDITION fact
+// creates a cohort, so it cannot name an unknown one (spec Item 2).
+var ErrMembershipUnknownCohort = errors.New("membership_unknown_cohort")
+
+// legacyCohortID is the id the pre-cohort top-level set is materialised under
+// (spec §7.1). Ids are stable and never reused; the first membership fact
+// creates cohort-2.
+const legacyCohortID = "cohort-1"
+
+// CohortByGroupKey returns the cohort whose GroupKey is groupKey, compared
+// x-only: the parity byte is not part of the group identity, so a 02- and a
+// 03-prefixed encoding of one point are the same group (groupKeyX). The second
+// result is false when no cohort matches.
+func (p Params) CohortByGroupKey(groupKey string) (Cohort, bool) {
+	x := groupKeyX(groupKey)
+	if x == "" {
+		return Cohort{}, false
+	}
+	for _, c := range p.Cohorts {
+		if groupKeyX(c.GroupKey) == x {
+			return c, true
+		}
+	}
+	return Cohort{}, false
+}
+
+// pubkeysTagOf returns the committee key named by the `pubkeys` tag of the
+// first proof whose committed secret carries one, or "" when none does. That
+// tag is the only durable record of which group a bid was locked under: a
+// committed Bid stores no key of its own (sigall.go pins the tag to the
+// committee key, tags[1][0] == "pubkeys").
+func pubkeysTagOf(proofs []Proof) string {
+	for _, pr := range proofs {
+		var outer []json.RawMessage
+		if err := json.Unmarshal([]byte(pr.Secret), &outer); err != nil || len(outer) != 2 {
+			continue
+		}
+		var cond sigAllLockCondition
+		if err := json.Unmarshal(outer[1], &cond); err != nil {
+			continue
+		}
+		for _, tag := range cond.Tags {
+			if len(tag) == 2 && tag[0] == "pubkeys" {
+				return tag[1]
+			}
+		}
+	}
+	return ""
+}
+
+// legacyCohort renders the pre-cohort top-level set as a Cohort value.
+// CreatedH is left 0 here; the materialisation sets it to the fact's anchor
+// height.
+func (p Params) legacyCohort() Cohort {
+	return Cohort{
+		ID:          legacyCohortID,
+		Members:     p.Validators,
+		Threshold:   p.Threshold,
+		Max:         len(p.Validators),
+		GroupKey:    p.GroupKey,
+		FrostPublic: p.FrostPublic,
+	}
+}
+
+// ResolveBidCohort resolves the cohort a committed bid signs under. Precedence:
+//
+//  1. a non-empty cohort id WINS: it must name a present cohort, else the bid
+//     is refused with ErrMembershipUnknownCohort;
+//  2. with no id, the key in the bid's own committed proofs' `pubkeys` tag
+//     selects the cohort by group key, compared x-only;
+//  3. if no cohort matches, the bid is on the legacy set.
+//
+// The legacy case is NEVER resolved by comparing the bid's key to
+// Params.GroupKey: after a repoint Params.GroupKey names the NEW cohort, so
+// such a comparison would strand every pre-fact bid. Once the legacy set has
+// been materialised (rule 3), the scan in (2) finds it by the bid's own key;
+// the fallback (3) applies only while no cohort entry matches at all, i.e.
+// before the first materialisation, when the top-level fields still ARE the
+// legacy set.
+func (p Params) ResolveBidCohort(cohortID string, proofs []Proof) (Cohort, error) {
+	if cohortID != "" {
+		for _, c := range p.Cohorts {
+			if c.ID == cohortID {
+				return c, nil
+			}
+		}
+		return Cohort{}, ErrMembershipUnknownCohort
+	}
+	if key := pubkeysTagOf(proofs); key != "" {
+		if c, ok := p.CohortByGroupKey(key); ok {
+			return c, nil
+		}
+	}
+	return p.legacyCohort(), nil
+}
+
+// MaterialiseLegacyCohort ensures the pre-change top-level set exists as a
+// durable Cohorts entry (spec Item 1 rule 3) and returns its id. It is
+// IDEMPOTENT by key: if an entry already matches the top-level key (x-only) it
+// is REUSED, whatever its id, and nothing is appended.
+//
+// When nothing matches, one entry is appended: Max = len(Validators) (Params
+// carries no Max; leaving it 0 would make groupMin refuse every release),
+// CreatedH = anchorH (the fact's anchor height), Threshold = Params.Threshold,
+// Members = Params.Validators, FrostPublic = the top-level one verbatim, and
+// the §7.1 id.
+//
+// Every check runs BEFORE the append, so a refusal leaves Params.Cohorts
+// untouched -- the same validate-before-mutate order applyCreate/applyBid use.
+func (s *State) MaterialiseLegacyCohort(anchorH int64) (string, error) {
+	p := s.Params
+	if len(p.Validators) == 0 {
+		return "", errors.New("materialise legacy cohort: the chain has no validator roster")
+	}
+	if groupKeyX(p.GroupKey) == "" {
+		return "", errors.New("materialise legacy cohort: the chain has no legacy group key")
+	}
+	for _, c := range p.Cohorts {
+		if groupKeyX(c.GroupKey) == groupKeyX(p.GroupKey) {
+			return c.ID, nil // reuse by key; do not mint a second entry
+		}
+	}
+	for _, c := range p.Cohorts {
+		if c.ID == legacyCohortID {
+			return "", fmt.Errorf("materialise legacy cohort: id %q is already taken by a different key", legacyCohortID)
+		}
+	}
+	c := p.legacyCohort()
+	c.CreatedH = anchorH
+	s.Params.Cohorts = append(p.Cohorts, c)
+	return c.ID, nil
 }
 
 // DefaultMinIncrementBps is the raise rule the chain enforces when
