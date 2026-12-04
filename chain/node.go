@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	dbm "github.com/cometbft/cometbft-db"
 	cfg "github.com/cometbft/cometbft/config"
 	"github.com/cometbft/cometbft/crypto"
 	"github.com/cometbft/cometbft/crypto/ed25519"
@@ -30,6 +31,7 @@ import (
 	"github.com/cometbft/cometbft/p2p"
 	"github.com/cometbft/cometbft/privval"
 	"github.com/cometbft/cometbft/proxy"
+	"github.com/cometbft/cometbft/store"
 	"github.com/cometbft/cometbft/types"
 )
 
@@ -344,6 +346,41 @@ func cmdInit(args []string) {
 		len(params.Validators), params.Threshold, *root, kid, groupKey, params.SettlementSafetySec, params.BidToConsensusLatencySec)
 }
 
+// nodeDBProvider hands the node the block-store handle cmdNode already opened
+// (so the anchor seam is live before the handshake) and the ordinary provider
+// for every other database.
+func nodeDBProvider(blockStoreDB dbm.DB) cfg.DBProvider {
+	return func(ctx *cfg.DBContext) (dbm.DB, error) {
+		if ctx != nil && ctx.ID == "blockstore" {
+			return blockStoreDB, nil
+		}
+		return cfg.DefaultDBProvider(ctx)
+	}
+}
+
+// blockHashFromStore adapts the node's block store to the one anchor seam
+// (factcheck.go): the same LoadBlockMeta call the verdict publisher's transport
+// already uses (node.go startVerdictPublish). The publisher reports a missing
+// block as (ok=false); the seam wants an error, and it is ErrFactUnanchored --
+// a pruned or unknown height is a bad anchor. It is deliberately NOT
+// ErrAnchorLookupUnavailable: that name means the seam itself is unset, and
+// confusing the two hides the operational failure the seam exists to expose.
+//
+// The hash is LOWER-CASED here, for the reason verdictpublish.go:741-745
+// records: the CometBFT block store prints block hashes UPPER case while the
+// fact's schema and every parser demand lower-case hex, and BindFactAnchor
+// compares the two as strings. Normalising at this boundary is what keeps a
+// well-formed fact from being refused as "anchored to a different block".
+func blockHashFromStore(blocks *store.BlockStore) BlockHashLookup {
+	return func(height int64) (string, error) {
+		meta := blocks.LoadBlockMeta(height)
+		if meta == nil {
+			return "", fmt.Errorf("%w: no block metadata at height %d", ErrFactUnanchored, height)
+		}
+		return strings.ToLower(meta.BlockID.Hash.String()), nil
+	}
+}
+
 func cmdNode(args []string) {
 	fs := flag.NewFlagSet("node", flag.ExitOnError)
 	root := fs.String("root", "run/chain", "chain root dir")
@@ -429,8 +466,32 @@ func cmdNode(args []string) {
 	defer app.ledger.close()
 	app.retain = *retain
 	logger := cmtlog.NewFilter(cmtlog.NewTMLogger(cmtlog.NewSyncWriter(os.Stdout)), cmtlog.AllowError())
+	// THE ANCHOR SEAM IS WIRED HERE -- BEFORE node.NewNode, and UNCONDITIONALLY.
+	// Both halves of that sentence are load-bearing:
+	//
+	//   - Replay runs INSIDE NewNode (doHandshake -> ReplayBlocks), not in Start.
+	//     A block already carrying a membership fact, re-applied after a snapshot
+	//     restore, would be validated with the default seam and refused, giving an
+	//     app-hash mismatch on restart.
+	//   - The publisher block below is gated on len(relays) > 0, so a validator
+	//     started without -relay would never install the seam and would diverge on
+	//     any membership fact.
+	//
+	// The block store it reads is therefore opened HERE too: CometBFT opens it
+	// inside NewNode (node/setup.go initDBs, the first thing NewNode does) and its
+	// default provider cannot hand the same directory to a second handle, so the
+	// handle is opened here and given back to the node through the provider
+	// below. One handle, one block store state, and the seam is live before the
+	// handshake instead of merely before Start.
+	blockStoreDB, err := cfg.DefaultDBProvider(&cfg.DBContext{ID: "blockstore", Config: c})
+	check(err)
+	blockStore := store.NewBlockStore(blockStoreDB,
+		store.WithMetrics(store.NopMetrics()),
+		store.WithCompaction(c.Storage.Compact, c.Storage.CompactionInterval),
+		store.WithDBKeyLayout(c.Storage.ExperimentalKeyLayout))
+	wireBlockHashLookup(blockHashFromStore(blockStore))
 	n, err := node.NewNode(context.Background(), c, pv, nk, proxy.NewLocalClientCreator(app),
-		node.DefaultGenesisDocProviderFunc(c), cfg.DefaultDBProvider, node.DefaultMetricsProvider(c.Instrumentation), logger)
+		node.DefaultGenesisDocProviderFunc(c), nodeDBProvider(blockStoreDB), node.DefaultMetricsProvider(c.Instrumentation), logger)
 	check(err)
 	check(n.Start())
 	log.Printf("%s up: p2p %d rpc %d http %s", validatorLabel(i), p2pPort(i), rpcPort(i), meshAddr)

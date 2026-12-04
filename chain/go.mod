@@ -5,8 +5,9 @@ go 1.26.10
 require (
 	github.com/btcsuite/btcd/btcec/v2 v2.5.1
 	github.com/cometbft/cometbft v1.0.1
-	github.com/nbd-wtf/go-nostr v0.52.1
+	github.com/cometbft/cometbft-db v1.0.1
 	github.com/gorilla/websocket v1.5.3
+	github.com/nbd-wtf/go-nostr v0.52.1
 )
 
 require (
@@ -25,7 +26,6 @@ require (
 	github.com/cockroachdb/redact v1.1.5 // indirect
 	github.com/cockroachdb/tokenbucket v0.0.0-20230807174530-cc333fc44b06 // indirect
 	github.com/coder/websocket v1.8.12 // indirect
-	github.com/cometbft/cometbft-db v1.0.1 // indirect
 	github.com/cometbft/cometbft/api v1.0.0 // indirect
 	github.com/cosmos/gogoproto v1.7.0 // indirect
 	github.com/decred/dcrd/crypto/blake256 v1.1.0 // indirect

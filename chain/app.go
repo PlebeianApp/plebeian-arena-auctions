@@ -619,12 +619,17 @@ func (e *lateBid) Error() string { return e.reason }
 // (the bidder reclaims after locktime, as before).
 const maxVoids = 256
 
+// decodeTx is the FIRST gate every tx passes (CheckTx and FinalizeBlock both
+// call it), so a kind missing here is unreachable no matter what the dispatch
+// switches below handle. KindMembership is the one INBOUND kind: a validator
+// submits a membership fact as a tx, and ev.Verify() below is what
+// authenticates its signer before the fact's own roster check runs.
 func decodeTx(tx []byte) (*Event, error) {
 	var ev Event
 	if err := json.Unmarshal(tx, &ev); err != nil {
 		return nil, errors.New("tx is not a Nostr event")
 	}
-	if ev.Kind != KindCreate && ev.Kind != KindBid {
+	if ev.Kind != KindCreate && ev.Kind != KindBid && ev.Kind != KindMembership {
 		return nil, fmt.Errorf("unsupported kind %d", ev.Kind)
 	}
 	if err := ev.Verify(); err != nil {
@@ -1420,6 +1425,24 @@ func (a *App) CheckTx(_ context.Context, req *abci.CheckTxRequest) (*abci.CheckT
 		if errors.As(err, &late) {
 			return &abci.CheckTxResponse{Code: 2, Log: late.reason}, nil
 		}
+	case KindMembership:
+		// ADMISSION: every refusal whose outcome cannot change without another
+		// tx in the same block, and NO anchor resolution. CheckTx has no height
+		// of its own -- a.st.Height is H-1 -- and a rejection here is terminal
+		// for the loopback fan-out (relaysubmit.go:53-58), so a fact whose
+		// anchor simply cannot be resolved YET must be admitted and decided in
+		// FinalizeBlock instead of being dropped. The retention bound IS checked
+		// here (structurally), because a fact anchored below the window can
+		// never be decided at all.
+		//
+		// A structural refusal is Code 2, unlike the create branch above: a
+		// membership fact is submitted by a validator, which gets this answer
+		// synchronously, whereas a create's refusal has to be COMMITTED for a
+		// relay-only client that has no other way to learn it.
+		env := membershipEnv{Height: a.st.Height, Retain: a.retain}
+		if _, err = a.st.membershipCheck(ev, env); err != nil {
+			return &abci.CheckTxResponse{Code: 2, Log: err.Error()}, nil
+		}
 	}
 	if err != nil {
 		return &abci.CheckTxResponse{Code: 2, Log: err.Error()}, nil
@@ -1470,6 +1493,13 @@ func (a *App) FinalizeBlock(_ context.Context, req *abci.FinalizeBlockRequest) (
 				err = s.applyCreate(ev, now, req.Height, true)
 			case KindBid:
 				err = s.applyBid(ev, now, req.Height, true, true)
+			case KindMembership:
+				// DELIVERY: the anchor is resolved HERE, where s.Height ==
+				// req.Height makes `height < current` evaluable and the node's
+				// block store can supply the committed hash through the one seam.
+				// The retained window lives on the App (a.retain) and the
+				// appliers are *State methods, so it is passed in explicitly.
+				err = s.applyMembershipFact(ev, membershipEnv{Height: req.Height, Retain: a.retain, Resolve: true})
 			}
 		}
 		var late *lateBid

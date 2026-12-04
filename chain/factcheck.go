@@ -51,6 +51,18 @@ var blockHashLookup BlockHashLookup = func(int64) (string, error) {
 	return "", ErrAnchorLookupUnavailable
 }
 
+// wireBlockHashLookup installs the one anchor seam (factcheck.go:50). It is
+// called by cmdNode BEFORE node.NewNode and UNCONDITIONALLY -- see the block
+// comment at that call site: replay runs inside NewNode, and a validator started
+// without -relay must still bind an inbound fact's anchor or it diverges.
+func wireBlockHashLookup(lookup BlockHashLookup) {
+	if lookup == nil {
+		blockHashLookup = func(int64) (string, error) { return "", ErrAnchorLookupUnavailable }
+		return
+	}
+	blockHashLookup = lookup
+}
+
 // isValidatorIdentity reports whether an event key is one of the validators
 // committed in Params.  It is the bidder-side counterpart of
 // factSignerAllowed: that predicate governs who may PUBLISH a fact, and this

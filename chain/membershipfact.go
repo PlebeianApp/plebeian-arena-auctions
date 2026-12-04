@@ -1,0 +1,468 @@
+package main
+
+// The membership fact (kind 1453): the event that says "this is the chain's new
+// validator set" (spec §1 ITEM 2).
+//
+// WHY IT IS A FACT AND NOT A MESSAGE. Every other kind in the 1440 series is
+// published BY a validator about something the chain already did. This one is
+// INBOUND: a validator submits it as a transaction and the chain changes its own
+// committed Params because of it. That is why it needs two things nothing else
+// carries -- the new cohort's PUBLIC KEY PACKAGE (without it the aggregate at
+// frost.go:726 cannot be produced, so the new cohort could never sign) and the
+// COMPLETE APPROVAL SET (one signature from every member of the PRE-CHANGE
+// roster, all over one request id).
+//
+// ADDITION ONLY. Removal is a future kind with its own rules (it is the case
+// that can orphan an escrow); this file defines addition and nothing else.
+//
+// THE ORDER IS LOAD-BEARING (handover §4): every refusal is evaluated against
+// the PRE-CHANGE state, and only after the last one passes does the applier
+// materialise the pre-change set (Item 1 rule 3), append the new cohort and
+// repoint the top-level fields. A refused fact must leave Params byte-identical:
+// a partial mutation on a Code 2 rejection is a consensus-visible state change.
+//
+// THE ENCODING (chosen here; the validation rules above are binding):
+//
+//	content: {"schema":"arena.membership.v1","cohortId":"cohort-2",
+//	          "members":[{"pubkey","name","index"}...],"threshold":2,"max":2,
+//	          "groupKey":"02..","frostPublic":{...},"requestId":"<64 hex>",
+//	          "approvals":[{"pubkey","sig"}...],"height":N,"blockHash":"<64 hex>"}
+//	tags:    ["d", cohortId] ["height", N] ["hash", blockHash] ["p", signer]
+//
+// Members carry their FROST participant index explicitly (never inferred from
+// array position -- that is the largest unbuilt piece the design names), and the
+// cohort's package is one object, the same one `arena init -frost-public` takes,
+// because Cohort.FrostPublic is one object (Item 1).
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+
+	"github.com/btcsuite/btcd/btcec/v2"
+)
+
+const (
+	// MembershipFactSchema is the version tag every membership fact carries.
+	MembershipFactSchema = "arena.membership.v1"
+	// membershipMaxMembers is the FROST tool's own ceiling: it refuses
+	// `max > 16` and scans ids 1..=max (frost/src/main.rs:67, :50-52), so a
+	// larger cohort cannot be signed for.
+	membershipMaxMembers = 16
+	// membershipMinThreshold is the tool's floor (`min < 2` is refused,
+	// frost/src/main.rs:67). A cohort below it can never sign again.
+	membershipMinThreshold = 2
+)
+
+var (
+	// ErrMembershipNotRoster: the fact is not signed by a member of the
+	// PRE-CHANGE roster. Evaluated BEFORE applying, so a key that is only in
+	// the set the fact creates is refused.
+	ErrMembershipNotRoster = errors.New("membership_not_roster")
+	// ErrMembershipDuplicateCohort: Params.Cohorts is append-only and a cohort
+	// id is never reused. Re-issuing an id would silently redefine a key that
+	// locks may already be bound to.
+	ErrMembershipDuplicateCohort = errors.New("membership_duplicate_cohort")
+	// ErrMembershipKeyCollision: the new cohort's group key is one the chain
+	// already has (any existing cohort, or the legacy top-level key), compared
+	// x-only. Two cohorts sharing a key is not a new cohort -- it is the old
+	// key under a new name.
+	ErrMembershipKeyCollision = errors.New("membership_key_collision")
+	// ErrMembershipBadThreshold: threshold outside 2..=Max, Max > 16, or
+	// Max != len(Members). The case that bites is Threshold > Max: such a
+	// cohort can be committed yet can never sign.
+	ErrMembershipBadThreshold = errors.New("membership_bad_threshold")
+	// ErrMembershipBadMember: the member list is malformed -- a pubkey that is
+	// not 64 lowercase hex, a duplicate pubkey, or an index that is not part of
+	// a dense 1..Max permutation. The index cases and the pubkey cases share
+	// this one name on purpose: both mean "the member list is malformed".
+	ErrMembershipBadMember = errors.New("membership_bad_member")
+	// ErrMembershipApprovalIncomplete: the approval set is not one valid
+	// signature from every member of the pre-change roster over the fact's
+	// request id.
+	ErrMembershipApprovalIncomplete = errors.New("membership_approval_incomplete")
+	// ErrMembershipBadPublicKeyPackage: the fact carries no usable FROST public
+	// key package, or one whose verifying key is not the group key the fact
+	// claims. A package whose key does not match would yield shares that can
+	// never aggregate.
+	ErrMembershipBadPublicKeyPackage = errors.New("membership_bad_public_key_package")
+	// ErrMembershipBadSchema: the event is not a well-formed membership fact at
+	// all -- wrong kind, unparseable content, wrong schema tag, missing or
+	// inconsistent tags. The tx path verifies the event signature before this
+	// parser runs (decodeTx -> ev.Verify).
+	ErrMembershipBadSchema = errors.New("membership_bad_schema")
+)
+
+// MembershipApproval is one current roster member's signature over the fact's
+// request id. The signature is BIP-340 over the request id's 32 bytes.
+type MembershipApproval struct {
+	Pubkey string `json:"pubkey"`
+	Sig    string `json:"sig"`
+}
+
+// MembershipFactContent is the exact content JSON of a kind-1453 membership
+// fact.
+type MembershipFactContent struct {
+	Schema      string               `json:"schema"`
+	CohortID    string               `json:"cohortId"`
+	Members     []ValidatorKey       `json:"members"`
+	Threshold   int                  `json:"threshold"`
+	Max         int                  `json:"max"`
+	GroupKey    string               `json:"groupKey"`
+	FrostPublic json.RawMessage      `json:"frostPublic"`
+	RequestID   string               `json:"requestId"`
+	Approvals   []MembershipApproval `json:"approvals"`
+	Height      int64                `json:"height"`
+	BlockHash   string               `json:"blockHash"`
+}
+
+// BuildMembershipFactEvent builds a signed kind-1453 membership fact. The
+// schema is fixed here; the anchor and the roster identity ride in the tags
+// exactly as every other fact carries them.
+func BuildMembershipFactEvent(sk *btcec.PrivateKey, c MembershipFactContent, at int64) (*Event, error) {
+	c.Schema = MembershipFactSchema
+	body, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	tags := [][]string{
+		{"d", c.CohortID},
+		{"height", strconv.FormatInt(c.Height, 10)},
+		{"hash", c.BlockHash},
+		{"p", NostrPubkeyHex(sk)},
+	}
+	return SignEvent(sk, KindMembership, string(body), tags, at)
+}
+
+// ParseMembershipFact reads a kind-1453 membership fact as a reader would: the
+// kind, the signature, the schema, the tags cross-checked against the content,
+// the member list, the threshold arithmetic, the public key package and the
+// approval set. roster is the PRE-CHANGE roster (nil: no roster check, which is
+// the shared predicate's documented behaviour).
+//
+// Everything here is a pure function of the event and the roster: nothing in
+// this function knows the chain's current state. The state-dependent refusals
+// (a duplicate cohort id, a colliding group key, the anchor) are in
+// checkMembershipAgainstState.
+func ParseMembershipFact(ev *Event, roster map[string]ValidatorKey) (*MembershipFactContent, error) {
+	if ev == nil || ev.Kind != KindMembership {
+		kind := -1
+		if ev != nil {
+			kind = ev.Kind
+		}
+		return nil, fmt.Errorf("%w: not a membership fact (kind %d)", ErrMembershipBadSchema, kind)
+	}
+	if err := ev.Verify(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMembershipBadSchema, err)
+	}
+	var c MembershipFactContent
+	if err := json.Unmarshal([]byte(ev.Content), &c); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrMembershipBadSchema, err)
+	}
+	if c.Schema != MembershipFactSchema {
+		return nil, fmt.Errorf("%w: schema %q", ErrMembershipBadSchema, c.Schema)
+	}
+	if c.CohortID == "" {
+		return nil, fmt.Errorf("%w: the fact names no cohort", ErrMembershipBadSchema)
+	}
+
+	// The tags are the anchor and the roster identity, and every one of them is
+	// cross-checked against the content (mirroring lotevents.go:338-340).
+	tagCohort, okD := tagValue(ev.Tags, "d")
+	tagHeight, okH := tagValue(ev.Tags, "height")
+	tagHash, okHash := tagValue(ev.Tags, "hash")
+	tagPub, okP := tagValue(ev.Tags, "p")
+	if !okD || !okP {
+		return nil, fmt.Errorf("%w: the fact must carry d and p tags", ErrMembershipBadSchema)
+	}
+	if !okH || !okHash {
+		return nil, fmt.Errorf("%w: the fact must carry height and hash tags", ErrFactUnanchored)
+	}
+	if tagCohort != c.CohortID {
+		return nil, fmt.Errorf("%w: d tag names %s, content names %s", ErrMembershipBadSchema, tagCohort, c.CohortID)
+	}
+	if tagPub != ev.Pubkey {
+		return nil, fmt.Errorf("%w: p tag names %s, the fact is signed by %s", ErrMembershipBadSchema, tagPub, ev.Pubkey)
+	}
+	if tagHeight != strconv.FormatInt(c.Height, 10) || tagHash != c.BlockHash {
+		return nil, fmt.Errorf("%w: tags name height %s hash %s, content names %d %s",
+			ErrFactAnchorMismatch, tagHeight, tagHash, c.Height, c.BlockHash)
+	}
+
+	// (1) the signer must be in the PRE-CHANGE roster -- the shared predicate,
+	// whose nil-roster default is "no membership check".
+	if !factSignerAllowed(ev, roster) {
+		return nil, fmt.Errorf("%w: %s", ErrMembershipNotRoster, ev.Pubkey)
+	}
+	// (2a) the anchor must be present and sensical. Whether it can be RESOLVED
+	// is not decided here: that is the seam's business (BindFactAnchor).
+	if c.Height <= 0 || c.BlockHash == "" {
+		return nil, fmt.Errorf("%w: height %d hash %q", ErrFactUnanchored, c.Height, c.BlockHash)
+	}
+	if !lowerHex(c.BlockHash, 64) {
+		return nil, fmt.Errorf("%w: block hash %q is not 64 lowercase hex", ErrFactUnanchored, c.BlockHash)
+	}
+	if !lowerHex(c.RequestID, 64) {
+		return nil, fmt.Errorf("%w: requestId %q is not 64 lowercase hex", ErrMembershipBadSchema, c.RequestID)
+	}
+	if err := c.checkMembers(); err != nil {
+		return nil, err
+	}
+	if err := c.checkFrostPublic(); err != nil {
+		return nil, err
+	}
+	if err := c.checkApprovals(roster); err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// checkMembers enforces the member list and the threshold arithmetic: 64
+// lowercase hex pubkeys, indices a dense 1..Max permutation with no duplicate
+// pubkey or index, and 2 <= Threshold <= Max <= 16 with Max == len(Members).
+//
+// The density of the indices is what makes a below-threshold cohort impossible
+// as a fact: one index per member and Threshold <= Max together mean
+// len(Members) >= Threshold always holds. That is why there is no
+// below-threshold refusal here -- it belongs to removal.
+func (c *MembershipFactContent) checkMembers() error {
+	if len(c.Members) == 0 {
+		return fmt.Errorf("%w: the fact names no members", ErrMembershipBadMember)
+	}
+	if c.Max != len(c.Members) {
+		return fmt.Errorf("%w: max %d but %d members", ErrMembershipBadThreshold, c.Max, len(c.Members))
+	}
+	if c.Max > membershipMaxMembers {
+		return fmt.Errorf("%w: max %d exceeds the FROST ceiling of %d", ErrMembershipBadThreshold, c.Max, membershipMaxMembers)
+	}
+	if c.Threshold < membershipMinThreshold || c.Threshold > c.Max {
+		return fmt.Errorf("%w: threshold %d is outside %d..%d", ErrMembershipBadThreshold, c.Threshold, membershipMinThreshold, c.Max)
+	}
+	seenPub := make(map[string]bool, len(c.Members))
+	seenIndex := make(map[int]bool, len(c.Members))
+	for i, m := range c.Members {
+		if !lowerHex(m.Pubkey, 64) {
+			return fmt.Errorf("%w: member %d pubkey %q is not 64 lowercase hex", ErrMembershipBadMember, i, m.Pubkey)
+		}
+		if m.Index < 1 || m.Index > c.Max {
+			return fmt.Errorf("%w: member %s index %d is outside 1..%d", ErrMembershipBadMember, m.Pubkey, m.Index, c.Max)
+		}
+		if seenPub[m.Pubkey] {
+			return fmt.Errorf("%w: member %s is listed twice", ErrMembershipBadMember, m.Pubkey)
+		}
+		if seenIndex[m.Index] {
+			return fmt.Errorf("%w: index %d is used twice", ErrMembershipBadMember, m.Index)
+		}
+		seenPub[m.Pubkey] = true
+		seenIndex[m.Index] = true
+	}
+	return nil
+}
+
+// checkFrostPublic refuses a fact whose public key package does not describe the
+// group key the fact claims (compared x-only). The package is the ONLY source of
+// the new cohort's Cohort.FrostPublic: without it the aggregate cannot be
+// produced and the cohort can never sign.
+func (c *MembershipFactContent) checkFrostPublic() error {
+	if len(c.FrostPublic) == 0 {
+		return fmt.Errorf("%w: the fact carries no frostPublic", ErrMembershipBadPublicKeyPackage)
+	}
+	var pkg struct {
+		VerifyingKey string `json:"verifying_key"`
+	}
+	if err := json.Unmarshal(c.FrostPublic, &pkg); err != nil {
+		return fmt.Errorf("%w: frostPublic is not a public key package: %v", ErrMembershipBadPublicKeyPackage, err)
+	}
+	if !isPubHex(pkg.VerifyingKey) {
+		return fmt.Errorf("%w: verifying_key %q is not a compressed secp256k1 point", ErrMembershipBadPublicKeyPackage, pkg.VerifyingKey)
+	}
+	if groupKeyX(pkg.VerifyingKey) != groupKeyX(c.GroupKey) {
+		return fmt.Errorf("%w: the package's verifying key %s is not the cohort's group key %s",
+			ErrMembershipBadPublicKeyPackage, groupKeyX(pkg.VerifyingKey), groupKeyX(c.GroupKey))
+	}
+	return nil
+}
+
+// checkApprovals refuses an approval set that is not exactly one valid
+// signature from each member of the PRE-CHANGE roster over the fact's request
+// id. A partial set is refused: completeness is the whole point of carrying the
+// set in the fact.
+func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) error {
+	request, err := hex.DecodeString(c.RequestID)
+	if err != nil {
+		return fmt.Errorf("%w: requestId %q is not hex", ErrMembershipBadSchema, c.RequestID)
+	}
+	if len(roster) == 0 {
+		if len(c.Approvals) != 0 {
+			return fmt.Errorf("%w: %d approvals for a chain with no roster", ErrMembershipApprovalIncomplete, len(c.Approvals))
+		}
+		return nil
+	}
+	if len(c.Approvals) != len(roster) {
+		return fmt.Errorf("%w: %d approvals for %d roster members", ErrMembershipApprovalIncomplete, len(c.Approvals), len(roster))
+	}
+	seen := make(map[string]bool, len(roster))
+	for _, a := range c.Approvals {
+		if _, ok := roster[a.Pubkey]; !ok {
+			return fmt.Errorf("%w: an approval from %s, who is not in the pre-change roster", ErrMembershipApprovalIncomplete, a.Pubkey)
+		}
+		if seen[a.Pubkey] {
+			return fmt.Errorf("%w: %s approved twice", ErrMembershipApprovalIncomplete, a.Pubkey)
+		}
+		if !schnorrVerifyHash(request, a.Pubkey, a.Sig) {
+			return fmt.Errorf("%w: %s did not sign request %s", ErrMembershipApprovalIncomplete, a.Pubkey, c.RequestID)
+		}
+		seen[a.Pubkey] = true
+	}
+	for pubkey := range roster {
+		if !seen[pubkey] {
+			return fmt.Errorf("%w: no approval from %s", ErrMembershipApprovalIncomplete, pubkey)
+		}
+	}
+	return nil
+}
+
+// membershipEnv is what each of the two gates can supply. Admission (CheckTx)
+// has no height of its own -- a.st.Height is H-1 -- so it passes what it has and
+// Resolve=false; delivery (FinalizeBlock) knows the height it is finalising and
+// resolves the anchor.
+type membershipEnv struct {
+	// Height is the block being finalised (delivery) or the newest committed
+	// block (admission). Zero when unknown.
+	Height int64
+	// Retain is the node's retained block window (App.retain, -retain-blocks).
+	// The window lives on the App and the appliers are *State methods, so the
+	// App passes it IN -- it is not ambient state, and a fact anchored below
+	// the window would be accepted by one node and refused by another whose
+	// snapshot boundary differs, which is a consensus split.
+	Retain int64
+	// Resolve asks for the anchor to be bound to a committed block through the
+	// one seam (BindFactAnchor). Admission must never set it: an unresolvable
+	// anchor at admission would drop the fact terminally instead of deciding it
+	// at delivery.
+	Resolve bool
+}
+
+// membershipCheck runs EVERY refusal against the pre-change state and mutates
+// nothing. It is the whole of admission (CheckTx) and the first half of
+// delivery.
+func (s *State) membershipCheck(ev *Event, env membershipEnv) (*MembershipFactContent, error) {
+	// The roster is read from the PRE-CHANGE Params: the applier never repoints
+	// anything before the last refusal has passed, so this is the set the fact
+	// must be signed and approved by. Roster() is never nil, so a chain with no
+	// committed validators cannot accept a membership fact at all.
+	c, err := ParseMembershipFact(ev, s.Params.Roster())
+	if err != nil {
+		return nil, err
+	}
+	if err := s.checkMembershipAgainstState(c, env); err != nil {
+		return nil, err
+	}
+	return c, nil
+}
+
+// checkMembershipAgainstState is the state-dependent half of the validation:
+// the cohort id, the group key and the anchor.
+func (s *State) checkMembershipAgainstState(c *MembershipFactContent, env membershipEnv) error {
+	p := s.Params
+	// (3) the cohort id must be new. Params.Cohorts is append-only and an id is
+	// never reused.
+	if c.CohortID == legacyCohortID {
+		// The legacy id is reserved: applying any fact materialises the
+		// pre-change set as cohort-1 (Item 1 rule 3), so a fact naming it would
+		// collide with the entry it is about to create.
+		return fmt.Errorf("%w: %s is the reserved legacy id", ErrMembershipDuplicateCohort, c.CohortID)
+	}
+	for _, cohort := range p.Cohorts {
+		if cohort.ID == c.CohortID {
+			return fmt.Errorf("%w: %s", ErrMembershipDuplicateCohort, c.CohortID)
+		}
+	}
+	// (4) the group key must be new, compared x-only, against every existing
+	// cohort AND against the legacy top-level key.
+	x := groupKeyX(c.GroupKey)
+	for _, cohort := range p.Cohorts {
+		if groupKeyX(cohort.GroupKey) == x {
+			return fmt.Errorf("%w: %s is already the key of %s", ErrMembershipKeyCollision, x, cohort.ID)
+		}
+	}
+	if groupKeyX(p.GroupKey) == x {
+		return fmt.Errorf("%w: %s is the chain's current (pre-change) key", ErrMembershipKeyCollision, x)
+	}
+	return checkMembershipAnchor(c, env)
+}
+
+// checkMembershipAnchor decides what can be decided about the anchor without a
+// block hash, and (only at delivery) binds it through the seam.
+func checkMembershipAnchor(c *MembershipFactContent, env membershipEnv) error {
+	if c.Height <= 0 || c.BlockHash == "" {
+		return fmt.Errorf("%w: height %d hash %q", ErrFactUnanchored, c.Height, c.BlockHash)
+	}
+	if env.Height > 0 && env.Retain > 0 && c.Height < env.Height-env.Retain {
+		return fmt.Errorf("%w: anchor height %d is below the retained window (block %d, retain %d)",
+			ErrFactUnanchored, c.Height, env.Height, env.Retain)
+	}
+	if !env.Resolve {
+		return nil
+	}
+	if env.Height > 0 && c.Height >= env.Height {
+		return fmt.Errorf("%w: anchor height %d is not below the block being finalised (%d)",
+			ErrFactUnanchored, c.Height, env.Height)
+	}
+	return BindFactAnchor(c.Height, c.BlockHash)
+}
+
+// applyMembershipFact is the applier: it runs every refusal against the
+// pre-change state and, ONLY then, mutates. On a refusal nothing has been
+// written, so Params is byte-identical -- which is what makes a Code 2 rejection
+// a non-event consensus-wise.
+func (s *State) applyMembershipFact(ev *Event, env membershipEnv) error {
+	c, err := s.membershipCheck(ev, env)
+	if err != nil {
+		return err
+	}
+	return s.applyMembership(c)
+}
+
+// applyMembership writes the new cohort, in the order the handover pins:
+//
+//  1. materialise the PRE-CHANGE set as a durable Cohorts entry (Item 1 rule
+//  3. -- idempotent by key, so a chain `arena init` already gave cohort-1
+//     reuses it instead of appending a second entry with the same key;
+//  2. append the new cohort, Max = len(Members), CreatedH = the fact's anchor;
+//  3. repoint the top-level fields at it.
+//
+// It never removes or rewrites a Cohorts entry: the list is the durable history
+// and the top-level fields are the current set.
+func (s *State) applyMembership(c *MembershipFactContent) error {
+	anchorH := c.Height
+	if _, err := s.MaterialiseLegacyCohort(anchorH); err != nil {
+		return err
+	}
+	// Order the members by their explicit index: identity is the index, not the
+	// array position, and two encodings of one cohort must produce one state.
+	members := append([]ValidatorKey(nil), c.Members...)
+	sort.Slice(members, func(i, j int) bool { return members[i].Index < members[j].Index })
+	names := make([]string, 0, len(members))
+	for _, m := range members {
+		names = append(names, m.Name)
+	}
+	s.Params.Cohorts = append(s.Params.Cohorts, Cohort{
+		ID:          c.CohortID,
+		Members:     members,
+		Threshold:   c.Threshold,
+		Max:         len(members),
+		GroupKey:    c.GroupKey,
+		FrostPublic: c.FrostPublic,
+		CreatedH:    anchorH,
+	})
+	s.Params.GroupKey = c.GroupKey
+	s.Params.FrostPublic = c.FrostPublic
+	s.Params.Threshold = c.Threshold
+	s.Params.Validators = members
+	s.Params.ValidatorNames = names
+	return nil
+}

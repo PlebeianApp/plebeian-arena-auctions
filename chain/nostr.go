@@ -51,6 +51,14 @@ const (
 	KindLot                = 1449 // lot state: the committed end of a lot, the bid that moved it, and a bid's admission
 	KindRefused            = 1450 // refusal: the chain's own reason for dropping a client event
 	KindCommitteeSignature = 1451 // committee signature: the elected coordinator's FROST aggregate over a committed outcome
+	// KindMembership is the membership fact: the chain's new validator set (a
+	// cohort), carrying that cohort's FROST public key package and the complete
+	// approval set of the PRE-CHANGE roster. It is the ONE inbound kind -- a
+	// validator submits it as a tx and the chain's own Params change because of
+	// it. The join REQUEST (1455) and each APPROVAL (1456) are relay events
+	// under the off-chain model, so they are deliberately NOT chain kinds and
+	// must never be added here.
+	KindMembership = 1453 // membership fact: the new cohort, its key package and its approvals
 	// KindStatePulse is the ephemeral heartbeat twin of the 1447 commitment: a
 	// (height, app_hash, time) tick published on every publish pass so a live
 	// subscriber can place the chain's clock. NIP-01 EPHEMERAL (20000-29999):
@@ -72,6 +80,7 @@ var AuctionKinds = map[string]int{
 	"lot":                 KindLot,
 	"refused":             KindRefused,
 	"committee_signature": KindCommitteeSignature,
+	"membership":          KindMembership,
 	"state_pulse":         KindStatePulse,
 }
 
