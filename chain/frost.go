@@ -200,25 +200,45 @@ func cohortKeyDir(home string) string {
 	return filepath.Join(home, "config", "cohorts")
 }
 
-// shareIsForChain refuses a share that is not for THIS chain.
+// shareIsForGroup refuses a share that is not for the given group.
 //
 // Without this a node can start holding a perfectly valid share for the WRONG
 // group, and it only finds out when its signature is rejected — long after the
 // ceremony it was supposed to complete. The failure then looks like a signing
 // fault rather than a key-selection one.
-func shareIsForChain(fk frostKeyFile, params Params, src string) error {
-	if params.GroupKey == "" || fk.GroupKey == "" {
+func shareIsForGroup(fk frostKeyFile, groupKey, src string) error {
+	if groupKey == "" || fk.GroupKey == "" {
 		return nil // nothing committed to compare against
 	}
-	if groupKeyX(fk.GroupKey) != groupKeyX(params.GroupKey) {
+	if groupKeyX(fk.GroupKey) != groupKeyX(groupKey) {
 		return fmt.Errorf("%s is for group %s but the chain is on %s",
-			src, shortHex(fk.GroupKey), shortHex(params.GroupKey))
+			src, shortHex(fk.GroupKey), shortHex(groupKey))
 	}
 	return nil
 }
 
-// loadValidatorShare loads this node's FROST share for the chain it is about to
-// serve, choosing the cohort that THIS chain is on.
+// shareIsForChain refuses a share that is not for THIS chain's committed key.
+func shareIsForChain(fk frostKeyFile, params Params, src string) error {
+	return shareIsForGroup(fk, params.GroupKey, src)
+}
+
+// loadValidatorShare loads this node's FROST share for the chain's committed
+// key. It is the STARTUP convenience wrapper around loadShareForGroup; the
+// handlers load a share per COHORT (loadShareForCohort) so a share written by
+// `arena dkg` after the process started is picked up with no restart.
+func loadValidatorShare(home string, params Params, myPub string, posIdx int) (frostKeyFile, string, error) {
+	return loadShareForGroup(home, params.GroupKey, params.Validators, myPub, posIdx)
+}
+
+// loadShareForCohort loads this node's FROST share for ONE cohort: a share
+// whose group key is the cohort's, with the participant index derived from the
+// cohort's roster. It is called per release, not once at startup.
+func loadShareForCohort(home string, c Cohort, myPub string, posIdx int) (frostKeyFile, string, error) {
+	return loadShareForGroup(home, c.GroupKey, c.Members, myPub, posIdx)
+}
+
+// loadShareForGroup selects this node's FROST share for a given group key and
+// roster.
 //
 // TWO layouts exist and both must work:
 //
@@ -227,17 +247,16 @@ func shareIsForChain(fk frostKeyFile, params Params, src string) error {
 //  2. config/cohorts/<cohort>/frost_key.json — the distributed layout `arena dkg`
 //     writes, one directory per cohort. There is no `participant` field there,
 //     because the index is not a property of the file: it is a property of the
-//     ROSTER, so it is derived from the node's own identity and the committed
-//     Params.
+//     ROSTER, so it is derived from the node's own identity and the roster.
 //
-// The cohort is selected by GROUP KEY, not by directory name. The directory name
+// The group is selected by GROUP KEY, not by directory name. The directory name
 // is an operator's label; the group key is the thing the chain actually binds an
 // escrow to, so it is the only safe basis for the choice. Selecting by name would
 // let a rename silently change which key a node signs with.
 //
-// It returns the share and the path it came from, so startup can say WHERE the
+// It returns the share and the path it came from, so a caller can say WHERE the
 // key it is about to sign with was found.
-func loadValidatorShare(home string, params Params, myPub string, posIdx int) (frostKeyFile, string, error) {
+func loadShareForGroup(home, groupKey string, roster []ValidatorKey, myPub string, posIdx int) (frostKeyFile, string, error) {
 	legacy := filepath.Join(home, "config", "frost_key.json")
 	if kb, err := os.ReadFile(legacy); err == nil {
 		var fk frostKeyFile
@@ -247,7 +266,7 @@ func loadValidatorShare(home string, params Params, myPub string, posIdx int) (f
 		if fk.Participant != posIdx+1 {
 			return frostKeyFile{}, "", fmt.Errorf("%s belongs to another validator (it is participant %d, this node is %d)", legacy, fk.Participant, posIdx+1)
 		}
-		if err := shareIsForChain(fk, params, legacy); err != nil {
+		if err := shareIsForGroup(fk, groupKey, legacy); err != nil {
 			return frostKeyFile{}, "", err
 		}
 		return fk, legacy, nil
@@ -261,7 +280,7 @@ func loadValidatorShare(home string, params Params, myPub string, posIdx int) (f
 
 	// Index from the ROSTER, not from the file or the directory name. The roster
 	// is committed Params, which is the identity root the mesh cannot forge.
-	idx, inRoster := validatorIndexFor(params, myPub)
+	idx, inRoster := validatorIndexIn(roster, myPub)
 
 	var seen []string
 	for _, e := range entries {
@@ -277,7 +296,7 @@ func loadValidatorShare(home string, params Params, myPub string, posIdx int) (f
 		if err := json.Unmarshal(kb, &fk); err != nil {
 			return frostKeyFile{}, "", fmt.Errorf("%s is not valid JSON: %w", path, err)
 		}
-		if groupKeyX(fk.GroupKey) != groupKeyX(params.GroupKey) {
+		if groupKeyX(fk.GroupKey) != groupKeyX(groupKey) {
 			seen = append(seen, fmt.Sprintf("%s (group %s)", e.Name(), shortHex(fk.GroupKey)))
 			continue
 		}
@@ -292,7 +311,7 @@ func loadValidatorShare(home string, params Params, myPub string, posIdx int) (f
 		return frostKeyFile{}, "", fmt.Errorf("no cohort under %s holds a FROST key", dir)
 	}
 	return frostKeyFile{}, "", fmt.Errorf("no cohort key matches the chain's group key %s; the cohorts present are: %s",
-		shortHex(params.GroupKey), strings.Join(seen, ", "))
+		shortHex(groupKey), strings.Join(seen, ", "))
 }
 
 // frostDKG runs the three-round key ceremony for four participants. Each
@@ -423,6 +442,21 @@ func (s *frostSessions) take(id string) (frostSession, bool) {
 	return v, ok
 }
 
+// peek returns a session WITHOUT consuming it. handleShare needs the bid a
+// session belongs to in order to resolve the COHORT whose roster the signed
+// envelope must be checked against -- and that check runs BEFORE the session is
+// taken, so an unauthenticated caller can never burn another validator's
+// nonces (meshenvelope.go, issue A1).
+func (s *frostSessions) peek(id string) (frostSession, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.m[id]
+	if ok && time.Now().After(v.exp) {
+		return v, false
+	}
+	return v, ok
+}
+
 // signingPackageMessage reads the message a signing package commits to.
 func signingPackageMessage(sp json.RawMessage) (string, error) {
 	var p struct {
@@ -436,24 +470,32 @@ func signingPackageMessage(sp json.RawMessage) (string, error) {
 
 // releaseCoordinator runs a FROST signing round for the elected validator
 // node. It holds no key material: it only relays commitments and shares, then
-// aggregates them into one BIP-340 signature with the public key package from
-// genesis.
+// aggregates them into one BIP-340 signature with the PUBLIC KEY PACKAGE OF
+// THE COHORT THE RELEASE IS FOR.
 type releaseCoordinator struct {
-	pkp      json.RawMessage
-	groupKey string
-	post     func(i int, path string, body any, out any) (int, error)
-	params   Params // genesis app state: the roster the election reads, and the keyset
-	// id is this node's OWN participant index (1-based) and sk signs its round
-	// messages.  Both are set by the caller after loadCoordinator: without them
-	// the coordinator cannot produce a signed envelope, and a peer would refuse
-	// its requests (meshenvelope.go, issue A1).
+	post func(i int, path string, body any, out any) (int, error)
+	// params returns the LIVE committed Params. It is a FUNCTION, not a value:
+	// the genesis file is never rewritten by a committed fact, so a Params
+	// captured at startup goes stale at the first repoint and the coordinator
+	// would sign under a key the chain has left (spec Item 3).
+	params func() Params
+	// id is this node's OWN participant index (1-based) in the chain-level
+	// roster. It is a FALLBACK only: a release recomputes the index within the
+	// release's COHORT, because a node's position can differ per cohort. sk
+	// signs its round messages.  Without both a peer refuses its requests
+	// (meshenvelope.go, issue A1).
 	id     int
 	sk     *btcec.PrivateKey
 	peers  []string
 	client *http.Client
 }
 
-func loadCoordinator(root string, post func(int, string, any, any) (int, error)) (*releaseCoordinator, error) {
+func loadCoordinator(root string, post func(int, string, any, any) (int, error), params func() Params) (*releaseCoordinator, error) {
+	// The genesis file is read ONLY to fail early on a root that carries no
+	// FROST key at all. Its Params are deliberately NOT held: the genesis file
+	// is never rewritten by a committed fact, so the key it names is stale the
+	// moment a cohort is repointed to. Every release resolves its cohort from
+	// params() -- live committed state -- instead.
 	b, err := os.ReadFile(filepath.Join(homeOf(root, 0), "config", "genesis.json"))
 	if err != nil {
 		return nil, err
@@ -467,7 +509,10 @@ func loadCoordinator(root string, post func(int, string, any, any) (int, error))
 	if g.AppState.GroupKey == "" || len(g.AppState.FrostPublic) == 0 {
 		return nil, errors.New("genesis has no FROST group key: re-run arena init")
 	}
-	return &releaseCoordinator{pkp: g.AppState.FrostPublic, groupKey: g.AppState.GroupKey, post: post, params: g.AppState}, nil
+	if params == nil {
+		return nil, errors.New("loadCoordinator: no committed-params accessor: the coordinator must never sign from genesis state")
+	}
+	return &releaseCoordinator{post: post, params: params}, nil
 }
 
 type releaseResult struct {
@@ -491,19 +536,37 @@ func (rc *releaseCoordinator) Release(req SignReq) (int, releaseResult) {
 }
 
 func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) {
-	res := releaseResult{GroupKey: rc.groupKey, Cosigners: []string{}, Refusals: []map[string]string{}}
+	// Resolve the cohort PER RELEASE, from LIVE committed Params. This is what
+	// makes a cohort that arrived after the process started visible to the
+	// next release with no restart, and it is the only place the signing key,
+	// the quorum, the roster and the public key package come from.
+	var head struct {
+		Cohort string `json:"cohort"`
+	}
+	_ = json.Unmarshal(req, &head)
+	empty := func(err error) (int, releaseResult) {
+		return 409, releaseResult{GroupKey: "", Cosigners: []string{}, Refusals: []map[string]string{}, Error: err.Error()}
+	}
+	if rc.params == nil {
+		return empty(errors.New("coordinator has no committed-params accessor"))
+	}
+	c, err := rc.params().releaseCohort(head.Cohort)
+	if err != nil {
+		return empty(err)
+	}
+	res := releaseResult{GroupKey: c.GroupKey, Cosigners: []string{}, Refusals: []map[string]string{}}
 	exclude := map[int]bool{}
 	// How many validators may be dropped and still reach the quorum. Derived, so
 	// a larger set tolerates proportionally more refusals instead of being capped
 	// by a number the binary was built with.
-	maxRetries := rc.groupMax()
-	if m, err := rc.groupMin(); err == nil {
-		maxRetries = rc.groupMax() - m
+	maxRetries := cohortMax(c)
+	if m, err := cohortMin(c); err == nil {
+		maxRetries = cohortMax(c) - m
 	}
 	var code int
 	for attempt := 0; attempt < 2; attempt++ {
 		var failed []int
-		code, failed = rc.round(req, exclude, &res)
+		code, failed = rc.round(req, exclude, &res, c)
 		if code == 200 || len(failed) == 0 {
 			return code, res
 		}
@@ -561,8 +624,8 @@ func pickSigners(commits []frostCommit, min int) ([]frostCommit, string) {
 // (meshenvelope.go, issue A1). If the coordinator has no signing identity this
 // fails closed: an unsigned round message would be refused by the peer anyway,
 // and silently falling back would hide a misconfiguration.
-func (rc *releaseCoordinator) postSigned(i int, path string, body any, out any, session string) (int, error) {
-	if rc.sk == nil || rc.id <= 0 {
+func (rc *releaseCoordinator) postSigned(i int, path string, body any, out any, session string, sendID int) (int, error) {
+	if rc.sk == nil || sendID <= 0 {
 		return 0, errors.New("mesh envelope: this coordinator has no signing identity")
 	}
 	if rc.peers == nil || i < 0 || i >= len(rc.peers) {
@@ -572,7 +635,7 @@ func (rc *releaseCoordinator) postSigned(i int, path string, body any, out any, 
 	if cl == nil {
 		cl = &http.Client{Timeout: 4 * time.Second}
 	}
-	return sendMeshRequest(cl, "http://"+rc.peers[i]+path, path, rc.sk, rc.id, session, body, out, time.Now())
+	return sendMeshRequest(cl, "http://"+rc.peers[i]+path, path, rc.sk, sendID, session, body, out, time.Now())
 }
 
 // validatorNames produces the roster's display names for a set of ANY size. The
@@ -597,42 +660,61 @@ func validatorLabel(i int) string {
 	return fmt.Sprintf("Validator %d", i+1)
 }
 
-// groupMax is how many validators THIS chain declares. It is read from the
-// committed roster, never compiled in: a set has to be extensible past four, and
-// any count baked into the binary would cap it at whatever the binary was built
-// for.
-func (rc *releaseCoordinator) groupMax() int {
-	if n := len(rc.params.Validators); n > 0 {
-		return n
+// cohortMax is how many validators a COHORT declares. It is the cohort
+// record's own size -- never the chain-level roster, and never the compiled
+// frostLegacyMax: a cohort that silently fell back to a legacy quorum is
+// exactly the failure Item 3 exists to prevent.
+//
+// A cohort's Max is authoritative (Item 2 requires Max == len(Members) for
+// every cohort it admits). Only the chain-level LEGACY set has a declared size
+// and no members -- a genesis that predates the roster -- and it carries Max
+// for exactly that reason; a cohort with neither has no size, and cohortMin
+// then refuses every release.
+func cohortMax(c Cohort) int {
+	if c.Max > 0 {
+		return c.Max
 	}
-	return frostLegacyMax
+	return len(c.Members)
 }
 
-// groupMin is the quorum the chain declares.
+// cohortMin is the quorum a cohort declares.
 //
-// It REFUSES rather than guessing when the chain declares none. A quorum is the
-// one number that decides how many validators have to collude, so inventing a
-// default here would silently weaken every escrow the node signs for — the exact
-// failure this constant existed to prevent, arriving by a different door.
-func (rc *releaseCoordinator) groupMin() (int, error) {
-	m := rc.params.Threshold
+// It REFUSES rather than guessing when the cohort declares none. A quorum is
+// the one number that decides how many validators have to collude, so
+// inventing a default here would silently weaken every escrow the node signs
+// for -- the exact failure the compiled constant existed to prevent, arriving
+// by a different door.
+func cohortMin(c Cohort) (int, error) {
+	m := c.Threshold
 	if m <= 0 {
-		return 0, fmt.Errorf("the chain declares no threshold, so this node cannot know how many shares a release needs (roster of %d)", rc.groupMax())
+		return 0, fmt.Errorf("cohort %q declares no threshold, so this node cannot know how many shares a release needs (roster of %d)", c.ID, cohortMax(c))
 	}
-	if m > rc.groupMax() {
-		return 0, fmt.Errorf("the chain declares threshold %d for a roster of only %d", m, rc.groupMax())
+	if m > cohortMax(c) {
+		return 0, fmt.Errorf("cohort %q declares threshold %d for a roster of only %d", c.ID, m, cohortMax(c))
 	}
 	return m, nil
 }
 
-// round is one commit + sign round. failed lists validators (0-based) whose
-// round-2 share failed, so the caller can retry without them.
-func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, res *releaseResult) (int, []int) {
-	n := rc.groupMax()
-	thresh, err := rc.groupMin()
+// round is one commit + sign round for a COHORT. failed lists validators
+// (0-based) whose round-2 share failed, so the caller can retry without them.
+// The size, the quorum, the roster the peers are addressed by, the sender's
+// participant index and the public key package all come from c.
+func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, res *releaseResult, c Cohort) (int, []int) {
+	n := cohortMax(c)
+	thresh, err := cohortMin(c)
 	if err != nil {
 		res.Error = err.Error()
 		return 409, nil
+	}
+	// The sender's participant index is the COHORT's, not the chain-level
+	// position: the signed envelope binds it and the receiver checks it against
+	// the cohort's roster, so a node whose position changed across a repoint
+	// must speak with the index it holds in THIS cohort.
+	sendID := rc.id
+	if rc.sk != nil {
+		if id, ok := validatorIndexIn(c.Members, NostrPubkeyHex(rc.sk)); ok {
+			sendID = id
+		}
 	}
 	commits := make([]frostCommit, n)
 	var wg sync.WaitGroup
@@ -644,33 +726,33 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 		wg.Add(1)
 		go func(i int) {
 			defer wg.Done()
-			c := frostCommit{Validator: validatorLabel(i)}
-			code, err := rc.postSigned(i, "/frost/commit", req, &c, "")
+			cmt := frostCommit{Validator: validatorLabel(i)}
+			code, err := rc.postSigned(i, "/frost/commit", req, &cmt, "", sendID)
 			if err != nil {
-				c.Error = "offline"
-			} else if code != 200 && c.Error == "" {
-				c.Error = fmt.Sprintf("http %d", code)
+				cmt.Error = "offline"
+			} else if code != 200 && cmt.Error == "" {
+				cmt.Error = fmt.Sprintf("http %d", code)
 			}
-			if c.Error == "" && c.Participant != i+1 {
-				c.Error = "wrong participant"
+			if cmt.Error == "" && cmt.Participant != i+1 {
+				cmt.Error = "wrong participant"
 			}
-			commits[i] = c
+			commits[i] = cmt
 		}(i)
 	}
 	wg.Wait()
 	var reasons []string
 	res.Refusals = res.Refusals[:0]
-	for _, c := range commits {
-		if c.Error != "" {
-			res.Refusals = append(res.Refusals, map[string]string{"validator": c.Validator, "error": c.Error})
-			reasons = append(reasons, c.Validator+": "+c.Error)
+	for _, cmt := range commits {
+		if cmt.Error != "" {
+			res.Refusals = append(res.Refusals, map[string]string{"validator": cmt.Validator, "error": cmt.Error})
+			reasons = append(reasons, cmt.Validator+": "+cmt.Error)
 		}
 	}
 	chosen, msg := pickSigners(commits, thresh)
 	if len(chosen) < thresh {
 		nok := 0
-		for _, c := range commits {
-			if c.Error == "" {
+		for _, cmt := range commits {
+			if cmt.Error == "" {
 				nok++
 			}
 		}
@@ -681,8 +763,8 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 		return 409, nil
 	}
 	cm := map[string]json.RawMessage{}
-	for _, c := range chosen {
-		cm[strconv.Itoa(c.Participant)] = c.Commitments
+	for _, cmt := range chosen {
+		cm[strconv.Itoa(cmt.Participant)] = cmt.Commitments
 	}
 	var sp struct {
 		SigningPackage json.RawMessage `json:"signing_package"`
@@ -695,24 +777,24 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 	var smu sync.Mutex
 	var failed []string
 	var failedIdx []int
-	for _, c := range chosen {
+	for _, cmt := range chosen {
 		wg.Add(1)
-		go func(c frostCommit) {
+		go func(cmt frostCommit) {
 			defer wg.Done()
 			var o struct {
 				Share json.RawMessage `json:"share"`
 				Error string          `json:"error"`
 			}
-			code, err := rc.postSigned(c.Participant-1, "/frost/sign", map[string]any{"session": c.Session, "signing_package": sp.SigningPackage}, &o, c.Session)
+			code, err := rc.postSigned(cmt.Participant-1, "/frost/sign", map[string]any{"session": cmt.Session, "signing_package": sp.SigningPackage}, &o, cmt.Session, sendID)
 			smu.Lock()
 			defer smu.Unlock()
 			if err != nil || code != 200 || len(o.Share) == 0 {
-				failed = append(failed, fmt.Sprintf("%s: %s", c.Validator, firstNonEmpty(o.Error, "no share")))
-				failedIdx = append(failedIdx, c.Participant-1)
+				failed = append(failed, fmt.Sprintf("%s: %s", cmt.Validator, firstNonEmpty(o.Error, "no share")))
+				failedIdx = append(failedIdx, cmt.Participant-1)
 				return
 			}
-			shares[strconv.Itoa(c.Participant)] = o.Share
-		}(c)
+			shares[strconv.Itoa(cmt.Participant)] = o.Share
+		}(cmt)
 	}
 	wg.Wait()
 	if len(failed) > 0 {
@@ -723,18 +805,20 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 		Signature string `json:"signature"`
 		GroupKey  string `json:"group_key"`
 	}
-	if err := frostCall("aggregate", map[string]any{"signing_package": sp.SigningPackage, "shares": shares, "public_key_package": rc.pkp}, &agg); err != nil {
+	// The COHORT's public key package, resolved per release: the aggregate is
+	// only a valid signature for this escrow under this cohort's key.
+	if err := frostCall("aggregate", map[string]any{"signing_package": sp.SigningPackage, "shares": shares, "public_key_package": c.FrostPublic}, &agg); err != nil {
 		res.Error = "aggregate failed: " + err.Error()
 		return 502, nil
 	}
 	// Independent check in Go before anything reaches the mint.
 	h, _ := hex.DecodeString(msg)
-	if agg.GroupKey != rc.groupKey || !schnorrVerifyHash(h, rc.groupKey, agg.Signature) {
-		res.Error = "aggregated signature does not verify"
+	if groupKeyX(agg.GroupKey) != groupKeyX(c.GroupKey) || !schnorrVerifyHash(h, c.GroupKey, agg.Signature) {
+		res.Error = "aggregated signature does not verify under the cohort's key"
 		return 502, nil
 	}
-	for _, c := range chosen {
-		res.Cosigners = append(res.Cosigners, c.Validator)
+	for _, cmt := range chosen {
+		res.Cosigners = append(res.Cosigners, cmt.Validator)
 	}
 	res.Signature = agg.Signature
 	return 200, nil

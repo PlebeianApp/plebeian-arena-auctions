@@ -38,60 +38,63 @@ func TestPickSignersServesAnyQuorum(t *testing.T) {
 	}
 }
 
-// groupMax/groupMin read the committed roster and threshold.
+// cohortMax/cohortMin read the committed cohort's roster and threshold.
 func TestCoordinatorDerivesItsSizeAndQuorum(t *testing.T) {
-	pair := Params{
-		Threshold:  2,
-		Validators: []ValidatorKey{{Pubkey: "a", Index: 1}, {Pubkey: "b", Index: 2}},
+	pair := Cohort{
+		ID:        "cohort-1",
+		Threshold: 2,
+		Members:   []ValidatorKey{{Pubkey: "a", Index: 1}, {Pubkey: "b", Index: 2}},
 	}
-	rc := &releaseCoordinator{params: pair}
-	if got := rc.groupMax(); got != 2 {
-		t.Errorf("groupMax = %d, want 2 (the roster length)", got)
+	if got := cohortMax(pair); got != 2 {
+		t.Errorf("cohortMax = %d, want 2 (the cohort's roster length)", got)
 	}
-	if m, err := rc.groupMin(); err != nil || m != 2 {
-		t.Errorf("groupMin = %d, %v; want 2, nil", m, err)
+	if m, err := cohortMin(pair); err != nil || m != 2 {
+		t.Errorf("cohortMin = %d, %v; want 2, nil", m, err)
 	}
 
 	// Nine validators, seven needed.
-	nine := Params{Threshold: 7, Validators: make([]ValidatorKey, 9)}
-	rc9 := &releaseCoordinator{params: nine}
-	if got := rc9.groupMax(); got != 9 {
-		t.Errorf("groupMax = %d, want 9", got)
+	nine := Cohort{ID: "cohort-2", Threshold: 7, Members: make([]ValidatorKey, 9)}
+	if got := cohortMax(nine); got != 9 {
+		t.Errorf("cohortMax = %d, want 9", got)
 	}
-	if m, _ := rc9.groupMin(); m != 7 {
-		t.Errorf("groupMin = %d, want 7", m)
+	if m, _ := cohortMin(nine); m != 7 {
+		t.Errorf("cohortMin = %d, want 7", m)
 	}
 }
 
-// A chain that declares NO threshold must be refused, not guessed at. Inventing a
+// A cohort that declares NO threshold must be refused, not guessed at. Inventing a
 // default here would silently pick how many validators have to collude — the exact
 // weakening the compiled constant existed to prevent, arriving by a different door.
 func TestCoordinatorRefusesAnUndeclaredQuorum(t *testing.T) {
-	rc := &releaseCoordinator{params: Params{Validators: make([]ValidatorKey, 4)}}
-	_, err := rc.groupMin()
+	_, err := cohortMin(Cohort{ID: "cohort-2", Members: make([]ValidatorKey, 4)})
 	if err == nil {
-		t.Fatal("a chain with no declared threshold was accepted; the quorum was guessed")
+		t.Fatal("a cohort with no declared threshold was accepted; the quorum was guessed")
 	}
 	if !strings.Contains(err.Error(), "no threshold") {
 		t.Errorf("the refusal does not say what is missing: %v", err)
 	}
 
-	// And a threshold ABOVE the roster can never be met, so it must be refused too.
-	bad := &releaseCoordinator{params: Params{Threshold: 5, Validators: make([]ValidatorKey, 4)}}
-	if _, err := bad.groupMin(); err == nil {
+	// And a threshold ABOVE the cohort's roster can never be met, so it must be
+	// refused too.
+	bad := Cohort{ID: "cohort-2", Threshold: 5, Members: make([]ValidatorKey, 4)}
+	if _, err := cohortMin(bad); err == nil {
 		t.Error("accepted a threshold of 5 for a roster of 4")
 	}
 }
 
 // A genesis that predates the roster still resolves a size, so the fallback is a
-// number rather than a panic.
+// number rather than a panic. It survives ONLY on the chain-level legacy set: a
+// real cohort never inherits it.
 func TestLegacyGenesisStillResolvesASize(t *testing.T) {
-	rc := &releaseCoordinator{params: Params{Threshold: frostLegacyMin}}
-	if got := rc.groupMax(); got != frostLegacyMax {
-		t.Errorf("groupMax = %d for a rostersless genesis, want the legacy %d", got, frostLegacyMax)
+	c, err := (Params{Threshold: frostLegacyMin}).releaseCohort("")
+	if err != nil {
+		t.Fatalf("a pre-roster genesis must still resolve: %v", err)
 	}
-	if m, err := rc.groupMin(); err != nil || m != frostLegacyMin {
-		t.Errorf("groupMin = %d, %v; want %d, nil", m, err, frostLegacyMin)
+	if got := cohortMax(c); got != frostLegacyMax {
+		t.Errorf("cohortMax = %d for a rostersless genesis, want the legacy %d", got, frostLegacyMax)
+	}
+	if m, err := cohortMin(c); err != nil || m != frostLegacyMin {
+		t.Errorf("cohortMin = %d, %v; want %d, nil", m, err, frostLegacyMin)
 	}
 }
 

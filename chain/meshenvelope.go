@@ -139,11 +139,21 @@ func signMeshEnvelope(sk *btcec.PrivateKey, route string, participant int, sessi
 }
 
 // verifyMeshEnvelope checks an incoming envelope against the body it arrived
-// with, the route it arrived on, and the roster this node trusts.
+// with, the route it arrived on, and the chain-level roster. It is the wrapper
+// for callers that have only a Params; a /frost/* handler must use
+// verifyMeshEnvelopeFor with the roster of the COHORT the round is for.
 //
 // It refuses BY NAME — never a silent accept and never a bare timeout — so an
 // operator can tell a misconfigured peer from an attacker.
 func verifyMeshEnvelope(env meshEnvelope, route string, body []byte, now time.Time, params Params) error {
+	return verifyMeshEnvelopeFor(env, route, body, now, params.Validators)
+}
+
+// verifyMeshEnvelopeFor checks an incoming envelope against a SPECIFIC roster.
+// The roster is the COHORT's members for a /frost/* round: checking a joiner
+// against the chain-level roster is what leaves it 401 on /frost/commit and
+// /frost/sign for every cohort it actually belongs to.
+func verifyMeshEnvelopeFor(env meshEnvelope, route string, body []byte, now time.Time, roster []ValidatorKey) error {
 	if env.Route != route {
 		return fmt.Errorf("mesh envelope: signed for route %q, arrived on %q", env.Route, route)
 	}
@@ -168,10 +178,10 @@ func verifyMeshEnvelope(env meshEnvelope, route string, body []byte, now time.Ti
 	if d := now.Unix() - env.SentAt; d > meshEnvelopeSkewSec || d < -meshEnvelopeSkewSec {
 		return fmt.Errorf("mesh envelope: sent_at is %d s from our clock, outside the %d s window", d, meshEnvelopeSkewSec)
 	}
-	// The declared identity must be a real validator, and the participant index
-	// must be THAT validator's index.  This is the binding the ACL cannot give:
-	// a peer cannot name an index it does not hold.
-	idx, ok := validatorIndexFor(params, env.Pubkey)
+	// The declared identity must be a real validator of THIS roster, and the
+	// participant index must be THAT validator's index.  This is the binding
+	// the ACL cannot give: a peer cannot name an index it does not hold.
+	idx, ok := validatorIndexIn(roster, env.Pubkey)
 	if !ok {
 		return fmt.Errorf("mesh envelope: signer %s is not on the validator roster", shortHex(env.Pubkey))
 	}
@@ -202,18 +212,25 @@ func verifyMeshEnvelope(env meshEnvelope, route string, body []byte, now time.Ti
 	return nil
 }
 
-// validatorIndexFor returns the 1-based participant index of a roster pubkey.
-// The roster is committed Params — the identity root the mesh cannot forge.
+// validatorIndexFor returns the 1-based participant index of a roster pubkey in
+// the chain-level roster.
 func validatorIndexFor(params Params, pubkey string) (int, bool) {
+	return validatorIndexIn(params.Validators, pubkey)
+}
+
+// validatorIndexIn returns the 1-based participant index of a roster pubkey in
+// a GIVEN roster. The roster is committed Params — the identity root the mesh
+// cannot forge — and for a /frost/* round it is the COHORT's member list.
+func validatorIndexIn(roster []ValidatorKey, pubkey string) (int, bool) {
 	want := strings.ToLower(pubkey)
-	for _, v := range params.Validators {
+	for _, v := range roster {
 		if strings.ToLower(v.Pubkey) == want {
 			if v.Index > 0 {
 				return v.Index, true
 			}
 			// Fall back to position when Index is unset, matching the node's own
 			// positional convention (names[i], fk.Participant == i+1).
-			for j, w := range params.Validators {
+			for j, w := range roster {
 				if strings.EqualFold(w.Pubkey, want) {
 					return j + 1, true
 				}

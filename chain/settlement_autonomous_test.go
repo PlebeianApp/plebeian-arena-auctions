@@ -115,7 +115,11 @@ func TestCommitteeSignatureNormalisesTheStoreCase(t *testing.T) {
 		t.Fatalf("committee-signature events = %d, want 1", len(evs))
 	}
 	// The published fact is lower-case throughout, so the app's strict parser accepts it.
-	if _, err := ParseCommitteeSignature(evs[0], map[string]ValidatorKey{evs[0].Pubkey: {Pubkey: evs[0].Pubkey}}, a.st.Params.GroupKey); err != nil {
+	ck, err := committeeGroupKeyFor(a.st, bid.ID)
+	if err != nil {
+		t.Fatalf("resolve the committee key: %v", err)
+	}
+	if _, err := ParseCommitteeSignature(evs[0], map[string]ValidatorKey{evs[0].Pubkey: {Pubkey: evs[0].Pubkey}}, ck); err != nil {
 		t.Fatalf("the published fact must parse back: %v", err)
 	}
 }
@@ -249,7 +253,14 @@ func TestPublished1451VerifiesAgainstCommittedDigestAndDestinations(t *testing.T
 	if len(evs) != 1 {
 		t.Fatalf("committee-signature events = %d, want 1", len(evs))
 	}
-	c, err := ParseCommitteeSignature(evs[0], map[string]ValidatorKey{evs[0].Pubkey: {Pubkey: evs[0].Pubkey}}, a.st.Params.GroupKey)
+	// The parser is handed the COHORT's key, resolved from the bid it names --
+	// never the chain-level top-level key (which names the NEW cohort after a
+	// repoint).
+	ck, err := committeeGroupKeyFor(a.st, bid.ID)
+	if err != nil {
+		t.Fatalf("resolve the committee key: %v", err)
+	}
+	c, err := ParseCommitteeSignature(evs[0], map[string]ValidatorKey{evs[0].Pubkey: {Pubkey: evs[0].Pubkey}}, ck)
 	if err != nil {
 		t.Fatal(err)
 	}

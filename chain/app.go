@@ -227,6 +227,109 @@ func (p Params) ResolveBidCohort(cohortID string, proofs []Proof) (Cohort, error
 	return p.legacyCohort(), nil
 }
 
+// CohortByID returns the cohort with this id, or false. The id is the durable
+// handle a committed Bid carries; unlike a group key it survives a repoint.
+func (p Params) CohortByID(id string) (Cohort, bool) {
+	if id == "" {
+		return Cohort{}, false
+	}
+	for _, c := range p.Cohorts {
+		if c.ID == id {
+			return c, true
+		}
+	}
+	return Cohort{}, false
+}
+
+// bidCohortStamp is the cohort a NEW bid binds to: the id of the cohort whose
+// key is the committed top-level GroupKey, or "" while the chain has no
+// Cohorts at all. "" is what keeps a cohort-less chain's committed encoding
+// byte-identical to one that predates the field, and it is the LEGACY state
+// Item 1 rule 2 describes -- never an id invented for the top-level fields.
+func (p Params) bidCohortStamp() string {
+	if c, ok := p.CohortByGroupKey(p.GroupKey); ok {
+		return c.ID
+	}
+	return ""
+}
+
+// chainLevelLegacyCohort renders the top-level set for a chain with NO cohort
+// record at all. It is the ONLY place the compiled frostLegacyMax/Min defaults
+// survive: a genesis that predates the roster has no other source for a size
+// or a quorum, and applying them anywhere else would silently hand a real
+// cohort a legacy quorum -- the failure Item 3 exists to prevent.
+func (p Params) chainLevelLegacyCohort() Cohort {
+	c := p.legacyCohort()
+	if len(c.Members) == 0 {
+		c.Max = frostLegacyMax
+		if c.Threshold <= 0 {
+			c.Threshold = frostLegacyMin
+		}
+	}
+	return c
+}
+
+// currentCohort is the set the chain is ON now: the cohort whose key is the
+// committed top-level GroupKey, or the chain-level legacy set while no cohort
+// record exists. It is what a NEW bid binds to and what startup uses to pick
+// the node's own share.
+func (p Params) currentCohort() (Cohort, error) {
+	if c, ok := p.CohortByGroupKey(p.GroupKey); ok {
+		return c, nil
+	}
+	if len(p.Cohorts) == 0 {
+		return p.chainLevelLegacyCohort(), nil
+	}
+	return Cohort{}, ErrMembershipUnknownCohort
+}
+
+// releaseCohort resolves, from LIVE committed Params, the cohort a release
+// signs under. It is the per-release resolution Item 3 requires: the
+// coordinator must never act on a Params captured at genesis, because the
+// genesis file is never rewritten by a committed fact and its key goes stale
+// at the first repoint.
+//
+// cohortID is the id a committed Bid carries (or the legacy id a chain-level
+// resolution minted). "" means the chain has no cohort record and the
+// top-level fields ARE the set. A non-empty id that names no cohort is an
+// integrity error, refused by name -- never attributed to whatever the
+// top-level fields describe now.
+func (p Params) releaseCohort(cohortID string) (Cohort, error) {
+	if cohortID != "" {
+		if c, ok := p.CohortByID(cohortID); ok {
+			return c, nil
+		}
+		// A cohort-less chain has no Cohorts entry, yet ResolveBidCohort still
+		// names its chain-level set legacyCohortID. That name resolves only
+		// while no record exists: once one does, the legacy set is a real
+		// entry and a missing id is genuinely unknown.
+		if len(p.Cohorts) == 0 && cohortID == legacyCohortID {
+			return p.chainLevelLegacyCohort(), nil
+		}
+		return Cohort{}, ErrMembershipUnknownCohort
+	}
+	if len(p.Cohorts) > 0 {
+		return Cohort{}, ErrMembershipUnknownCohort
+	}
+	return p.chainLevelLegacyCohort(), nil
+}
+
+// committeeGroupKeyFor is the key a kind-1451 aggregate for bidID must verify
+// under, resolved from committed state: the cohort the bid is escrowed on,
+// never the chain-level top-level key (which names the NEW cohort after a
+// repoint). ParseCommitteeSignature's callers hand it this key.
+func committeeGroupKeyFor(st *State, bidID string) (string, error) {
+	b, ok := st.Bids[bidID]
+	if !ok {
+		return "", fmt.Errorf("%w: no committed bid %s", ErrMembershipUnknownCohort, shortHex(bidID))
+	}
+	c, err := st.Params.ResolveBidCohort(b.Cohort, b.Proofs)
+	if err != nil {
+		return "", err
+	}
+	return c.GroupKey, nil
+}
+
 // MaterialiseLegacyCohort ensures the pre-change top-level set exists as a
 // durable Cohorts entry (spec Item 1 rule 3) and returns its id. It is
 // IDEMPOTENT by key: if an entry already matches the top-level key (x-only) it
@@ -385,6 +488,21 @@ type Bid struct {
 	// as-is.
 	EstablishedEnd   int64 `json:"establishedEnd,omitempty"`   // the end this bid committed by extending the lot
 	ExtensionOrdinal int   `json:"extensionOrdinal,omitempty"` // the lot's extension count after this bid's move (1 for the first)
+	// Cohort is the id of the validator cohort this bid's escrow is bound to,
+	// stamped by the CHAIN at admission from the committed top-level fields
+	// (spec Item 3). BidContent has no cohort field, so a bidder cannot choose
+	// one -- the chain assigns it, and that is what makes it trustworthy. It
+	// is the durable record of which key this escrow settles under after the
+	// top-level fields have been repointed at a newer cohort; the `pubkeys`
+	// tag scan (ResolveBidCohort) is the fallback for a bid admitted before
+	// the field existed.
+	//
+	// omitempty is MANDATORY, not style: "" is the LEGACY state (a bid on a
+	// chain with no Cohorts), and snapshot.go refuses any state whose
+	// canonical encoding does not re-encode byte-identically. Every bid
+	// already in state when this field ships is zero, so an old snapshot
+	// loads as-is.
+	Cohort string `json:"cohort,omitempty"`
 }
 
 type Rejection struct {
@@ -1255,7 +1373,7 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	// escrow was refused above and never reaches this line.
 	bid := &Bid{ID: ev.ID, Auction: au.ID, Bidder: ev.Pubkey, Name: b.Name, Wallet: wallet, Amount: b.Amount,
 		Proofs: b.Proofs, Locktime: lt, Height: height, Time: now, Status: "leading",
-		OutcomeTemplates: b.OutcomeTemplates}
+		OutcomeTemplates: b.OutcomeTemplates, Cohort: s.Params.bidCohortStamp()}
 	s.Bids[ev.ID] = bid
 	for _, y := range ys {
 		s.UsedY[y] = ev.ID

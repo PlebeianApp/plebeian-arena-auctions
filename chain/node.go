@@ -432,10 +432,11 @@ func cmdNode(args []string) {
 	pv := privval.LoadFilePV(c.PrivValidatorKeyFile(), c.PrivValidatorStateFile())
 	nk, err := p2p.LoadOrGenNodeKey(c.NodeKeyFile())
 	check(err)
-	// The share is selected by the CHAIN's group key, so the committed params must
-	// be read FIRST: a node holds one share per cohort it belongs to, and only the
-	// committed GroupKey says which cohort this chain is on. Reading it after the
-	// key would leave nothing to select by.
+	// The genesis app_state is read for the mint URL and as the fallback key
+	// source before the chain has committed anything. The node's OWN share is
+	// selected further down, from the chain's CURRENT cohort in COMMITTED
+	// state: the genesis file's key is stale the moment a cohort is repointed
+	// to, so selecting from it would refuse a node that joined a later cohort.
 	gp, err := genesisParams(filepath.Join(home, "config", "genesis.json"))
 	check(err)
 	// This node's own roster identity, used to derive its participant index in the
@@ -445,14 +446,6 @@ func cmdNode(args []string) {
 	if vk, verr := loadVerdictKey(filepath.Join(home, "config", "verdict_key.json")); verr == nil {
 		myPub = NostrPubkeyHex(vk)
 	}
-	fk, keyPath, err := loadValidatorShare(home, gp, myPub, i)
-	if err != nil {
-		log.Fatalf("%s: %v", validatorLabel(i), err)
-	}
-	// Say WHERE the key came from and which cohort it belongs to, so "which key is
-	// this node actually signing with" is answerable from the startup log alone
-	// rather than by reading the filesystem and guessing.
-	log.Printf("%s: FROST share %s (participant %d, group %s)", validatorLabel(i), keyPath, fk.Participant, shortHex(fk.GroupKey))
 	// A node must not run against a mint the chain does not trust (handover
 	// §6.4): the committed Params.MintURL must advertise NUT-10 (P2PK) and
 	// NUT-11 (SIG_ALL).  Fatal, and deliberately not a warning: an untrusted or
@@ -478,6 +471,29 @@ func cmdNode(args []string) {
 	check(err)
 	defer app.ledger.close()
 	app.retain = *retain
+	// The node's OWN share is selected by the chain's CURRENT cohort, read from
+	// COMMITTED state -- not from the genesis file, whose key goes stale the
+	// moment a cohort is repointed to, and not once-and-for-all: the /frost/*
+	// handlers re-load it per request, so a share written by `arena dkg` after
+	// this process started is picked up with no restart. Before the chain has
+	// committed anything (a fresh root with no snapshot) the genesis app_state
+	// is the only key there is, so it is the fallback.
+	cp := committedParams(app)
+	if cp.GroupKey == "" {
+		cp = gp
+	}
+	curCohort, cerr := cp.currentCohort()
+	if cerr != nil {
+		log.Fatalf("%s: cannot resolve the chain's current cohort: %v", validatorLabel(i), cerr)
+	}
+	fk, keyPath, err := loadShareForCohort(home, curCohort, myPub, i)
+	if err != nil {
+		log.Fatalf("%s: %v", validatorLabel(i), err)
+	}
+	// Say WHERE the key came from and which cohort it belongs to, so "which key
+	// is this node actually signing with" is answerable from the startup log
+	// alone rather than by reading the filesystem and guessing.
+	log.Printf("%s: FROST share %s (cohort %s, participant %d, group %s)", validatorLabel(i), keyPath, curCohort.ID, fk.Participant, shortHex(fk.GroupKey))
 	logger := cmtlog.NewFilter(cmtlog.NewTMLogger(cmtlog.NewSyncWriter(os.Stdout)), cmtlog.AllowError())
 	// THE ANCHOR SEAM IS WIRED HERE -- BEFORE node.NewNode, and UNCONDITIONALLY.
 	// Both halves of that sentence are load-bearing:
@@ -531,7 +547,7 @@ func cmdNode(args []string) {
 			verdictPubkey = NostrPubkeyHex(vk)
 			verdictPub = startVerdictPublish(app, n, vk, i, relays, *commitMax)
 			if verdictPub != nil {
-				coordinator, err = loadCoordinator(*root, coordinatorPost(&http.Client{Timeout: 4 * time.Second}, meshPeerList))
+				coordinator, err = loadCoordinator(*root, coordinatorPost(&http.Client{Timeout: 4 * time.Second}, meshPeerList), func() Params { return committedParams(app) })
 				if err != nil {
 					log.Printf("%s: settlement coordinator off: %v", validatorLabel(i), err)
 				} else {
@@ -633,8 +649,8 @@ func cmdNode(args []string) {
 		}
 		writeJSON(w, 200, out)
 	})
-	mux.HandleFunc("/frost/commit", func(w http.ResponseWriter, r *http.Request) { handleCommit(w, r, app, fk, sessions, i, gp) })
-	mux.HandleFunc("/frost/sign", func(w http.ResponseWriter, r *http.Request) { handleShare(w, r, fk, sessions, i, gp) })
+	mux.HandleFunc("/frost/commit", func(w http.ResponseWriter, r *http.Request) { handleCommit(w, r, app, sessions, i, home, myPub, i) })
+	mux.HandleFunc("/frost/sign", func(w http.ResponseWriter, r *http.Request) { handleShare(w, r, app, sessions, i, home, myPub, i) })
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
@@ -653,7 +669,12 @@ func cmdNode(args []string) {
 	// journal (ADR 0012). The publisher is nil when no relay is configured, and
 	// then the pass is skipped entirely.
 	if settleExec != nil {
-		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, coordinator.params.Validators, verdictPubkey, settleExec)
+		// The chain-level roster is the FALLBACK for a move whose cohort
+		// carries no member list (a chain that predates the roster); a real
+		// cohort is elected on its own members, resolved per move.
+		var chainRoster []ValidatorKey
+		app.Read(func(s *State) { chainRoster = s.Params.Validators })
+		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, chainRoster, verdictPubkey, settleExec)
 	}
 
 	// Relay ingest: subscribe to the configured relay(s) and submit every
@@ -724,6 +745,13 @@ type SignReq struct {
 	// Height the asker read the state at: a validator a block behind waits
 	// for it (at most 2 s) before judging, instead of refusing (v0.5.0)
 	Height int64 `json:"height,omitempty"`
+	// Cohort is the id of the cohort this release is FOR, resolved by the
+	// caller from committed state (a committed bid's stamp, or the legacy id).
+	// The coordinator resolves the cohort from LIVE Params by this id, so it
+	// never signs under a key the chain has left (spec Item 3). A peer that
+	// receives this body ignores it and resolves the cohort itself from the
+	// bid's committed state.
+	Cohort string `json:"cohort,omitempty"`
 }
 
 // releasePolicy: this validator agrees to sign a release of escrowed proofs
@@ -771,7 +799,7 @@ func releasePolicy(app *App, req SignReq) (h [32]byte, code int, err error) {
 // route was the FIPS ACL, so an admitted peer could speak in a round claiming
 // to be a validator it is not.  The envelope is verified BEFORE the policy runs,
 // so an unauthenticated caller never reaches releasePolicy or mints nonces.
-func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyFile, ss *frostSessions, i int, params Params) {
+func handleCommit(w http.ResponseWriter, r *http.Request, app *App, ss *frostSessions, i int, home, myPub string, posIdx int) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "POST only"})
 		return
@@ -781,23 +809,37 @@ func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyF
 		writeJSON(w, 400, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	// AUTHENTICATE FIRST.  This is the whole point of the change: the sender is
-	// bound to a roster identity before anything is signed or stored.
 	env, err := decodeMeshEnvelope(r)
 	if err != nil {
 		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	if err := verifyMeshEnvelope(env, "/frost/commit", body, time.Now(), params); err != nil {
+	// The roster a round is authorised against is the COHORT's, so the body is
+	// parsed BEFORE the envelope check. Parsing has no side effects, and a
+	// joiner must not be 401 on the cohort it actually belongs to.
+	var req SignReq
+	if err := json.Unmarshal(body, &req); err != nil {
+		writeJSON(w, 400, map[string]string{"error": "bad request"})
+		return
+	}
+	cohort, err := cohortForBid(app, req.Bid)
+	if err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
+	// AUTHENTICATE BEFORE ANYTHING IS SIGNED OR STORED: the sender is bound to
+	// a roster identity -- the COHORT's roster -- so a peer cannot drive a
+	// round under an identity it does not hold.
+	if err := verifyMeshEnvelopeFor(env, "/frost/commit", body, time.Now(), cohort.Members); err != nil {
 		log.Printf("refuse /frost/commit: %v", err)
 		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	// The envelope's participant is now PROVEN to be the sender's own index, so
-	// a peer cannot drive a round under another validator's identity.
-	var req SignReq
-	if err := json.Unmarshal(body, &req); err != nil {
-		writeJSON(w, 400, map[string]string{"error": "bad request"})
+	// This node's OWN share for THIS cohort, re-loaded per request: a share
+	// written by `arena dkg` after startup is picked up with no restart.
+	fk, _, err := loadShareForCohort(home, cohort, myPub, posIdx)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
 	if req.Height > 0 {
@@ -826,7 +868,7 @@ func handleCommit(w http.ResponseWriter, r *http.Request, app *App, fk frostKeyF
 
 // handleShare: FROST round 2. Sign only the release agreed in round 1; the
 // nonces are deleted before use so they can never sign twice.
-func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *frostSessions, i int, params Params) {
+func handleShare(w http.ResponseWriter, r *http.Request, app *App, ss *frostSessions, i int, home, myPub string, posIdx int) {
 	if r.Method != http.MethodPost {
 		writeJSON(w, 405, map[string]string{"error": "POST only"})
 		return
@@ -836,17 +878,8 @@ func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *fr
 		writeJSON(w, 400, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	// AUTHENTICATE BEFORE TAKING THE SESSION.  `ss.take` consumes the session
-	// (and its one-time nonces), so an unauthenticated caller must never reach
-	// it: otherwise any admitted peer could burn another validator's session and
-	// force a fresh round — a cheap denial.  Authenticating first removes that.
 	env, err := decodeMeshEnvelope(r)
 	if err != nil {
-		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
-		return
-	}
-	if err := verifyMeshEnvelope(env, "/frost/sign", body, time.Now(), params); err != nil {
-		log.Printf("refuse /frost/sign: %v", err)
 		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
@@ -858,13 +891,32 @@ func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *fr
 		writeJSON(w, 400, map[string]string{"error": "bad request"})
 		return
 	}
+	// The COHORT the session belongs to decides the roster the envelope is
+	// checked against. peek, never take: the session (and its one-time nonces)
+	// must survive an unauthenticated caller -- otherwise any admitted peer
+	// could burn another validator's session and force a fresh round.
+	sess, ok := ss.peek(req.Session)
+	if !ok {
+		writeJSON(w, 409, map[string]string{"error": "unknown or expired signing session", "validator": validatorLabel(i)})
+		return
+	}
+	cohort, err := cohortForBid(app, sess.bid)
+	if err != nil {
+		writeJSON(w, 409, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
+	if err := verifyMeshEnvelopeFor(env, "/frost/sign", body, time.Now(), cohort.Members); err != nil {
+		log.Printf("refuse /frost/sign: %v", err)
+		writeJSON(w, 401, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		return
+	}
 	// The envelope's session must be the one the body names, or a peer could
 	// authorise one session and spend another.
 	if req.Session == "" || env.Session != req.Session {
 		writeJSON(w, 401, map[string]string{"error": "mesh envelope: session does not match the body", "validator": validatorLabel(i)})
 		return
 	}
-	sess, ok := ss.take(req.Session)
+	sess, ok = ss.take(req.Session)
 	if !ok {
 		writeJSON(w, 409, map[string]string{"error": "unknown or expired signing session", "validator": validatorLabel(i)})
 		return
@@ -872,6 +924,12 @@ func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *fr
 	m, err := signingPackageMessage(req.SigningPackage)
 	if err != nil || m != sess.hash {
 		writeJSON(w, 409, map[string]string{"error": "signing package is not the release this validator agreed to", "validator": validatorLabel(i)})
+		return
+	}
+	// This node's OWN share for THIS cohort, re-loaded per request.
+	fk, _, err := loadShareForCohort(home, cohort, myPub, posIdx)
+	if err != nil {
+		writeJSON(w, 500, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
 	var out struct {
@@ -882,6 +940,34 @@ func handleShare(w http.ResponseWriter, r *http.Request, fk frostKeyFile, ss *fr
 		return
 	}
 	writeJSON(w, 200, map[string]any{"validator": validatorLabel(i), "participant": fk.Participant, "share": out.Share})
+}
+
+// cohortForBid resolves, from LIVE committed state, the cohort a committed bid
+// is escrowed on. It is the resolution the /frost/* handlers use to pick the
+// roster and the node's own share, so a cohort that arrived after startup is
+// honoured with no restart.
+func cohortForBid(app *App, bidID string) (Cohort, error) {
+	var c Cohort
+	var err error
+	app.Read(func(s *State) {
+		b, ok := s.Bids[bidID]
+		if !ok {
+			err = fmt.Errorf("no committed bid %s", shortHex(bidID))
+			return
+		}
+		c, err = s.Params.ResolveBidCohort(b.Cohort, b.Proofs)
+	})
+	return c, err
+}
+
+// committedParams returns the chain's CURRENT committed Params from live app
+// state. It is the accessor the coordinator and the startup share selection are
+// built on: the genesis app_state is never rewritten by a committed fact, so it
+// goes stale at the first repoint and must not be what a release signs from.
+func committedParams(app *App) Params {
+	var p Params
+	app.Read(func(s *State) { p = s.Params })
+	return p
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {
@@ -1027,6 +1113,22 @@ func settlementElected(validators []ValidatorKey, myPubkey string) bool {
 	return len(validators) > 0 && settlementRank(validators, myPubkey) == 0
 }
 
+// electionRankFor returns this node's 0-based settlement rank within the cohort
+// the MOVE belongs to, plus that cohort. The rank is -1 when the node is not a
+// member of the cohort, and then the move is not this node's to sign.
+//
+// The cohort is resolved from committed state PER MOVE, so a cohort that
+// arrived after startup changes the election with no restart -- and a node can
+// be rank 0 in one cohort and absent from another, which a single chain-level
+// roster cannot express.
+func electionRankFor(st *State, move dueMove, myPubkey string) (int, Cohort, error) {
+	c, err := st.Params.ResolveBidCohort(move.Bid.Cohort, move.Bid.Proofs)
+	if err != nil {
+		return -1, Cohort{}, err
+	}
+	return settlementRank(c.Members, myPubkey), c, nil
+}
+
 // signerState is the settlement pass's memory: the (bid, outcome) pairs whose
 // kind-1451 is published, a per-move backoff for those the round keeps
 // refusing, the verified committee signatures held for execution, and when this
@@ -1112,10 +1214,6 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 	if pub == nil {
 		return
 	}
-	rank := settlementRank(validators, myPubkey)
-	if rank < 0 || (state.x == nil && rank != 0) {
-		return
-	}
 	height, blockTime, appHash, raw := app.committedSnapshot()
 	if height <= 0 || len(raw) == 0 {
 		return
@@ -1130,6 +1228,23 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 	for _, move := range st.dueMoves(now) {
 		key := move.Bid.ID + "|" + move.Outcome
 		due[key] = true
+		// The election roster is the MOVE's cohort's, resolved PER MOVE: a node
+		// can be rank 0 in one cohort and absent from another, and a cohort
+		// that arrived after startup changes the election with no restart.
+		// `validators` is the chain-level fallback, used only when a cohort
+		// carries no member list at all (a chain that predates the roster).
+		rank, cohort, rerr := electionRankFor(st, move, myPubkey)
+		if rerr != nil {
+			log.Printf("settlement: %s %s: %v", move.Bid.ID, move.Outcome, rerr)
+			continue
+		}
+		if len(cohort.Members) == 0 {
+			cohort.Members = validators
+			rank = settlementRank(validators, myPubkey)
+		}
+		if rank < 0 || (state.x == nil && rank != 0) {
+			continue
+		}
 		if state.firstDue[key] == 0 {
 			state.firstDue[key] = now
 			state.auction[key] = move.Bid.Auction
@@ -1138,7 +1253,7 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		if x == nil {
 			// Sign-only node: publish the 1451 once and stop.
 			if !state.signed[key] && state.next[key] <= now {
-				settlementSign(st, move, height, appHash, pub, signer, state, key, now)
+				settlementSign(st, move, cohort, height, appHash, pub, signer, state, key, now)
 			}
 			continue
 		}
@@ -1193,7 +1308,7 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 				continue
 			}
 			var ok bool
-			if sig, ok = settlementSign(st, move, height, appHash, pub, signer, state, key, now); !ok {
+			if sig, ok = settlementSign(st, move, cohort, height, appHash, pub, signer, state, key, now); !ok {
 				continue
 			}
 		} else if !state.signed[key] {
@@ -1236,15 +1351,18 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 }
 
 // settlementSign runs one FROST round for a due move, verifies the aggregate
-// covers this node's committed digest, and publishes the kind-1451 fact. It
-// returns the signature once verified; a failed relay publish does not stop the
-// move (the signature is kept and the publish is retried next tick).
-func settlementSign(st *State, move dueMove, height int64, appHash []byte, pub *Publisher, signer committeeSigner, state *signerState, key string, now int64) (string, bool) {
+// covers this node's committed digest AND is a signature under the MOVE'S
+// COHORT's key, and publishes the kind-1451 fact. It returns the signature once
+// verified; a failed relay publish does not stop the move (the signature is kept
+// and the publish is retried next tick).
+func settlementSign(st *State, move dueMove, cohort Cohort, height int64, appHash []byte, pub *Publisher, signer committeeSigner, state *signerState, key string, now int64) (string, bool) {
 	backoff := func() {
 		state.fails[key]++
 		state.next[key] = now + signerRetryInSec(state.fails[key])
 	}
-	code, res := signer.Release(SignReq{Bid: move.Bid.ID, Outcome: move.Outcome, Height: height})
+	// The cohort is named on the request so the coordinator resolves it from
+	// LIVE Params rather than signing from a Params captured at startup.
+	code, res := signer.Release(SignReq{Bid: move.Bid.ID, Outcome: move.Outcome, Height: height, Cohort: cohort.ID})
 	if code != 200 || res.Signature == "" {
 		backoff()
 		log.Printf("settlement signer: %s %s: %d %s", move.Bid.ID, move.Outcome, code, res.Error)
@@ -1262,9 +1380,19 @@ func settlementSign(st *State, move dueMove, height int64, appHash []byte, pub *
 	// inconsistent fact (a peer with different committed state is a bug, not a
 	// reason to sign someone else's message).
 	h := sha256Sum(sigAllMessage(move.Bid.Proofs, outs))
-	if !schnorrVerifyHash(h[:], st.Params.GroupKey, res.Signature) {
+	// ...and the aggregate must be a signature under the COHORT's key, not the
+	// chain-level one: the genesis file is never rewritten by a committed fact,
+	// so after a repoint the chain-level key names a DIFFERENT cohort, and a
+	// release signed under it is a release for someone else's escrow.
+	if res.GroupKey != "" && groupKeyX(res.GroupKey) != groupKeyX(cohort.GroupKey) {
 		backoff()
-		log.Printf("settlement signer: %s %s: aggregate does not cover the committed digest", move.Bid.ID, move.Outcome)
+		log.Printf("settlement signer: %s %s: the round signed under %s, not the cohort's key %s",
+			move.Bid.ID, move.Outcome, shortHex(res.GroupKey), shortHex(cohort.GroupKey))
+		return "", false
+	}
+	if !schnorrVerifyHash(h[:], cohort.GroupKey, res.Signature) {
+		backoff()
+		log.Printf("settlement signer: %s %s: aggregate does not verify under the cohort's key", move.Bid.ID, move.Outcome)
 		return "", false
 	}
 	if !publishCommitteeSignature(st, move, height, appHash, pub, state, key, res.Signature) && state.x == nil {
