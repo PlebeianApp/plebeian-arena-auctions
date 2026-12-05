@@ -168,7 +168,7 @@ func item3Settle(t *testing.T, app *App, rc *releaseCoordinator, myPub string, r
 	t.Helper()
 	pub := newTestPublisher(t, app, rec, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 	state := newSignerState()
-	settlementTick(app, pub, rc, nil, myPub, state)
+	settlementTick(app, pub, rc, myPub, state)
 	return state
 }
 
@@ -524,7 +524,7 @@ func TestItem3AggregateMustVerifyUnderTheCohortKey(t *testing.T) {
 	// even though it claims the cohort's key.
 	wrong := &fakeCommitteeSigner{code: 200, res: releaseResult{GroupKey: cohortKey, Signature: item3Sign(t, chainSk, msg)}}
 	st1 := newSignerState()
-	settlementTick(app, pub, wrong, nil, mePub, st1)
+	settlementTick(app, pub, wrong, mePub, st1)
 	if wrong.calls == 0 {
 		t.Fatal("the move must reach the signer")
 	}
@@ -538,7 +538,7 @@ func TestItem3AggregateMustVerifyUnderTheCohortKey(t *testing.T) {
 	// (b) the same aggregate under the COHORT's key is accepted.
 	right := &fakeCommitteeSigner{code: 200, res: releaseResult{GroupKey: cohortKey, Signature: item3Sign(t, cohortSk, msg)}}
 	st2 := newSignerState()
-	settlementTick(app, pub, right, nil, mePub, st2)
+	settlementTick(app, pub, right, mePub, st2)
 	if !st2.signed[key] {
 		t.Fatal("an aggregate under the cohort's key must be accepted")
 	}
@@ -647,7 +647,7 @@ func TestItem3Acc5AbsentCohortRefusedNamed(t *testing.T) {
 	pub := newTestPublisher(t, app, rec, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 	fake := &fakeCommitteeSigner{code: 200, res: releaseResult{}}
 	state := newSignerState()
-	settlementTick(app, pub, fake, nil, NostrPubkeyHex(me), state)
+	settlementTick(app, pub, fake, NostrPubkeyHex(me), state)
 	if fake.calls != 0 {
 		t.Fatal("a bid naming an absent cohort must not reach the signer")
 	}

@@ -312,7 +312,7 @@ func TestItem3FixCCohortWithNoMemberListIsRefused(t *testing.T) {
 		pub := newTestPublisher(t, app, rec, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 		fake := &fakeCommitteeSigner{code: 200, res: releaseResult{}}
 		state := newSignerState()
-		settlementTick(app, pub, fake, app.st.Params.Validators, myPub, state)
+		settlementTick(app, pub, fake, myPub, state)
 
 		if fake.calls != 0 {
 			t.Fatal("the pass substituted the chain-level roster for a cohort with no member list")

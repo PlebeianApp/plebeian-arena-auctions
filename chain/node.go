@@ -762,12 +762,10 @@ func cmdNode(args []string) {
 	// journal (ADR 0012). The publisher is nil when no relay is configured, and
 	// then the pass is skipped entirely.
 	if settleExec != nil {
-		// The chain-level roster is the FALLBACK for a move whose cohort
-		// carries no member list (a chain that predates the roster); a real
-		// cohort is elected on its own members, resolved per move.
-		var chainRoster []ValidatorKey
-		app.Read(func(s *State) { chainRoster = s.Params.Validators })
-		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, chainRoster, verdictPubkey, settleExec)
+		// No roster is captured here: the election is resolved per move from
+		// the move's own cohort, and a chain-level roster captured at startup
+		// would be stale from the first repoint (review FIX C).
+		go runSettlementSigner(stopCloser, app, verdictPub, coordinator, verdictPubkey, settleExec)
 	}
 
 	// Relay ingest: subscribe to the configured relay(s) and submit every
@@ -935,7 +933,12 @@ func handleCommit(w http.ResponseWriter, r *http.Request, app *App, ss *frostSes
 	// written by `arena dkg` after startup is picked up with no restart.
 	fk, _, err := loadShareForCohort(home, cohort, myPub, posIdx)
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		// The PEER has no need for this host's filesystem layout, and FIX A's
+		// composed refusal names the cohort directory and everything under it
+		// (review FIX 4). The path detail goes to the LOCAL log, where the
+		// operator reads it; the peer gets a generic reason.
+		log.Printf("refuse /frost/commit: cannot load this validator's share for cohort %q: %v", cohort.ID, err)
+		writeJSON(w, 500, map[string]string{"error": "the validator cannot use its share for this cohort", "validator": validatorLabel(i)})
 		return
 	}
 	if req.Height > 0 {
@@ -1025,7 +1028,10 @@ func handleShare(w http.ResponseWriter, r *http.Request, app *App, ss *frostSess
 	// This node's OWN share for THIS cohort, re-loaded per request.
 	fk, _, err := loadShareForCohort(home, cohort, myPub, posIdx)
 	if err != nil {
-		writeJSON(w, 500, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
+		// Same rule as /frost/commit: the path detail stays LOCAL, the peer
+		// gets a generic reason (review FIX 4).
+		log.Printf("refuse /frost/sign: cannot load this validator's share for cohort %q: %v", cohort.ID, err)
+		writeJSON(w, 500, map[string]string{"error": "the validator cannot use its share for this cohort", "validator": validatorLabel(i)})
 		return
 	}
 	var out struct {
@@ -1272,12 +1278,6 @@ type committeeSigner interface {
 	Release(req SignReq) (int, releaseResult)
 }
 
-// settlementElected reports whether this validator is the first-ranked one
-// (settlementRank 0): the smallest Params.Validators pubkey.
-func settlementElected(validators []ValidatorKey, myPubkey string) bool {
-	return len(validators) > 0 && settlementRank(validators, myPubkey) == 0
-}
-
 // electionRankFor returns this node's 0-based settlement rank within the cohort
 // the MOVE belongs to, plus that cohort. The rank is -1 when the node is not a
 // member of the cohort, and then the move is not this node's to sign.
@@ -1361,7 +1361,12 @@ func signerRetryInSec(fails int) int64 {
 // every validator runs it: by rank it signs, publishes kind 1451 and carries
 // the move out at the mint; nothing is written to the chain. Without one, only
 // the first-ranked validator signs and publishes.
-func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer committeeSigner, validators []ValidatorKey, myPubkey string, x *execState) {
+//
+// It takes NO roster. The election is resolved PER MOVE from the move's own
+// cohort (electionRankFor), so a chain-level roster would be a parameter that
+// nothing may read: it goes stale at the first repoint and substituting it is
+// the exact fault review FIX C removed.
+func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer committeeSigner, myPubkey string, x *execState) {
 	state := newSignerState()
 	state.x = x
 	t := time.NewTicker(time.Second)
@@ -1379,14 +1384,20 @@ func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer 
 					log.Printf("settlement pass: recovered from panic: %v", r)
 				}
 			}()
-			settlementTick(app, pub, signer, validators, myPubkey, state)
+			settlementTick(app, pub, signer, myPubkey, state)
 		}()
 	}
 }
 
 // settlementTick performs one settlement pass. It makes no mint call itself:
 // mint work runs on the executor's workers (settlement_execute.go).
-func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators []ValidatorKey, myPubkey string, state *signerState) {
+//
+// It takes NO roster: the election roster is the MOVE's cohort's, resolved per
+// move by electionRankFor. There is deliberately no chain-level fallback for
+// that -- a cohort with no member list is a broken state and electionRankFor
+// refuses it by name (review FIX C) -- so a roster parameter here would imply a
+// fallback that does not exist.
+func settlementTick(app *App, pub *Publisher, signer committeeSigner, myPubkey string, state *signerState) {
 	if pub == nil {
 		return
 	}
@@ -1409,10 +1420,6 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		// that arrived after startup changes the election with no restart.
 		// There is NO chain-level fallback: a cohort with no member list is a
 		// broken state and electionRankFor refuses it by name (review FIX C).
-		// The `validators` parameter is the chain-level roster as captured at
-		// startup; it must never be substituted for a cohort's own members,
-		// because it goes stale at the first repoint and would elect the wrong
-		// validator silently.
 		rank, cohort, rerr := electionRankFor(st, move, myPubkey)
 		if rerr != nil {
 			log.Printf("settlement: %s %s: %v", move.Bid.ID, move.Outcome, rerr)
