@@ -147,13 +147,29 @@ func TestObserverIdleResubscribesAndReplays(t *testing.T) {
 	if count < 2 {
 		t.Fatalf("sessions = %d, want at least 2 (one torn down idle, one replay)", count)
 	}
-	// 2 real kinds + the 1447 probe.
-	if len(allFilters[0]) != 3 {
-		t.Fatalf("first subscription filters = %d, want 3", len(allFilters[0]))
+	// 2 submitted kinds + the 1447 probe + the 2 store kinds (the join request
+	// and its approval).  The store kinds are new here and are cursor-anchored
+	// like the real kinds, so this count moved from 3 to 5 with them; the
+	// assertion below still pins WHICH kinds and which window each gets, so a
+	// kind silently dropped from the subscription is still caught.
+	wantKinds := append(append(append([]int(nil), RelayKinds...), KindStateCommit), JoinKinds...)
+	if len(allFilters[0]) != len(wantKinds) {
+		t.Fatalf("first subscription filters = %d, want %d (%v)", len(allFilters[0]), len(wantKinds), wantKinds)
+	}
+	subscribed := map[int]bool{}
+	for _, f := range allFilters[0] {
+		subscribed[f.Kinds[0]] = true
+	}
+	for _, kind := range wantKinds {
+		if !subscribed[kind] {
+			t.Fatalf("the first subscription omits kind %d: %v", kind, allFilters[0])
+		}
 	}
 	// The real kinds resume from the cursor, not from zero.  The probe is
 	// anchored near now instead: a cursor can lag days, and replaying every
 	// state commitment since then would flood the session it exists to keep.
+	// The store kinds resume from the cursor too: a join request published
+	// while the observer was down must be re-read.
 	for _, f := range allFilters[1] {
 		if f.Since == nil {
 			t.Fatalf("resumed filter %+v has no since", f)

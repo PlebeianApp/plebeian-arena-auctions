@@ -76,6 +76,23 @@ type ObserverConfig struct {
 	// manual restart replayed it.  A kind the relay already carries every 10 s
 	// is the cheapest possible proof the socket is still moving bytes.
 	ProbeKinds []int
+	// StoreKinds are kinds subscribed and RETAINED but NEVER submitted: the
+	// third category beside the submitted kinds and the liveness probes. The
+	// observer keeps their payloads (StoredEvents) so the node has a view of
+	// them, and no code path hands one to the submitter -- a store kind is not
+	// an auction fact and must not become a chain transaction. nil defaults to
+	// JoinKinds: the join request (1455) and its approval (1456) are relay
+	// events under the off-chain model (spec §1 ITEM 5), and the production
+	// observer is built with URL/Submitter/Cursor/Logger only (relayingest.go),
+	// so a default is the only thing that can subscribe them. A kind that is
+	// also in Kinds is not a store kind.
+	//
+	// Unlike a probe, a store kind is RETAINED with its payload, and (also
+	// unlike a probe) it IS signature-verified: the node acts on what it
+	// retains, so unverifiable bytes are dropped rather than stored. It never
+	// enters seenIDs and never advances the durable cursor, exactly like a
+	// probe: nothing about it is settled by the chain.
+	StoreKinds []int
 	// IdleTimeout is how long a session may receive no frame at all before it
 	// is torn down and resubscribed.  It is what turns the half-open socket
 	// above into a visible reconnect: a dead subscription stops carrying the
@@ -131,6 +148,11 @@ type Observer struct {
 	lastError  error
 	subscribed bool
 
+	// stored holds the payloads of the store kinds (StoreKinds): retained,
+	// verified, and never submitted. It is this node's own view of the join
+	// layer, and the pending list (PendingJoins) is built from it.
+	stored map[string]Event
+
 	// queue holds events whose submit failed transiently, in arrival order; the
 	// retry worker drains it with exponential backoff.  workerOnce keeps exactly
 	// one worker per observer, however many times Run is entered.
@@ -161,6 +183,9 @@ func NewObserver(config ObserverConfig) (*Observer, error) {
 	if config.ProbeKinds == nil {
 		config.ProbeKinds = []int{KindStateCommit}
 	}
+	if config.StoreKinds == nil {
+		config.StoreKinds = append([]int(nil), JoinKinds...)
+	}
 	if config.IdleTimeout == 0 {
 		config.IdleTimeout = defaultIdleTimeout
 	}
@@ -173,7 +198,7 @@ func NewObserver(config ObserverConfig) (*Observer, error) {
 	if config.Logger == nil {
 		config.Logger = log.Default()
 	}
-	observer := &Observer{config: config, seenIDs: map[string]struct{}{}, queue: newRetryQueue(), connect: connectAndSubscribe}
+	observer := &Observer{config: config, seenIDs: map[string]struct{}{}, stored: map[string]Event{}, queue: newRetryQueue(), connect: connectAndSubscribe}
 	if config.Since != nil {
 		observer.lastSeen = *config.Since
 	}
@@ -454,18 +479,29 @@ func (observer *Observer) session(ctx context.Context) error {
 	since := observer.lastSeen
 	kinds := append([]int(nil), observer.config.Kinds...)
 	probes := append([]int(nil), observer.config.ProbeKinds...)
+	stores := append([]int(nil), observer.config.StoreKinds...)
 	observer.mu.Unlock()
 
 	// Probe kinds ride alongside the real ones so a subscription carrying no
 	// auction traffic still carries the validators' state commitments.  A kind
 	// named in both lists gets one filter.
+	//
+	// Store kinds (the join layer) are CURSOR-anchored, like the real kinds and
+	// unlike a probe: a join request published while this observer was down must
+	// be re-read by the reconnect replay, because the pending list is built from
+	// what it retained. They are re-read on every resubscribe until the cursor
+	// moves past them, which is free -- there are a handful of them, and the
+	// observer de-duplicates by id.
 	real := map[int]bool{}
 	for _, kind := range kinds {
 		real[kind] = true
 	}
+	for _, kind := range stores {
+		real[kind] = true
+	}
 	subscribed := map[int]bool{}
-	filters := make([]nostr.Filter, 0, len(kinds)+len(probes))
-	for _, kind := range append(append([]int(nil), kinds...), probes...) {
+	filters := make([]nostr.Filter, 0, len(kinds)+len(probes)+len(stores))
+	for _, kind := range append(append(append([]int(nil), kinds...), probes...), stores...) {
 		if subscribed[kind] {
 			continue
 		}
@@ -491,7 +527,7 @@ func (observer *Observer) session(ctx context.Context) error {
 		filters = append(filters, filter)
 	}
 
-	observer.config.Logger.Printf("relay observer: subscribing to %s since=%s kinds=%v probe=%v", observer.config.URL, describeSince(since), kinds, probes)
+	observer.config.Logger.Printf("relay observer: subscribing to %s since=%s kinds=%v probe=%v store=%v", observer.config.URL, describeSince(since), kinds, probes, stores)
 	subscription, err := observer.connect(ctx, observer.config.URL, filters)
 	if err != nil {
 		return err
@@ -553,6 +589,19 @@ func (observer *Observer) handle(ctx context.Context, event *nostr.Event) {
 		// alive.  It is never submitted, never enters the id de-dupe set, and
 		// never advances the cursor, which is what keeps it free of any chain
 		// effect.  (It must not be logged as an unsupported kind either.)
+		return
+	}
+	if observer.storeKind(signed.Kind) {
+		// A store kind: subscribed and RETAINED, never submitted. It is
+		// VERIFIED first, unlike a probe, because the node acts on what it
+		// keeps -- an unverifiable payload is dropped rather than stored. It
+		// never enters the id de-dupe set and never advances the cursor: the
+		// chain settles nothing about it.
+		if err := signed.Verify(); err != nil {
+			observer.config.Logger.Printf("relay observer: dropping unverifiable store event %s: %v", event.ID, err)
+			return
+		}
+		observer.retain(signed)
 		return
 	}
 	// The same gate decodeTx applies: canonical serializer + Schnorr verify.
@@ -621,6 +670,55 @@ func (observer *Observer) probeKind(kind int) bool {
 		}
 	}
 	return false
+}
+
+// storeKind reports whether kind is subscribed-and-retained but never
+// submitted: named in StoreKinds and not in Kinds.  Kinds wins, so a kind that
+// is promoted to a chain fact stops being stored and starts being submitted
+// with no second place to change.
+func (observer *Observer) storeKind(kind int) bool {
+	for _, real := range observer.config.Kinds {
+		if real == kind {
+			return false
+		}
+	}
+	for _, stored := range observer.config.StoreKinds {
+		if stored == kind {
+			return true
+		}
+	}
+	return false
+}
+
+// retain keeps one verified store-kind event.  De-duplicated by id, so a
+// reconnect's replay (which re-reads from the cursor, because a store kind never
+// advances it) does not accumulate copies.  It is deliberately NOT recorded as
+// seen or settled: the submit path's bookkeeping is not this path's.
+func (observer *Observer) retain(event Event) {
+	observer.mu.Lock()
+	if _, duplicate := observer.stored[event.ID]; !duplicate {
+		observer.stored[event.ID] = event
+	}
+	observer.mu.Unlock()
+}
+
+// StoredEvents returns the retained store-kind events in a deterministic order
+// (created_at, then id), so a caller building an operator view from them cannot
+// inherit the map's iteration order.
+func (observer *Observer) StoredEvents() []Event {
+	observer.mu.Lock()
+	out := make([]Event, 0, len(observer.stored))
+	for _, event := range observer.stored {
+		out = append(out, event)
+	}
+	observer.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 // workerRunning reports whether the retry worker is live; without it a

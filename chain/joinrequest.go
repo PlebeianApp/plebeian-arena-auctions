@@ -1,0 +1,705 @@
+package main
+
+// The join layer (spec §1 ITEM 5): the join REQUEST (kind 1455), the APPROVAL
+// (kind 1456), and the store-but-never-submit view the validators read them
+// through.
+//
+// WHY THESE ARE NOT CHAIN KINDS. A non-validator has no submission path to the
+// chain at all: the transaction route is bound to loopback (node.go), so the
+// only first contact a stranger can make is the relay. That is a property of
+// the RPC binding, not of FIPS membership. So both events ride the relay and
+// NEITHER is ever a transaction: decodeTx refuses both (app.go), and the
+// observer retains them without ever reaching its submitter (see StoreKinds in
+// relayobserve.go). They are deliberately absent from nostr.go's kind map and
+// from AuctionKinds -- only the membership fact (kind 1453) is a chain kind.
+//
+// THE TWO DIGESTS, AND WHY THERE ARE TWO (stated here because this is the one
+// place the two source documents pull apart). The relay approval authorises the
+// REQUEST: it is signed by a validator's own key and its content names the
+// request id AND the SHA-256 of the request's canonical content, so an approval
+// can only ever authorise the request it was made for -- the Item 2 defect
+// class ("a value the caller chooses is treated as authority": there, the free
+// request id), closed at the relay layer. The membership fact then carries Item
+// 2's approval SET, which is verified over the ADMISSION digest
+// (admissionDigest, membershipfact.go) -- the fact's payload INCLUDING the new
+// cohort's group key and public key package. Those do not exist until the
+// ceremony has run, and the ceremony comes AFTER the approval (spec §1 ITEM 5:
+// request -> approve -> every validator opens its ACL -> arena dkg -> the fact).
+// So the relay round is collected BEFORE the ceremony and the fact's approval
+// set is produced after it, over a strictly larger payload. PendingJoin.BindsFact
+// is the join between the two and it is a SUBMIT-TIME check on the submitting
+// validator, never part of the state transition: "which requests this node has
+// seen on the relay" is node-local, and a node-local input inside a transition
+// is the consensus split LESSONS §2 records.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/btcsuite/btcd/btcec/v2"
+)
+
+const (
+	// KindJoinRequest is the join request: a RELAY-ONLY event a stranger
+	// publishes to ask to join, signed by the joiner's OWN key. There is no
+	// roster check on it -- a stranger asking is the whole point. Named here
+	// and not in nostr.go: it is not a chain kind, so it must never appear in
+	// the chain's published kind map (spec §3.5).
+	KindJoinRequest = 1455
+	// KindJoinApprove is one validator's approval of one join request: also
+	// RELAY-ONLY, signed by that validator's own key, and it names the request
+	// id and the hash of the request's own content. It is never a transaction:
+	// the fact (kind 1453) is the only thing that changes Params, and it is
+	// submitted by a validator that already can.
+	KindJoinApprove = 1456
+)
+
+// JoinKinds are the relay-only join-layer kinds, in one place so the observer's
+// subscription and the diagnostics cannot disagree.
+var JoinKinds = []int{KindJoinRequest, KindJoinApprove}
+
+const (
+	// JoinRequestSchema is the version tag every join request carries.
+	JoinRequestSchema = "arena.join.request.v1"
+	// JoinApproveSchema is the version tag every approval carries.
+	JoinApproveSchema = "arena.join.approve.v1"
+	// joinRequestDomain separates the request-content hash from every other
+	// 32-byte value in the protocol, so a hash made here can never be replayed
+	// as a hash made elsewhere.
+	joinRequestDomain = "arena.join.request.v1"
+)
+
+var (
+	// ErrJoinBadSchema: the event is not a well-formed care of the join layer
+	// at all -- wrong kind, unparseable content, wrong schema tag, a missing or
+	// inconsistent field. The event signature is verified before this parser
+	// decides anything.
+	ErrJoinBadSchema = errors.New("join_bad_schema")
+	// ErrJoinBadRequestKey: the request's roster_pubkey is not a 64-character
+	// lowercase hex Nostr pubkey. It is the identity the chain will look for in
+	// the new cohort's member list, so a malformed one strands the joiner.
+	ErrJoinBadRequestKey = errors.New("join_bad_roster_key")
+	// ErrJoinBadFIPSPubkey: the request's fips_pubkey is not a well-formed FIPS
+	// npub. Without a usable npub the mesh step cannot run at all -- it is what
+	// the operator hands to fips-allow-peer -- so this is refused rather than
+	// passed on for a human to mistype into a firewall rule.
+	ErrJoinBadFIPSPubkey = errors.New("join_bad_fips_pubkey")
+	// ErrJoinApprovalRequestMismatch: the approval does not bind to this
+	// request -- a different request id, or the same id over different content.
+	// This is the refusal that stops one approval round authorising another
+	// request.
+	ErrJoinApprovalRequestMismatch = errors.New("join_approval_request_mismatch")
+	// ErrJoinNotRoster: the approval's signer is not in the chain's committed
+	// roster. Refused, never waved through: an approval's whole content is "a
+	// validator said yes".
+	ErrJoinNotRoster = errors.New("join_not_roster")
+	// ErrJoinFactRequestMismatch: the membership fact does not name this
+	// request, or does not admit its joiner. A SUBMIT-TIME refusal on the
+	// validator assembling the fact -- it is never raised inside the state
+	// transition (see the file comment).
+	ErrJoinFactRequestMismatch = errors.New("join_fact_request_mismatch")
+)
+
+// JoinRequestContent is the exact content JSON of a kind-1455 join request. It
+// carries the joiner's ROSTER identity (the pubkey the new cohort's member list
+// must contain) and its FIPS npub (what the operator adds to every validator's
+// peer ACL), and nothing else.
+type JoinRequestContent struct {
+	Schema       string `json:"schema"`
+	RosterPubkey string `json:"roster_pubkey"`
+	FIPSPubkey   string `json:"fips_pubkey"`
+	At           int64  `json:"at"`
+}
+
+// joinRequestBinding is the EXACT set of fields the request-content hash
+// covers. It is an explicit struct for the reason membershipAdmission is: a
+// hash taken over "whatever the content happens to hold" silently admits every
+// field added later. schema is normalised to the one value the parser accepts,
+// so an approver that hashes a content whose Schema happens to be empty still
+// gets the hash the chain will check.
+//
+// The JSON tags and their order ARE the hash's wire encoding, so neither may be
+// reordered or renamed.
+type joinRequestBinding struct {
+	Schema       string `json:"schema"`
+	RosterPubkey string `json:"roster_pubkey"`
+	FIPSPubkey   string `json:"fips_pubkey"`
+	At           int64  `json:"at"`
+}
+
+// requestDigest is the 32 bytes that bind an approval to the request's own
+// content: SHA-256 over a domain separator and the canonical encoding of the
+// request's four fields. It is NOT the request id and must never be treated as
+// one -- the id is the event hash, which commits to the signature and the time
+// as well; this commits to the content a validator is asked to authorise, so
+// "approvals gathered for request A must not authorise request B" is true of
+// the content and not merely of an identifier.
+func (c JoinRequestContent) requestDigest() []byte {
+	body, err := json.Marshal(joinRequestBinding{
+		Schema:       JoinRequestSchema,
+		RosterPubkey: c.RosterPubkey,
+		FIPSPubkey:   c.FIPSPubkey,
+		At:           c.At,
+	})
+	if err != nil {
+		// The four fields are strings and an int64; json.Marshal cannot fail.
+		// Returning a fixed sentinel rather than panicking keeps a hostile
+		// content from taking a validator down.
+		return nil
+	}
+	h := sha256.New()
+	h.Write([]byte(joinRequestDomain))
+	h.Write(body)
+	return h.Sum(nil)
+}
+
+// JoinRequest is a parsed, signature-verified join request. ID is the request
+// id every approval names, and it is the event id -- one string, no second
+// identifier to get out of step.
+type JoinRequest struct {
+	ID           string
+	RosterPubkey string
+	FIPSPubkey   string
+	At           int64
+	Event        Event
+}
+
+// RequestHash is the hex of requestDigest: what an approval's request_hash must
+// equal. Exported because the operator's tooling prints it beside the request.
+func (r *JoinRequest) RequestHash() string {
+	return hex.EncodeToString(JoinRequestContent{
+		RosterPubkey: r.RosterPubkey,
+		FIPSPubkey:   r.FIPSPubkey,
+		At:           r.At,
+	}.requestDigest())
+}
+
+// BuildJoinRequestEvent builds and signs a kind-1455 join request under the
+// joiner's OWN key. Every field is validated here as well as in the parser, so
+// a malformed request cannot be built at all: the failure belongs at the
+// joiner, not on the relay and not in four validators' logs.
+func BuildJoinRequestEvent(sk *btcec.PrivateKey, rosterPubkey, fipsPubkey string, at int64) (*Event, error) {
+	if sk == nil {
+		return nil, fmt.Errorf("%w: no signing key", ErrJoinBadSchema)
+	}
+	if err := checkJoinRequestFields(rosterPubkey, fipsPubkey, at); err != nil {
+		return nil, err
+	}
+	c := JoinRequestContent{Schema: JoinRequestSchema, RosterPubkey: rosterPubkey, FIPSPubkey: fipsPubkey, At: at}
+	body, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	return SignEvent(sk, KindJoinRequest, string(body), nil, at)
+}
+
+// ParseJoinRequest reads a kind-1455 join request as the observer would: the
+// kind, the signature, the schema, the roster pubkey, the FIPS npub and the
+// time. There is deliberately NO roster check: a stranger asking is the whole
+// purpose of the kind, and the only things that authorise an admission are the
+// approvals and the fact.
+func ParseJoinRequest(ev *Event) (*JoinRequest, error) {
+	if ev == nil || ev.Kind != KindJoinRequest {
+		kind := -1
+		if ev != nil {
+			kind = ev.Kind
+		}
+		return nil, fmt.Errorf("%w: not a join request (kind %d)", ErrJoinBadSchema, kind)
+	}
+	if err := ev.Verify(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrJoinBadSchema, err)
+	}
+	var c JoinRequestContent
+	if err := json.Unmarshal([]byte(ev.Content), &c); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrJoinBadSchema, err)
+	}
+	if c.Schema != JoinRequestSchema {
+		return nil, fmt.Errorf("%w: schema %q", ErrJoinBadSchema, c.Schema)
+	}
+	if err := checkJoinRequestFields(c.RosterPubkey, c.FIPSPubkey, c.At); err != nil {
+		return nil, err
+	}
+	return &JoinRequest{
+		ID: ev.ID, RosterPubkey: c.RosterPubkey, FIPSPubkey: c.FIPSPubkey, At: c.At, Event: *ev,
+	}, nil
+}
+
+// checkJoinRequestFields is the one place the request's field rules live, so
+// the builder and the parser cannot drift.
+func checkJoinRequestFields(rosterPubkey, fipsPubkey string, at int64) error {
+	if !lowerHex(rosterPubkey, 64) {
+		return fmt.Errorf("%w: roster_pubkey %q is not 64 lowercase hex", ErrJoinBadRequestKey, rosterPubkey)
+	}
+	if _, err := decodeFIPSPubkey(fipsPubkey); err != nil {
+		return err
+	}
+	if at <= 0 {
+		return fmt.Errorf("%w: the request names no time (at %d)", ErrJoinBadSchema, at)
+	}
+	return nil
+}
+
+// JoinApprovalContent is the exact content JSON of a kind-1456 approval.
+//
+// WHAT THE APPROVAL'S SIGNATURE COVERS, stated exactly: the approval is a Nostr
+// event, so its signature is the BIP-340 signature over the event id, and the
+// event id is SHA-256 over [0, pubkey, created_at, kind, tags, content]. The
+// content is the four fields below, so the signature commits to
+//
+//	the approver's own pubkey, the request id, the SHA-256 of the REQUEST'S OWN
+//	CONTENT (request_hash), and the approval time
+//
+// and request_hash is in turn SHA-256 over the request's schema, roster pubkey,
+// FIPS npub and time. The interior of the binding is therefore the request's
+// content, not a free-standing nonce: there is no value here that a caller can
+// choose and have treated as authority (LESSONS §1). An approval made for one
+// request cannot be attached to another -- Verify checks both the id and the
+// content hash against the request it is given -- and it cannot be lifted to a
+// different payload, because the payload is what the hash is over.
+type JoinApprovalContent struct {
+	Schema      string `json:"schema"`
+	RequestID   string `json:"request_id"`
+	RequestHash string `json:"request_hash"`
+	Approver    string `json:"approver"`
+	At          int64  `json:"at"`
+}
+
+// JoinApproval is a parsed, signature-verified approval.
+type JoinApproval struct {
+	ID          string
+	RequestID   string
+	RequestHash string
+	Approver    string
+	At          int64
+	Event       Event
+}
+
+// BuildJoinApprovalEvent builds and signs one validator's approval of request,
+// under THAT validator's own key.
+func BuildJoinApprovalEvent(sk *btcec.PrivateKey, request *JoinRequest, at int64) (*Event, error) {
+	if sk == nil {
+		return nil, fmt.Errorf("%w: no signing key", ErrJoinBadSchema)
+	}
+	if request == nil || !lowerHex(request.ID, 64) {
+		return nil, fmt.Errorf("%w: the approval needs the request it authorises", ErrJoinBadSchema)
+	}
+	if at <= 0 {
+		return nil, fmt.Errorf("%w: the approval names no time (at %d)", ErrJoinBadSchema, at)
+	}
+	c := JoinApprovalContent{
+		Schema:      JoinApproveSchema,
+		RequestID:   request.ID,
+		RequestHash: request.RequestHash(),
+		Approver:    NostrPubkeyHex(sk),
+		At:          at,
+	}
+	body, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	return SignEvent(sk, KindJoinApprove, string(body), nil, at)
+}
+
+// ParseJoinApproval reads a kind-1456 approval: the kind, the signature, the
+// schema, the two hex fields and the approver. The approver field must name the
+// event's own signer -- a content field that could name somebody else would be
+// exactly the "caller-chosen value used as authority" defect.
+func ParseJoinApproval(ev *Event) (*JoinApproval, error) {
+	if ev == nil || ev.Kind != KindJoinApprove {
+		kind := -1
+		if ev != nil {
+			kind = ev.Kind
+		}
+		return nil, fmt.Errorf("%w: not an approval (kind %d)", ErrJoinBadSchema, kind)
+	}
+	if err := ev.Verify(); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrJoinBadSchema, err)
+	}
+	var c JoinApprovalContent
+	if err := json.Unmarshal([]byte(ev.Content), &c); err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrJoinBadSchema, err)
+	}
+	if c.Schema != JoinApproveSchema {
+		return nil, fmt.Errorf("%w: schema %q", ErrJoinBadSchema, c.Schema)
+	}
+	if !lowerHex(c.RequestID, 64) {
+		return nil, fmt.Errorf("%w: request_id %q is not 64 lowercase hex", ErrJoinBadSchema, c.RequestID)
+	}
+	if !lowerHex(c.RequestHash, 64) {
+		return nil, fmt.Errorf("%w: request_hash %q is not 64 lowercase hex", ErrJoinBadSchema, c.RequestHash)
+	}
+	if !lowerHex(c.Approver, 64) {
+		return nil, fmt.Errorf("%w: approver %q is not 64 lowercase hex", ErrJoinBadSchema, c.Approver)
+	}
+	if c.Approver != ev.Pubkey {
+		return nil, fmt.Errorf("%w: approver %q is not the signer %q", ErrJoinBadSchema, c.Approver, ev.Pubkey)
+	}
+	if c.At <= 0 {
+		return nil, fmt.Errorf("%w: the approval names no time (at %d)", ErrJoinBadSchema, c.At)
+	}
+	return &JoinApproval{
+		ID: ev.ID, RequestID: c.RequestID, RequestHash: c.RequestHash, Approver: c.Approver, At: c.At, Event: *ev,
+	}, nil
+}
+
+// Verify checks that this approval binds to request and that its signer is a
+// member of roster, returning a NAMED refusal for each case.
+//
+// THE ROSTER IS REQUIRED. factSignerAllowed fails OPEN on a nil roster (it is
+// shared with parsers that have no chain state to hand); this does not. An
+// approval is a claim about the validator set, so "no roster to check against"
+// means the claim cannot be checked, and an uncheckable approval is refused
+// rather than counted.
+func (a *JoinApproval) Verify(request *JoinRequest, roster map[string]ValidatorKey) error {
+	if a == nil || request == nil || request.ID == "" {
+		return fmt.Errorf("%w: nothing to bind an approval to", ErrJoinBadSchema)
+	}
+	if a.RequestID != request.ID {
+		return fmt.Errorf("%w: the approval names request %s, this is %s", ErrJoinApprovalRequestMismatch, a.RequestID, request.ID)
+	}
+	if a.RequestHash != request.RequestHash() {
+		return fmt.Errorf("%w: the approval signed %s, this request hashes to %s",
+			ErrJoinApprovalRequestMismatch, a.RequestHash, request.RequestHash())
+	}
+	if roster == nil {
+		return fmt.Errorf("%w: the approval cannot be checked without a roster", ErrJoinNotRoster)
+	}
+	if _, ok := roster[a.Approver]; !ok {
+		return fmt.Errorf("%w: %s is not in the chain's roster", ErrJoinNotRoster, a.Approver)
+	}
+	return nil
+}
+
+// JoinApprovalRecord is one line of the round: an approver, and -- for a
+// rejected line -- the NAMED refusal that rejected it.
+type JoinApprovalRecord struct {
+	Approver string `json:"approver"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+// PendingJoin is one row of the validators' pending list: a request seen on the
+// relay, the approvals collected for it, and what is still missing.
+type PendingJoin struct {
+	RequestID    string               `json:"requestId"`
+	RosterPubkey string               `json:"rosterPubkey"`
+	FIPSPubkey   string               `json:"fipsPubkey"`
+	At           int64                `json:"at"`
+	Approvals    []JoinApprovalRecord `json:"approvals"`
+	Missing      []string             `json:"missing"`
+	Rejected     []JoinApprovalRecord `json:"rejected"`
+	Complete     bool                 `json:"complete"`
+}
+
+// PendingJoins is the validators' pending list, and it is a PURE FUNCTION of
+// the events the observer retained and the chain's committed Params: nothing
+// here reads a clock, a flag or any other node-local value, and every list it
+// emits is sorted. It is an OPERATOR VIEW, never committed state -- nothing in
+// this file writes Params, and the only thing that can admit anybody is a
+// membership fact carrying a complete approval set over the admission digest.
+//
+// WHY THE CACHE AND NOT A RELAY RE-READ. The observer already subscribes to
+// these kinds from the durable cursor, so a restart rebuilds this view
+// losslessly; a re-read would add a second network dependency to an operator's
+// admin path and would silently lose a request the relay has pruned. The
+// observer keeps payloads for exactly this reason (see StoreKinds).
+func PendingJoins(seen []Event, p Params) []PendingJoin {
+	roster := p.Roster()
+	requests := map[string]JoinRequest{}
+	approvals := map[string]map[string]JoinApproval{}
+	for _, ev := range seen {
+		switch ev.Kind {
+		case KindJoinRequest:
+			r, err := ParseJoinRequest(&ev)
+			if err != nil {
+				// An event retained under a join kind that does not parse is
+				// not a request: it is reported nowhere, because it names
+				// nothing. (The observer only retains verified events, so this
+				// is a wire change, not an attack.)
+				continue
+			}
+			if _, dup := requests[r.ID]; !dup {
+				requests[r.ID] = *r
+			}
+		case KindJoinApprove:
+			a, err := ParseJoinApproval(&ev)
+			if err != nil {
+				continue
+			}
+			if approvals[a.RequestID] == nil {
+				approvals[a.RequestID] = map[string]JoinApproval{}
+			}
+			if _, dup := approvals[a.RequestID][a.Approver]; !dup {
+				approvals[a.RequestID][a.Approver] = *a
+			}
+		}
+	}
+
+	// Requests in a committed order: by the request's own time, then by id, so
+	// a relay that delivers them in another order yields the same list.
+	ids := make([]string, 0, len(requests))
+	for id := range requests {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		if requests[ids[i]].At != requests[ids[j]].At {
+			return requests[ids[i]].At < requests[ids[j]].At
+		}
+		return ids[i] < ids[j]
+	})
+
+	out := make([]PendingJoin, 0, len(ids))
+	for _, id := range ids {
+		r := requests[id]
+		if isCommittedValidator(p, r.RosterPubkey) {
+			// Already admitted: the committed fact set is the other half of
+			// the pending list, and a member of any cohort is not pending.
+			continue
+		}
+		row := PendingJoin{
+			RequestID: r.ID, RosterPubkey: r.RosterPubkey, FIPSPubkey: r.FIPSPubkey, At: r.At,
+			Approvals: []JoinApprovalRecord{}, Missing: []string{}, Rejected: []JoinApprovalRecord{},
+		}
+		// Approvers in a fixed order, so a rejection list is never "whichever
+		// key the map yielded first" -- an error string that escapes into a
+		// message must be a pure function of the inputs (LESSONS §2).
+		approvers := make([]string, 0, len(approvals[id]))
+		for pubkey := range approvals[id] {
+			approvers = append(approvers, pubkey)
+		}
+		sort.Strings(approvers)
+		counted := map[string]bool{}
+		for _, pubkey := range approvers {
+			a := approvals[id][pubkey]
+			if err := a.Verify(&r, roster); err != nil {
+				row.Rejected = append(row.Rejected, JoinApprovalRecord{Approver: pubkey, Reason: err.Error()})
+				continue
+			}
+			row.Approvals = append(row.Approvals, JoinApprovalRecord{Approver: pubkey})
+			counted[pubkey] = true
+		}
+		// Missing in a fixed order -- pubkey ascending, not roster position --
+		// so the list is a pure function of committed facts and cannot inherit
+		// an accidental ordering. Sorted rather than merely stable for the
+		// reason LESSONS §2 gives: this text escapes into an operator's view
+		// and into any message derived from it, so it must be reproducible.
+		missing := make([]string, 0, len(p.Validators))
+		for _, m := range p.Validators {
+			if !counted[m.Pubkey] {
+				missing = append(missing, m.Pubkey)
+			}
+		}
+		sort.Strings(missing)
+		row.Missing = missing
+		row.Complete = len(p.Validators) > 0 && len(row.Missing) == 0
+		out = append(out, row)
+	}
+	return out
+}
+
+// BindsFact reports whether the membership fact c is the fact for THIS pending
+// request: it names the same request id and admits the request's joiner.
+//
+// IT IS A SUBMIT-TIME CHECK AND MUST STAY OUT OF THE STATE TRANSITION. "This
+// node has seen that request on the relay" is node-local -- the relay, the
+// cursor and the observer's store are not consensus inputs -- and a node-local
+// value inside a transition is the consensus split LESSONS §2 records. The
+// transition validates the fact on its own terms (Item 2: the roster, the
+// approvals over the admission digest, the anchor, the cohort id); this is what
+// the operator's tooling checks before it signs and submits, so a fact cannot
+// be assembled for one request and submitted as another.
+func (p PendingJoin) BindsFact(c *MembershipFactContent) error {
+	if c == nil {
+		return fmt.Errorf("%w: there is no fact to bind", ErrJoinFactRequestMismatch)
+	}
+	if c.RequestID != p.RequestID {
+		return fmt.Errorf("%w: the fact names request %s, this round is for %s",
+			ErrJoinFactRequestMismatch, c.RequestID, p.RequestID)
+	}
+	for _, m := range c.Members {
+		if m.Pubkey == p.RosterPubkey {
+			return nil
+		}
+	}
+	return fmt.Errorf("%w: the fact does not admit the request's joiner %s", ErrJoinFactRequestMismatch, p.RosterPubkey)
+}
+
+// isCommittedValidator reports whether pubkey is already a validator of the
+// chain's CURRENT set or of any cohort it has been on. It reads only committed
+// Params.
+func isCommittedValidator(p Params, pubkey string) bool {
+	for _, v := range p.Validators {
+		if v.Pubkey == pubkey {
+			return true
+		}
+	}
+	for _, c := range p.Cohorts {
+		for _, m := range c.Members {
+			if m.Pubkey == pubkey {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ---------------------------------------------------------------------------
+// The FIPS npub (bech32, BIP-173).
+//
+// The chain validates the npub itself rather than deferring to the operator,
+// because the npub is what reaches /etc/fips/peers.allow and the derived
+// firewall drop-in: a typo there is a silent hole, and the failure surfaces
+// hours later as "the ceremony will not aggregate". fips-allow-peer re-derives
+// and re-validates with fipsctl, so this is the first of two checks, not the
+// only one.
+//
+// This is a local implementation and NOT go-nostr's nip19 on purpose: nip19
+// lives in the same module but pulls btcsuite/btcutil into the build, which is
+// not in go.mod, so importing it changes the module graph and `go mod tidy
+// -diff` stops being empty. Thirty lines of BIP-173 beats a dependency change
+// on a chain the owner has frozen.
+
+const bech32Charset = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
+
+// bech32Polymod is BIP-173's checksum function.
+func bech32Polymod(values []byte) uint32 {
+	generator := [5]uint32{0x3b6a57b2, 0x26508e6d, 0x1ea119fa, 0x3d4233dd, 0x2a1462b3}
+	checksum := uint32(1)
+	for _, v := range values {
+		top := checksum >> 25
+		checksum = (checksum&0x1ffffff)<<5 ^ uint32(v)
+		for i := 0; i < 5; i++ {
+			if (top>>uint(i))&1 == 1 {
+				checksum ^= generator[i]
+			}
+		}
+	}
+	return checksum
+}
+
+// bech32ExpandHRP is the human-readable part's contribution to the checksum.
+func bech32ExpandHRP(hrp string) []byte {
+	out := make([]byte, 0, len(hrp)*2+1)
+	for i := 0; i < len(hrp); i++ {
+		out = append(out, hrp[i]>>5)
+	}
+	out = append(out, 0)
+	for i := 0; i < len(hrp); i++ {
+		out = append(out, hrp[i]&31)
+	}
+	return out
+}
+
+// bech32Decode splits a bech32 string into its human-readable part and its
+// 5-bit data symbols, with the checksum verified and stripped. It accepts
+// lower case only: NIP-19 keys are written lower case, and accepting both
+// spellings would give one key several encodings.
+func bech32Decode(s string) (string, []byte, error) {
+	if len(s) < 8 || len(s) > 90 {
+		return "", nil, fmt.Errorf("bech32: length %d is outside 8..90", len(s))
+	}
+	if s != strings.ToLower(s) {
+		return "", nil, errors.New("bech32: must be lower case")
+	}
+	sep := strings.LastIndexByte(s, '1')
+	if sep < 1 || len(s)-sep-1 < 6 {
+		return "", nil, errors.New("bech32: no separator, or no checksum")
+	}
+	hrp := s[:sep]
+	for i := 0; i < len(hrp); i++ {
+		if hrp[i] < 33 || hrp[i] > 126 {
+			return "", nil, errors.New("bech32: human-readable part out of range")
+		}
+	}
+	data := make([]byte, 0, len(s)-sep-1)
+	for i := sep + 1; i < len(s); i++ {
+		idx := strings.IndexByte(bech32Charset, s[i])
+		if idx < 0 {
+			return "", nil, fmt.Errorf("bech32: invalid character %q", s[i])
+		}
+		data = append(data, byte(idx))
+	}
+	if bech32Polymod(append(bech32ExpandHRP(hrp), data...)) != 1 {
+		return "", nil, errors.New("bech32: checksum mismatch")
+	}
+	return hrp, data[:len(data)-6], nil
+}
+
+// bech32ConvertBits regroups a byte slice between bit widths, BIP-173's own
+// conversion.
+func bech32ConvertBits(data []byte, from, to uint, pad bool) ([]byte, error) {
+	var acc uint32
+	var bits uint
+	maxv := uint32(1)<<to - 1
+	out := make([]byte, 0, len(data)*int(from)/int(to)+1)
+	for _, v := range data {
+		if uint32(v)>>from != 0 {
+			return nil, errors.New("bech32: data value out of range")
+		}
+		acc = acc<<from | uint32(v)
+		bits += from
+		for bits >= to {
+			bits -= to
+			out = append(out, byte((acc>>bits)&maxv))
+		}
+	}
+	if pad {
+		if bits > 0 {
+			out = append(out, byte((acc<<(to-bits))&maxv))
+		}
+		return out, nil
+	}
+	if bits >= from || (acc<<(to-bits))&maxv != 0 {
+		return nil, errors.New("bech32: incomplete group")
+	}
+	return out, nil
+}
+
+// decodeFIPSPubkey validates an npub and returns its 32-byte x-only key: the
+// bech32 checksum is verified, the prefix must be npub, and the payload must be
+// exactly 32 bytes. Everything else is ErrJoinBadFIPSPubkey.
+func decodeFIPSPubkey(s string) ([]byte, error) {
+	hrp, data, err := bech32Decode(s)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %q: %v", ErrJoinBadFIPSPubkey, s, err)
+	}
+	if hrp != "npub" {
+		return nil, fmt.Errorf("%w: %q names a %q key, not an npub", ErrJoinBadFIPSPubkey, s, hrp)
+	}
+	raw, err := bech32ConvertBits(data, 5, 8, false)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %q: %v", ErrJoinBadFIPSPubkey, s, err)
+	}
+	if len(raw) != 32 {
+		return nil, fmt.Errorf("%w: %q carries %d bytes, want 32", ErrJoinBadFIPSPubkey, s, len(raw))
+	}
+	return raw, nil
+}
+
+// EncodeFIPSPubkey renders a 32-byte x-only key as an npub, the form
+// fipsctl and fips-allow-peer take. It exists so tooling (and the tests) can
+// produce the exact string the ACL step consumes, rather than a second,
+// hand-rolled encoder drifting from the reader.
+func EncodeFIPSPubkey(raw []byte) (string, error) {
+	if len(raw) != 32 {
+		return "", fmt.Errorf("npub: %d bytes, want 32", len(raw))
+	}
+	data, err := bech32ConvertBits(raw, 8, 5, true)
+	if err != nil {
+		return "", err
+	}
+	const hrp = "npub"
+	checksum := bech32Polymod(append(bech32ExpandHRP(hrp), append(append([]byte(nil), data...), 0, 0, 0, 0, 0, 0)...)) ^ 1
+	var sb strings.Builder
+	sb.WriteString(hrp)
+	sb.WriteByte('1')
+	for _, d := range append(data, byte(checksum>>25&31), byte(checksum>>20&31), byte(checksum>>15&31),
+		byte(checksum>>10&31), byte(checksum>>5&31), byte(checksum&31)) {
+		sb.WriteByte(bech32Charset[d])
+	}
+	return sb.String(), nil
+}

@@ -5,7 +5,9 @@ import (
 	"errors"
 	"log"
 	"net/http"
+	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/nbd-wtf/go-nostr"
@@ -36,19 +38,25 @@ func (urls *relayURLs) Set(value string) error {
 // and shared by every observer, and each observer resumes from the position its
 // relay was left at.  The returned stop function cancels every observer and
 // waits for them to exit.
-func startRelayIngest(ctx context.Context, urls []string, rpcURLs []string, cursorPath string, logger *log.Logger) (func(), error) {
+//
+// The observers are returned as well as stopped: each one retains the join
+// layer's relay events (StoreKinds) and never submits them, so the node's
+// pending-join view (PendingJoins) is built from what they hold.  Nothing else
+// holds those payloads -- the observer used to keep only ids.
+func startRelayIngest(ctx context.Context, urls []string, rpcURLs []string, cursorPath string, logger *log.Logger) (func(), []*Observer, error) {
 	if len(urls) == 0 {
-		return func() {}, nil
+		return func() {}, nil, nil
 	}
 	if logger == nil {
 		logger = log.Default()
 	}
 	cursor, err := loadRelayCursor(cursorPath)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	ingestContext, cancel := context.WithCancel(ctx)
 	var stops []func()
+	observers := make([]*Observer, 0, len(urls))
 	for _, url := range urls {
 		submitter := RPCSubmitter{URLs: rpcURLs, Timeout: 20 * time.Second}
 		config := ObserverConfig{URL: url, Submitter: submitter, Cursor: cursor, Logger: logger}
@@ -62,8 +70,9 @@ func startRelayIngest(ctx context.Context, urls []string, rpcURLs []string, curs
 			for _, stop := range stops {
 				stop()
 			}
-			return nil, err
+			return nil, nil, err
 		}
+		observers = append(observers, observer)
 		done := make(chan struct{})
 		go func() {
 			defer close(done)
@@ -79,7 +88,41 @@ func startRelayIngest(ctx context.Context, urls []string, rpcURLs []string, curs
 		for _, stop := range stops {
 			stop()
 		}
-	}, nil
+	}, observers, nil
+}
+
+// relayObserverView publishes the running observers to the mesh listener's
+// handler.  The ingest is started AFTER the listener is built (it needs the RPC
+// URLs), so the handler that reads this must not race with the assignment --
+// the mutex is that guarantee, not an optimisation.
+type relayObserverView struct {
+	mu        sync.RWMutex
+	observers []*Observer
+}
+
+func (v *relayObserverView) set(observers []*Observer) {
+	v.mu.Lock()
+	v.observers = observers
+	v.mu.Unlock()
+}
+
+// stored returns every retained join-layer event from every observer, in one
+// deterministic order.
+func (v *relayObserverView) stored() []Event {
+	v.mu.RLock()
+	observers := append([]*Observer(nil), v.observers...)
+	v.mu.RUnlock()
+	out := make([]Event, 0, len(observers))
+	for _, observer := range observers {
+		out = append(out, observer.StoredEvents()...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].CreatedAt != out[j].CreatedAt {
+			return out[i].CreatedAt < out[j].CreatedAt
+		}
+		return out[i].ID < out[j].ID
+	})
+	return out
 }
 
 // relayPublisher is how a client's event reaches the relay (the transport) when

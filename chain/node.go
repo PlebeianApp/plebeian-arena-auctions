@@ -656,6 +656,16 @@ func cmdNode(args []string) {
 	})
 	mux.HandleFunc("/frost/commit", func(w http.ResponseWriter, r *http.Request) { handleCommit(w, r, app, sessions, i, home, myPub, i) })
 	mux.HandleFunc("/frost/sign", func(w http.ResponseWriter, r *http.Request) { handleShare(w, r, app, sessions, i, home, myPub, i) })
+	// The pending list for the join layer (spec §1 ITEM 5): the join requests
+	// and approvals this validator's relay observer retained (kinds 1455/1456),
+	// resolved against COMMITTED Params.  It is an operator view over node-local
+	// state: nothing here is committed, nothing here is submitted, and nothing
+	// here admits anybody -- only a membership fact carrying a complete approval
+	// set does, and that is submitted by a validator over the loopback RPC.
+	joinView := &relayObserverView{}
+	mux.HandleFunc("/joins", func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, 200, PendingJoins(joinView.stored(), cache.get(app).Params))
+	})
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
@@ -692,8 +702,9 @@ func cmdNode(args []string) {
 	for j := range 4 {
 		rpcURLs = append(rpcURLs, fmt.Sprintf("http://127.0.0.1:%d", rpcPort(j)))
 	}
-	stopIngest, err := startRelayIngest(context.Background(), relays, rpcURLs, filepath.Join(home, "data", "relay-cursor.json"), log.Default())
+	stopIngest, ingestObservers, err := startRelayIngest(context.Background(), relays, rpcURLs, filepath.Join(home, "data", "relay-cursor.json"), log.Default())
 	check(err)
+	joinView.set(ingestObservers)
 	defer stopIngest()
 
 	sig := make(chan os.Signal, 1)
