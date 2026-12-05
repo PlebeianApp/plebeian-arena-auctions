@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -296,6 +297,7 @@ func passFor(ex settlementExecutor, j *settlementJournal) *signerState {
 	s.x = newExecState(ex, j)
 	s.x.dispatch = func(f func()) { f() }
 	s.now = func() int64 { return tNow + 2 }
+	s.passed = true // a running node; restart tests clear it
 	return s
 }
 
@@ -562,5 +564,210 @@ func TestAMoveLeavingTheWindowUnfinishedIsCounted(t *testing.T) {
 	}
 	if s.firstDue[ev1.ID+"|refund"] != 0 {
 		t.Fatal("an expired move must still be forgotten")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// v0.6.2 follow-ups: failover offset, pending swaps, the deadline clock,
+// journal durability, /status
+
+// TestTheFailoverOffsetCoversASlowMintCall: a backup never starts while the
+// rank above it can still be inside one mint call.
+func TestTheFailoverOffsetCoversASlowMintCall(t *testing.T) {
+	if time.Duration(settlementFailoverSec)*time.Second <= newMintExecutor().hc.Timeout {
+		t.Fatalf("failover %ds must exceed the mint call timeout %v", settlementFailoverSec, newMintExecutor().hc.Timeout)
+	}
+}
+
+// pendingExecutor reports a swap in flight at the mint.
+type pendingExecutor struct{ recordingExecutor }
+
+func (p *pendingExecutor) Check(ctx context.Context, st *State, bid *Bid, outcome string) (escrowStatus, error) {
+	p.mu.Lock()
+	p.checks++
+	p.mu.Unlock()
+	return escrowUnspent, errMintPending
+}
+
+// TestAPendingEscrowIsWaitedOnNotFailed: PENDING means someone's swap is in
+// flight; the backup neither signs nor counts a failure, and looks again
+// one failover step later.
+func TestAPendingEscrowIsWaitedOnNotFailed(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	_, k1, vs := twoValidators(t)
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
+	ex := &pendingExecutor{}
+	s := passFor(ex, nil)
+	settlementTick(a, pub, signer, vs, k1, s)
+	at := tNow + 2 + settlementFailoverSec
+	s.now = func() int64 { return at }
+	settlementTick(a, pub, signer, vs, k1, s)
+	settlementTick(a, pub, signer, vs, k1, s)
+	key := ev1.ID + "|refund"
+	if ex.checks != 1 || signer.calls != 0 || s.x.isCleared(key) || s.x.isDone(key) {
+		t.Fatalf("pending must hold the backup: checks %d, signer %d", ex.checks, signer.calls)
+	}
+	if got := s.x.snapshot()["failed"]; got != int64(0) {
+		t.Fatalf("pending is not a failure, failed = %v", got)
+	}
+	if s.x.ready(key, at+settlementFailoverSec-1) || !s.x.ready(key, at+settlementFailoverSec) {
+		t.Fatal("pending must be re-checked exactly one failover step later")
+	}
+}
+
+// TestTheMintsPendingStateIsReported: NUT-07 PENDING surfaces as
+// errMintPending, not as unspent.
+func TestTheMintsPendingStateIsReported(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		json.NewEncoder(w).Encode(map[string]any{"states": []map[string]string{{"state": "PENDING"}}})
+	}))
+	t.Cleanup(srv.Close)
+	a.st.Params.MintURL = srv.URL
+	if _, err := newMintExecutor().Check(context.Background(), a.st, a.st.Bids[ev1.ID], "refund"); !errors.Is(err, errMintPending) {
+		t.Fatalf("err = %v, want errMintPending", err)
+	}
+}
+
+// TestTheDeadlineClockIsTheMostPessimistic.
+func TestTheDeadlineClockIsTheMostPessimistic(t *testing.T) {
+	for _, c := range []struct{ local, block, skew, want int64 }{
+		{100, 90, 0, 100},   // local ahead
+		{100, 130, 0, 130},  // block time ahead of a slow local clock
+		{100, 90, 45, 145},  // the mint's clock ahead
+		{100, 90, -30, 100}, // a mint behind never extends the deadline
+	} {
+		if got := settlementDeadlineNow(c.local, c.block, c.skew); got != c.want {
+			t.Fatalf("settlementDeadlineNow(%d,%d,%d) = %d, want %d", c.local, c.block, c.skew, got, c.want)
+		}
+	}
+}
+
+// TestTheMintClockIsReadFromItsDateHeader.
+func TestTheMintClockIsReadFromItsDateHeader(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Date", time.Now().Add(120*time.Second).UTC().Format(http.TimeFormat))
+		json.NewEncoder(w).Encode(map[string]any{"states": []map[string]string{{"state": "UNSPENT"}}})
+	}))
+	t.Cleanup(srv.Close)
+	a.st.Params.MintURL = srv.URL
+	x := newMintExecutor()
+	if _, seen := x.ClockSkew(); seen {
+		t.Fatal("no skew before any answer")
+	}
+	if _, err := x.Check(context.Background(), a.st, a.st.Bids[ev1.ID], "refund"); err != nil {
+		t.Fatal(err)
+	}
+	if s, seen := x.ClockSkew(); !seen || s < 118 || s > 122 {
+		t.Fatalf("skew = %d (seen %v), want about 120", s, seen)
+	}
+}
+
+// skewedExecutor is a mint whose clock runs ahead of ours.
+type skewedExecutor struct {
+	recordingExecutor
+	skew int64
+}
+
+func (s *skewedExecutor) ClockSkew() (int64, bool) { return s.skew, true }
+
+// TestAMintClockAheadStopsASwapTheLocalClockWouldStart.
+func TestAMintClockAheadStopsASwapTheLocalClockWouldStart(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	k0, _, vs := twoValidators(t)
+	bid := a.st.Bids[ev1.ID]
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, bid)}}
+	// By the local clock there is room; by the mint's there is not.
+	local := bid.Locktime - int64(settlementExecDeadline/time.Second) - settlementLocktimeMarginSec - 10
+	if !executionDeadlineOK(bid, local) {
+		t.Fatal("setup: the local clock must allow the swap")
+	}
+	ex := &skewedExecutor{skew: 60}
+	s := passFor(ex, nil)
+	s.now = func() int64 { return local }
+	settlementTick(a, pub, signer, vs, k0, s)
+	if signer.calls != 0 || len(ex.calls) != 0 || s.x.snapshot()["pastLocktime"] != int64(1) {
+		t.Fatalf("the mint's clock must win: signer %d, exec %v", signer.calls, ex.calls)
+	}
+}
+
+// TestStatusShowsRankAgeAndLastError.
+func TestStatusShowsRankAgeAndLastError(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	k0, _, vs := twoValidators(t)
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
+	ex := &recordingExecutor{err: errors.New("mint down")}
+	s := passFor(ex, nil)
+	settlementTick(a, pub, signer, vs, k0, s)
+	s.now = func() int64 { return tNow + 2 + 40 }
+	settlementTick(a, pub, signer, vs, k0, s)
+	snap := s.x.snapshot()
+	if snap["rank"] != 0 || snap["oldestDueAgeSec"] != int64(40) {
+		t.Fatalf("rank %v, oldest %v; want 0 and 40", snap["rank"], snap["oldestDueAgeSec"])
+	}
+	if e, _ := snap["lastError"].(string); !strings.Contains(e, "mint down") {
+		t.Fatalf("lastError = %q", e)
+	}
+	ex.err = nil
+	s.now = func() int64 { return tNow + 2 + 40 + signerRetryInSec(2) }
+	settlementTick(a, pub, signer, vs, k0, s)
+	snap = s.x.snapshot()
+	if snap["executed"] != int64(1) || snap["lastExecutedAt"] == int64(0) || snap["oldestDueAgeSec"] != int64(0) {
+		t.Fatalf("after success: %v", snap)
+	}
+}
+
+// TestARestartedFirstRankChecksTheMintBeforeSigning: moves already due when
+// the node starts may have been carried out while it was down, so rank 0
+// asks the mint first instead of running a FROST round for each.
+func TestARestartedFirstRankChecksTheMintBeforeSigning(t *testing.T) {
+	a, _, _, ev1 := dueRefundApp(t)
+	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
+	k0, _, vs := twoValidators(t)
+	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
+
+	done := &recordingExecutor{spent: true}
+	s := passFor(done, nil)
+	s.passed = false // just started
+	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, vs, k0, s)
+	if done.checks != 1 || signer.calls != 0 || len(done.calls) != 0 || !s.x.isDone(ev1.ID+"|refund") {
+		t.Fatalf("an inherited, completed move needs one check and no round: checks %d, signer %d", done.checks, signer.calls)
+	}
+
+	// Still unspent: one check, then rank 0 signs and executes as usual.
+	open := &recordingExecutor{}
+	s = passFor(open, nil)
+	s.passed = false
+	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, vs, k0, s)
+	if open.checks != 1 || signer.calls != 1 || len(open.calls) != 1 {
+		t.Fatalf("an inherited, unspent move must still be carried out: checks %d, signer %d, exec %v", open.checks, signer.calls, open.calls)
+	}
+}
+
+// TestTheJournalIsCompactedOnLoad: entries older than the window are dropped
+// from the file, not only from memory.
+func TestTheJournalIsCompactedOnLoad(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settlement-journal.jsonl")
+	old, _ := json.Marshal(journalEntry{Time: time.Now().Unix() - settleWindowSec - 10, Bid: "old", Outcome: "refund", How: "executed"})
+	recent, _ := json.Marshal(journalEntry{Time: time.Now().Unix(), Bid: "new", Outcome: "refund", How: "executed"})
+	if err := os.WriteFile(path, []byte(string(old)+"\n"+string(recent)+"\nnot json\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := openSettlementJournal(path).load()
+	if len(got) != 1 || got["new|refund"] != "executed" {
+		t.Fatalf("load = %v", got)
+	}
+	b, _ := os.ReadFile(path)
+	if strings.Contains(string(b), "old") || strings.Contains(string(b), "not json") || !strings.Contains(string(b), "new") {
+		t.Fatalf("journal not compacted: %q", b)
+	}
+	if _, err := os.Stat(path + ".tmp"); !os.IsNotExist(err) {
+		t.Fatal("the temporary file must not be left behind")
 	}
 }

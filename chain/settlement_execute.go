@@ -46,12 +46,28 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
+// settlementMintCallTimeoutSec bounds one HTTP call to the mint. The measured
+// signature-to-money time on the live relay is median 0 s, p90 1 s, so 5 s is
+// five times p90. A call that times out is safe to repeat: if the mint did the
+// swap, the retry sees SPENT and restores the committed outputs.
+const settlementMintCallTimeoutSec = 5
+
+// settlementSignBudgetSec is the time a FROST round plus the 1451 publish is
+// given before a backup assumes the rank above it is stuck.
+const settlementSignBudgetSec = 3
+
 // settlementFailoverSec is how long each lower-ranked validator waits, per
-// rank, before acting on a due move.
-const settlementFailoverSec = 5
+// rank, before acting on a due move. It is derived, not chosen: one signing
+// round plus one full mint call, so a backup does not start while the rank
+// above it is still waiting on a slow mint. A duplicate swap is still safe
+// (the loser sees SPENT and restores the committed outputs), but with this
+// offset it means a stuck validator, not a slow mint. Re-derive it when the
+// mint timeout or the measured signing time changes.
+const settlementFailoverSec = settlementMintCallTimeoutSec + settlementSignBudgetSec
 
 // settlementExecDeadline bounds one move at the mint: swap, and on refusal the
 // spent check and restore. Each call also has the client's own timeout.
@@ -96,6 +112,27 @@ var errUnresolved = errors.New("unresolved")
 // committed output.
 var errNotRestored = errors.New("committed outputs not restored")
 
+// errMintPending: NUT-07 reports the escrow PENDING, a swap already in
+// flight at the mint (another validator, the courier or the bidder's app).
+// The move is waited on, not counted as a failure.
+var errMintPending = errors.New("escrow pending at the mint")
+
+// settlementDeadlineNow is the clock the locktime guard uses: the latest of
+// this host's clock, the committed block time and the mint's own clock as
+// last seen in its Date header. The mint enforces the locktime with its own
+// clock, so the guard takes the most pessimistic reading: a skewed local
+// clock can only make the validator stop early, never start a swap late.
+func settlementDeadlineNow(local, blockTime, mintSkew int64) int64 {
+	now := local
+	if blockTime > now {
+		now = blockTime
+	}
+	if mintSkew > 0 && local+mintSkew > now {
+		now = local + mintSkew
+	}
+	return now
+}
+
 // settlementRank is this validator's 0-based position among validators
 // sorted by lowercase pubkey, or -1 when it is not a validator.
 func settlementRank(validators []ValidatorKey, myPubkey string) int {
@@ -127,12 +164,17 @@ func executionDeadlineOK(bid *Bid, now int64) bool {
 
 // mintExecutor is the production executor: it swaps at the committed mint.
 type mintExecutor struct {
+	// skew is the mint's clock minus ours, in seconds, from the last Date
+	// header it sent; skewSeen says whether any arrived.
+	skew     atomic.Int64
+	skewSeen atomic.Bool
+
 	hc *http.Client
 }
 
 func newMintExecutor() *mintExecutor {
 	return &mintExecutor{hc: &http.Client{
-		Timeout: 10 * time.Second,
+		Timeout: settlementMintCallTimeoutSec * time.Second,
 		// The mint URL comes from committed state; a redirect would let a mint
 		// point a validator at any address. Treat it as a refusal.
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
@@ -192,6 +234,9 @@ func (x *mintExecutor) Execute(ctx context.Context, st *State, bid *Bid, outcome
 		// outputs are deterministic, so the mint's restore gives back the same
 		// blind signatures and the move is complete.
 		spent, err := x.spent(ctx, mint, bid.Proofs)
+		if errors.Is(err, errMintPending) {
+			return err
+		}
 		if err != nil || !spent {
 			return swapErr
 		}
@@ -252,6 +297,10 @@ func (x *mintExecutor) post(ctx context.Context, url string, body any, out any) 
 		return 0, nil, err
 	}
 	defer resp.Body.Close()
+	if d, err := http.ParseTime(resp.Header.Get("Date")); err == nil {
+		x.skew.Store(d.Unix() - time.Now().Unix())
+		x.skewSeen.Store(true)
+	}
 	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if out != nil && resp.StatusCode == 200 {
 		if err := json.Unmarshal(raw, out); err != nil {
@@ -318,12 +367,24 @@ func (x *mintExecutor) spent(ctx context.Context, mint string, proofs []Proof) (
 	if err != nil || code != 200 {
 		return false, fmt.Errorf("checkstate at %s failed (HTTP %d)", mint, code)
 	}
+	pending := false
 	for _, s := range r.States {
-		if s.State == "SPENT" {
+		switch s.State {
+		case "SPENT":
 			return true, nil
+		case "PENDING":
+			pending = true
 		}
 	}
+	if pending {
+		return false, errMintPending
+	}
 	return false, nil
+}
+
+// ClockSkew is the mint's clock minus ours, in seconds, as last seen.
+func (x *mintExecutor) ClockSkew() (int64, bool) {
+	return x.skew.Load(), x.skewSeen.Load()
 }
 
 // restore (NUT-09) returns the mint's blind signatures for outputs it already
@@ -415,6 +476,11 @@ type execState struct {
 	// Operator counters for /status, since this process started.
 	stats      map[string]int64
 	unresolved []string // the most recent unresolved moves, newest last
+	rank       int      // this validator's settlement rank, -1 if none
+	oldestDue  int64    // age in seconds of the oldest due move not yet done
+	lastErr    string
+	lastErrAt  int64
+	lastDoneAt int64 // last move this validator carried out itself
 }
 
 // settlementStatKeys are the counters /status always shows.
@@ -438,6 +504,11 @@ func (x *execState) snapshot() map[string]any {
 		out[k] = x.stats[k]
 	}
 	out["inflight"] = len(x.inflight)
+	out["rank"] = x.rank
+	out["oldestDueAgeSec"] = x.oldestDue
+	out["lastError"] = x.lastErr
+	out["lastErrorAt"] = x.lastErrAt
+	out["lastExecutedAt"] = x.lastDoneAt
 	out["unresolvedMoves"] = append([]string{}, x.unresolved...)
 	return out
 }
@@ -461,7 +532,7 @@ func newExecState(exec settlementExecutor, journal *settlementJournal) *execStat
 		exec: exec, journal: journal, deadline: settlementExecDeadline,
 		sem:  make(chan struct{}, settlementExecWorkers),
 		done: map[string]string{}, cleared: map[string]bool{}, inflight: map[string]bool{},
-		fails: map[string]int{}, next: map[string]int64{}, stats: map[string]int64{},
+		fails: map[string]int{}, next: map[string]int64{}, stats: map[string]int64{}, rank: -1,
 	}
 	x.dispatch = func(f func()) { go f() }
 	if journal != nil {
@@ -501,6 +572,28 @@ func (x *execState) isCleared(key string) bool {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	return x.cleared[key]
+}
+
+// observe records the pass's view for /status.
+func (x *execState) observe(rank int, oldestDue int64) {
+	x.mu.Lock()
+	x.rank, x.oldestDue = rank, oldestDue
+	x.mu.Unlock()
+}
+
+// executed stamps the last move this validator carried out itself.
+func (x *execState) executed(at int64) {
+	x.mu.Lock()
+	x.stats["executed"]++
+	x.lastDoneAt = at
+	x.mu.Unlock()
+}
+
+// wait holds key until the given time without counting a failure.
+func (x *execState) wait(key string, until int64) {
+	x.mu.Lock()
+	x.next[key] = until
+	x.mu.Unlock()
 }
 
 func (x *execState) failed(key string, now int64) {
@@ -547,7 +640,16 @@ func (x *execState) run(key string, now int64, job func(ctx context.Context) err
 		ctx, cancel := context.WithTimeout(context.Background(), x.deadline)
 		defer cancel()
 		if err := job(ctx); err != nil {
+			if errors.Is(err, errMintPending) {
+				// Someone else's swap is in flight: look again after one
+				// failover step, and do not count it as our failure.
+				x.wait(key, now+settlementFailoverSec)
+				return
+			}
 			log.Printf("settlement: %s: %v", key, err)
+			x.mu.Lock()
+			x.lastErr, x.lastErrAt = key+": "+err.Error(), now
+			x.mu.Unlock()
 			x.failed(key, now)
 		}
 	})
@@ -580,7 +682,16 @@ func (j *settlementJournal) append(bid, outcome, how string) {
 	}
 	defer f.Close()
 	b, _ := json.Marshal(journalEntry{Time: time.Now().Unix(), Bid: bid, Outcome: outcome, How: how})
-	f.Write(append(b, '\n'))
+	if _, err := f.Write(append(b, '\n')); err != nil {
+		log.Printf("settlement journal: %v", err)
+		return
+	}
+	// Best effort. The journal is an optimisation, not the safety net: if an
+	// entry is lost in a crash, the restarted validator retries the move and
+	// the mint answers SPENT, the committed outputs restore, and the move is
+	// recorded as done. Never remove that fallback on the strength of this
+	// Sync.
+	_ = f.Sync()
 }
 
 // load returns the moves completed within the settlement window.
@@ -592,13 +703,53 @@ func (j *settlementJournal) load() map[string]string {
 	}
 	defer f.Close()
 	cutoff := time.Now().Unix() - settleWindowSec
+	var keep [][]byte
+	dropped := 0
 	sc := bufio.NewScanner(f)
 	for sc.Scan() {
 		var e journalEntry
 		if json.Unmarshal(sc.Bytes(), &e) != nil || e.Time < cutoff {
+			dropped++
 			continue
 		}
 		out[e.Bid+"|"+e.Outcome] = e.How
+		keep = append(keep, append([]byte{}, sc.Bytes()...))
+	}
+	f.Close()
+	if dropped > 0 {
+		j.compact(keep)
 	}
 	return out
+}
+
+// compact rewrites the journal with only the entries still inside the
+// settlement window, so it does not grow for the life of the node. The new
+// file replaces the old one atomically; on any error the old one stays.
+func (j *settlementJournal) compact(lines [][]byte) {
+	j.mu.Lock()
+	defer j.mu.Unlock()
+	tmp := j.path + ".tmp"
+	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
+	if err != nil {
+		log.Printf("settlement journal: compact: %v", err)
+		return
+	}
+	for _, l := range lines {
+		if _, err = f.Write(append(l, '\n')); err != nil {
+			break
+		}
+	}
+	if err == nil {
+		err = f.Sync()
+	}
+	if cerr := f.Close(); err == nil {
+		err = cerr
+	}
+	if err == nil {
+		err = os.Rename(tmp, j.path)
+	}
+	if err != nil {
+		os.Remove(tmp)
+		log.Printf("settlement journal: compact: %v", err)
+	}
 }

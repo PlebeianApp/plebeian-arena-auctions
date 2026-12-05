@@ -795,6 +795,12 @@ type signerState struct {
 	firstDue map[string]int64
 	auction  map[string]string // key -> lot, to tell a window expiry from a prune
 
+	// inherited marks moves already due on this process's first pass: they
+	// may have been carried out by anyone while this node was down, so even
+	// rank 0 asks the mint before spending a FROST round on them.
+	inherited map[string]bool
+	passed    bool
+
 	// x is nil when this node only signs (tests, or a node with no mint
 	// executor). Then only the first-ranked validator signs, as before.
 	x   *execState
@@ -803,7 +809,7 @@ type signerState struct {
 
 func newSignerState() *signerState {
 	return &signerState{signed: map[string]bool{}, fails: map[string]int{}, next: map[string]int64{},
-		sigs: map[string]string{}, firstDue: map[string]int64{}, auction: map[string]string{}, now: func() int64 { return time.Now().Unix() }}
+		sigs: map[string]string{}, firstDue: map[string]int64{}, auction: map[string]string{}, inherited: map[string]bool{}, now: func() int64 { return time.Now().Unix() }}
 }
 
 // forget drops every per-move entry once a move is no longer due, so a
@@ -815,6 +821,7 @@ func (state *signerState) forget(key string) {
 	delete(state.sigs, key)
 	delete(state.firstDue, key)
 	delete(state.auction, key)
+	delete(state.inherited, key)
 	if state.x != nil {
 		state.x.forget(key)
 	}
@@ -861,6 +868,16 @@ func runSettlementSigner(stop <-chan struct{}, app *App, pub *Publisher, signer 
 	}
 }
 
+// mintSkew is the mint's clock minus ours, when the executor has seen it.
+func mintSkew(x *execState) int64 {
+	if c, ok := x.exec.(interface{ ClockSkew() (int64, bool) }); ok {
+		if s, seen := c.ClockSkew(); seen {
+			return s
+		}
+	}
+	return 0
+}
+
 // settlementTick performs one settlement pass. It makes no mint call itself:
 // mint work runs on the executor's workers (settlement_execute.go).
 func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators []ValidatorKey, myPubkey string, state *signerState) {
@@ -881,6 +898,8 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 	}
 	st.Height, st.Time = height, blockTime
 	now := state.now()
+	firstPass := !state.passed
+	state.passed = true
 	due := map[string]bool{}
 	for _, move := range st.dueMoves(now) {
 		key := move.Bid.ID + "|" + move.Outcome
@@ -888,6 +907,9 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		if state.firstDue[key] == 0 {
 			state.firstDue[key] = now
 			state.auction[key] = move.Bid.Auction
+			if firstPass {
+				state.inherited[key] = true
+			}
 		}
 		x := state.x
 		if x == nil {
@@ -906,8 +928,9 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 			continue
 		}
 		// Never start a swap that cannot finish before the locktime: from
-		// there on the escrow belongs to the bidder's own refund.
-		if !executionDeadlineOK(move.Bid, now) {
+		// there on the escrow belongs to the bidder's own refund. The guard
+		// uses the most pessimistic clock it has (settlementDeadlineNow).
+		if !executionDeadlineOK(move.Bid, settlementDeadlineNow(now, blockTime, mintSkew(x))) {
 			log.Printf("settlement: %s: too close to locktime %d, left to the bidder's own refund", key, move.Bid.Locktime)
 			x.count("pastLocktime")
 			x.markDone(key, move.Bid.ID, move.Outcome, "past-locktime")
@@ -915,9 +938,10 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		}
 		// A backup rank first asks the mint whether the move already happened,
 		// so a healthy first rank costs the others one check, not a FROST round
-		// each. SPENT alone is not "done": the committed outputs must restore
+		// each. Rank 0 does the same for moves it inherited at start-up, so a
+		// restart does not cost one FROST round per move due in the window. SPENT alone is not "done": the committed outputs must restore
 		// with a valid DLEQ, or the move is unresolved and reported.
-		if rank > 0 && state.sigs[key] == "" && !x.isCleared(key) {
+		if (rank > 0 || state.inherited[key]) && state.sigs[key] == "" && !x.isCleared(key) {
 			if x.ready(key, now) {
 				bid, outcome := move.Bid, move.Outcome
 				x.run(key, now, func(ctx context.Context) error {
@@ -967,11 +991,20 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 				}
 				return err
 			}
-			x.count("executed")
+			x.executed(now)
 			log.Printf("settlement: %s %s carried out at the mint (%d sats to %s)", bid.ID, outcome, bid.Amount, move.To)
 			x.markDone(key, bid.ID, outcome, "executed")
 			return nil
 		})
+	}
+	if x := state.x; x != nil {
+		var oldest int64
+		for key := range due {
+			if age := now - state.firstDue[key]; age > oldest && !x.isDone(key) {
+				oldest = age
+			}
+		}
+		x.observe(rank, oldest)
 	}
 	// A move that is no longer due (past the window, or pruned) is dropped.
 	// One that leaves the 7-day window without finishing is counted and

@@ -28,8 +28,8 @@ Keep ADR 0012's chain exactly as it is, and run the executor inside the validato
 
 1. **Every validator runs the settlement pass.** Validators are ranked by sorted roster
    pubkey. Rank 0 acts at once; rank *k* acts once the move has been due for
-   *k* × `settlementFailoverSec` (5 s). This applies to **signing and executing**, so a
-   dead first-ranked validator costs 5 s, not every settlement.
+   *k* × `settlementFailoverSec` (8 s since v0.6.2). This applies to **signing and
+   executing**, so a dead first-ranked validator costs 8 s, not every settlement.
 2. **A backup checks the mint first, and SPENT is not paid.** Before running a FROST
    round, rank *k* > 0 asks the mint (NUT-07) whether the escrow is already spent. If it
    is, it restores the committed outputs (NUT-09) and checks every DLEQ. Only then is
@@ -86,6 +86,41 @@ Keep ADR 0012's chain exactly as it is, and run the executor inside the validato
   signature at all. The failover budget is one dead validator.
 - Out of scope, for a separate ADR: independent watchdogs that check every 1451
   against the committed rules, and what the network does if validators go rogue.
+
+## Follow-ups in v0.6.2
+
+From review of the merged v0.6.1 on PR #2.
+
+- **The failover offset is derived, not chosen.** `settlementFailoverSec` =
+  `settlementMintCallTimeoutSec` (5 s) + `settlementSignBudgetSec` (3 s) = 8 s. In
+  v0.6.1 it was 5 s against a 10 s mint timeout, so on a slow mint two validators
+  submitted the same swap by construction. A duplicate is still safe (the loser sees
+  SPENT and restores the committed outputs) and is still possible when a validator
+  is stuck rather than slow; it is no longer the normal case. A test pins the offset
+  above the mint timeout. Re-derive both from measurement as the set grows.
+- **PENDING is waited on.** If NUT-07 reports the escrow PENDING, a swap is in
+  flight elsewhere. The validator neither signs nor counts a failure, and looks
+  again one failover step later.
+- **The locktime guard uses the most pessimistic clock.** The mint enforces the
+  locktime with its own clock, so the guard uses the latest of the host clock, the
+  committed block time and the mint's clock (from its `Date` header). A skewed
+  clock can make a validator stop early, never start a swap late.
+- **The journal is synced, but is not the safety net.** Each entry is `fsync`ed,
+  best effort. If one is lost in a crash, the restarted validator retries, the mint
+  answers SPENT, the committed outputs restore and the move is recorded. That
+  fallback is the intended recovery and must stay.
+- **A restart costs checks, not FROST rounds.** Moves already due on a node's first
+  pass may have been carried out while it was down, so even rank 0 asks the mint
+  before signing them.
+- **The journal is compacted on start.** Entries older than the settlement window
+  are dropped from the file with an atomic rewrite, so it does not grow for the life
+  of the node.
+- **More on `/status`:** `rank`, `oldestDueAgeSec`, `lastError`, `lastErrorAt` and
+  `lastExecutedAt`.
+- **Validators reveal their IP to the mint.** Every validator now runs the pass,
+  so every validator calls the committed mint. This is accepted for the four team
+  nodes. An operator who wants to hide it can set `HTTPS_PROXY` for the node unit;
+  the mint client honours it.
 
 ## Acceptance
 
