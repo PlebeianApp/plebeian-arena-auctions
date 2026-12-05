@@ -32,6 +32,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"strings"
 	"testing"
 
@@ -384,18 +385,22 @@ func TestItem4Acc3AdditionIsAcceptedWhileAPreChangeLotIsMidFlight(t *testing.T) 
 	// NON-VACUITY. This is EXACTLY the state a REMOVAL would refuse: the open
 	// lot holds a leading escrow bound to the legacy set. So the acceptance
 	// below is genuinely about "an escrow is unsettled", not about a state that
-	// happens to be clean.
-	if err := r.app.st.removalOrphansEscrow(r.app.st.Params.legacyCohort()); !errors.Is(err, ErrMembershipOrphansEscrow) {
+	// happens to be clean. The removal predicate takes the cohort ID and
+	// resolves it itself; before the first fact the only cohort is the legacy
+	// set, which the top-level fields describe.
+	if err := r.app.st.removalOrphansEscrow(legacyCohortID); !errors.Is(err, ErrMembershipOrphansEscrow) {
 		t.Fatalf("setup: an unsettled escrow must make a REMOVAL refuse, got %v", err)
 	}
 
-	// ⛔ THE ANTI-DEFECT ASSERTION.
+	// ⛔ THE ANTI-DEFECT ASSERTION. The specific check MUST run before the
+	// generic one, or it is dead code: a t.Fatalf on any error ends the test
+	// before the errors.Is below can fire.
 	err := r.applyFact(t, 11)
+	if errors.Is(err, ErrMembershipOrphansEscrow) {
+		t.Fatalf("the addition path consulted the REMOVAL predicate: %v", err)
+	}
 	if err != nil {
 		t.Fatalf("ADDITION MUST NEVER WAIT: a membership fact must be ACCEPTED while a pre-change lot is mid-flight, got %v", err)
-	}
-	if errors.Is(err, ErrMembershipOrphansEscrow) {
-		t.Fatal("the addition path consulted the REMOVAL predicate")
 	}
 
 	p := r.app.st.Params
@@ -428,106 +433,158 @@ func TestItem4Acc3AdditionIsAcceptedWhileAPreChangeLotIsMidFlight(t *testing.T) 
 // nothing in this tree calls removalOrphansEscrow. This test says so by
 // construction rather than by implication.
 
-// item4RemovalState hand-builds four cohorts: three that hold escrows and one
-// that holds none, with every committed bid status represented.
-func item4RemovalState(t *testing.T) (*State, string, string) {
+// item4RemovalState hand-builds ONE COHORT PER COMMITTED STATUS plus a cohort
+// that holds no escrow, and a second axis of tag-bound cohorts.
+//
+// ONE STATUS PER COHORT IS THE POINT. The earlier fixture mixed five statuses
+// across two cohorts and asserted only their disjunction, so a carve-out in
+// escrowProvablyMoved for any single status -- including `won`, the most
+// dangerous one, where the settle is due but not executed -- still found a
+// different status in the same cohort and left every test green. With one
+// status per cohort, a carve-out makes exactly that status's case answer "safe"
+// and fail on its own.
+func item4RemovalState(t *testing.T) (*State, string) {
 	t.Helper()
-	gkA := "02" + strings.Repeat("aa", 32)
-	gkB := "02" + strings.Repeat("bb", 32)
-	gkC := "02" + strings.Repeat("cc", 32)
-	gkD := "02" + strings.Repeat("dd", 32)
+	gk := func(lead byte) string { return "02" + strings.Repeat(string(lead), 32) }
+	key := map[string]string{
+		"cohort-1":  gk('a'), // leading
+		"cohort-2":  gk('b'), // outbid
+		"cohort-3":  gk('c'), // NO escrow -- the accepted case
+		"cohort-4":  gk('d'), // won
+		"cohort-5":  gk('e'), // lost
+		"cohort-6":  gk('f'), // void
+		"cohort-7":  gk('g'), // unrecognised (empty) status
+		"cohort-8":  gk('h'), // tag-bound leading
+		"cohort-9":  gk('i'), // tag-bound outbid
+		"cohort-10": gk('j'), // tag-bound void
+	}
 	members := []ValidatorKey{
 		{Pubkey: strings.Repeat("11", 32), Name: "v1", Index: 1},
 		{Pubkey: strings.Repeat("22", 32), Name: "v2", Index: 2},
 	}
 	st := newState()
-	st.Params.GroupKey = gkB
-	st.Params.Cohorts = []Cohort{
-		{ID: "cohort-1", Members: members, Threshold: 2, Max: 2, GroupKey: gkA},
-		{ID: "cohort-2", Members: members, Threshold: 2, Max: 2, GroupKey: gkB},
-		{ID: "cohort-3", Members: members, Threshold: 2, Max: 2, GroupKey: gkC},
-		{ID: "cohort-4", Members: members, Threshold: 2, Max: 2, GroupKey: gkD},
+	st.Params.GroupKey = key["cohort-2"] // repointed past cohort-1, as after a fact
+	for _, id := range []string{"cohort-1", "cohort-2", "cohort-3", "cohort-4", "cohort-5",
+		"cohort-6", "cohort-7", "cohort-8", "cohort-9", "cohort-10"} {
+		st.Params.Cohorts = append(st.Params.Cohorts, Cohort{
+			ID: id, Members: members, Threshold: 2, Max: 2, GroupKey: key[id],
+		})
 	}
 
-	// Bound by the RECORDED id -- one escrow per committed status
-	// (app.go:472: leading | outbid | won | lost | void).
+	// Bound by the RECORDED id -- one escrow per committed status, alone in its
+	// cohort (app.go:472: leading | outbid | won | lost | void).
 	for _, b := range []struct{ id, status, cohort string }{
-		{"h1-leading", "leading", "cohort-1"},
-		{"h1-won", "won", "cohort-1"},
-		{"h1-void", "void", "cohort-1"},
-		{"h2-outbid", "outbid", "cohort-2"},
-		{"h2-lost", "lost", "cohort-2"},
+		{"c1-leading", "leading", "cohort-1"},
+		{"c2-outbid", "outbid", "cohort-2"},
+		{"c4-won", "won", "cohort-4"},
+		{"c5-lost", "lost", "cohort-5"},
+		{"c6-void", "void", "cohort-6"},
+		{"c7-nostatus", "", "cohort-7"},
 	} {
 		st.Bids[b.id] = &Bid{ID: b.id, Status: b.status, Auction: "lot", Cohort: b.cohort}
 	}
 	// Bound ONLY by the bid's own committed `pubkeys` tag (the pre-cohort
 	// shape), compared x-only.
-	for _, b := range []struct{ id, status, key string }{
-		{"t1-leading", "leading", gkA},
-		{"t2-won", "won", gkB},
-		{"t2-void", "void", gkB},
+	for _, b := range []struct{ id, status, cohort string }{
+		{"t8-leading", "leading", "cohort-8"},
+		{"t9-outbid", "outbid", "cohort-9"},
+		{"t10-void", "void", "cohort-10"},
 	} {
-		bd := fixtureBidWithPubkeysTag(b.key)
+		bd := fixtureBidWithPubkeysTag(key[b.cohort])
 		bd.ID, bd.Status, bd.Cohort, bd.Auction = b.id, b.status, "", "lot"
 		st.Bids[bd.ID] = bd
 	}
-	// An UNRECOGNISED status is not a proof of anything: the conservative
-	// reading is the one that counts it.
-	st.Bids["h4-nostatus"] = &Bid{ID: "h4-nostatus", Auction: "lot", Cohort: "cohort-4"}
-	return st, gkA, gkB
+	return st, key["cohort-1"]
 }
 
 func TestItem4Acc4RemovalOrphanPredicateIsNotAlwaysRefuse(t *testing.T) {
-	st, gkA, _ := item4RemovalState(t)
-	cohort := func(id string) Cohort {
-		t.Helper()
-		c, ok := st.Params.CohortByID(id)
-		if !ok {
-			t.Fatalf("setup: no cohort %s", id)
-		}
-		return c
-	}
+	st, gkA := item4RemovalState(t)
 	canonical := string(st.canonical())
 	params, err := json.Marshal(st.Params)
 	if err != nil {
 		t.Fatal(err)
 	}
 
-	// (a) REFUSED, by NAME, for every cohort that still holds an unsettled
-	// escrow -- whatever its status, and whether the binding is the recorded id
-	// or the bid's own `pubkeys` tag. This is the "refused WITH" half, and it
-	// must be refused for the RIGHT reason: ErrMembershipOrphansEscrow.
-	for _, id := range []string{"cohort-1", "cohort-2", "cohort-4"} {
-		err := st.removalOrphansEscrow(cohort(id))
-		if !errors.Is(err, ErrMembershipOrphansEscrow) {
-			t.Fatalf("removing %s holds an unsettled escrow and must be refused with %q, got %v", id, ErrMembershipOrphansEscrow, err)
+	// (a) REFUSED, by NAME, for EVERY committed status -- each in a cohort of
+	// its own, so a carve-out for that status cannot hide behind a different
+	// status in the same cohort. `won` is the case that matters most: the settle
+	// is due and signed under this cohort's key, so it is the LEAST safe to
+	// declare moved.
+	for _, tc := range []struct{ status, cohort string }{
+		{"leading", "cohort-1"},
+		{"outbid", "cohort-2"},
+		{"won", "cohort-4"},
+		{"lost", "cohort-5"},
+		{"void", "cohort-6"},
+		{"", "cohort-7"}, // unrecognised: not proof of anything either
+	} {
+		tc := tc
+		name := tc.status
+		if name == "" {
+			name = "unrecognised-status"
 		}
-		if !strings.Contains(err.Error(), ErrMembershipOrphansEscrow.Error()) {
-			t.Fatalf("the refusal must be NAMED: %v", err)
+		t.Run(name, func(t *testing.T) {
+			// PIN THE ISOLATION ITSELF: the cohort holds exactly one escrow,
+			// and it carries the status this case is about.
+			var bound []string
+			for id, b := range st.Bids {
+				if b.Cohort == tc.cohort {
+					bound = append(bound, id+" (status "+fmt.Sprintf("%q", b.Status)+")")
+				}
+			}
+			if len(bound) != 1 || !strings.Contains(bound[0], fmt.Sprintf("%q", tc.status)) {
+				t.Fatalf("cohort %s must hold exactly one %q escrow in isolation, got %v",
+					tc.cohort, tc.status, bound)
+			}
+			err := st.removalOrphansEscrow(tc.cohort)
+			if !errors.Is(err, ErrMembershipOrphansEscrow) {
+				t.Fatalf("%s holds a %q escrow and must be refused with %q, got %v",
+					tc.cohort, tc.status, ErrMembershipOrphansEscrow, err)
+			}
+			if !strings.Contains(err.Error(), ErrMembershipOrphansEscrow.Error()) {
+				t.Fatalf("the refusal must be NAMED: %v", err)
+			}
+			if !strings.Contains(err.Error(), "status "+fmt.Sprintf("%q", tc.status)) {
+				t.Fatalf("the refusal must name the status %q: %v", tc.status, err)
+			}
+		})
+	}
+
+	// (a2) The SECOND binding axis: a bid bound only by its own committed
+	// `pubkeys` tag is held to the same rule, per cohort.
+	for _, id := range []string{"cohort-8", "cohort-9", "cohort-10"} {
+		err := st.removalOrphansEscrow(id)
+		if !errors.Is(err, ErrMembershipOrphansEscrow) {
+			t.Fatalf("%s holds a tag-bound escrow and must be refused with %q, got %v",
+				id, ErrMembershipOrphansEscrow, err)
 		}
 	}
 
 	// (b) ACCEPTED for a cohort that holds NO escrow at all -- "accepted
 	// WITHOUT" -- which is what proves it is not "always refuse". cohort-3 is a
 	// live cohort with a real key and members; it simply has no bid bound to it.
-	if err := st.removalOrphansEscrow(cohort("cohort-3")); err != nil {
+	if err := st.removalOrphansEscrow("cohort-3"); err != nil {
 		t.Fatalf("a cohort holding NO escrow must be removable, got %v", err)
 	}
 
-	// (c) It is SCOPED, not global. Eleven unsettled escrows across three
-	// cohorts do not make the fourth unremovable: the predicate answers "does
-	// THIS cohort hold an escrow?", never "is anything unsettled?".
-	if n := len(st.Bids); n < 8 {
-		t.Fatalf("setup: want the state to hold several escrows, got %d", n)
+	// (c) It is SCOPED, not global. Nine unsettled escrows across nine cohorts
+	// do not make the tenth unremovable: the predicate answers "does THIS
+	// cohort hold an escrow?", never "is anything unsettled?".
+	if n := len(st.Bids); n != 9 {
+		t.Fatalf("setup: the fixture holds Nine unsettled escrows, got %d", n)
+	}
+	if err := st.removalOrphansEscrow("cohort-3"); err != nil {
+		t.Fatalf("other cohorts' escrows must not make cohort-3 unremovable, got %v", err)
 	}
 
 	// (d) The CONSERVATIVE default, stated separately so a future carve-out
 	// cannot silently start admitting it: a bid whose status is empty or
 	// unrecognised is NOT proof that its escrow has moved.
 	only := newState()
+	only.Params.GroupKey = gkA
 	only.Params.Cohorts = []Cohort{{ID: "cohort-1", GroupKey: gkA}}
 	only.Bids["unknown-status"] = &Bid{ID: "unknown-status", Cohort: "cohort-1"}
-	if err := only.removalOrphansEscrow(only.Params.Cohorts[0]); !errors.Is(err, ErrMembershipOrphansEscrow) {
+	if err := only.removalOrphansEscrow("cohort-1"); !errors.Is(err, ErrMembershipOrphansEscrow) {
 		t.Fatalf("a bid with no recognised status must still refuse removal, got %v", err)
 	}
 
@@ -539,6 +596,237 @@ func TestItem4Acc4RemovalOrphanPredicateIsNotAlwaysRefuse(t *testing.T) {
 	}
 	if got, err := json.Marshal(st.Params); err != nil || string(got) != string(params) {
 		t.Fatalf("the predicate mutated Params (err=%v):\n got %s\nwant %s", err, got, params)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// FIX 1 (MAJOR) -- THE REFUSAL TEXT BECOMES HASHED STATE.
+//
+// FinalizeBlock records a refusal as Rejection.Reason and appends it to
+// State.Rejections; canonical() marshals all of State. So a text that names
+// "whichever binding bid Go's map iteration yielded first" gives two validators
+// two app hashes for the same block. The predicate visits bids in SORTED id
+// order: the decision was already order-independent (an OR), the bytes are now
+// too.
+
+// item4SixEscrowState builds ONE cohort holding six leading escrows, inserted
+// in the given order.
+func item4SixEscrowState(order []string) *State {
+	gkA := "02" + strings.Repeat("aa", 32)
+	st := newState()
+	st.Params.GroupKey = gkA
+	st.Params.Cohorts = []Cohort{{ID: "cohort-1", GroupKey: gkA}}
+	for _, id := range order {
+		st.Bids[id] = &Bid{ID: id, Status: "leading", Auction: "lot", Cohort: "cohort-1"}
+	}
+	return st
+}
+
+func TestItem4Acc4RefusalTextIsDeterministic(t *testing.T) {
+	ids := []string{"bid-0", "bid-1", "bid-2", "bid-3", "bid-4", "bid-5"}
+
+	// Two hundred calls on a six-escrow state must yield ONE message. Before the
+	// fix this produced six (Go randomises map iteration).
+	st := item4SixEscrowState(ids)
+	seen := map[string]bool{}
+	for i := 0; i < 200; i++ {
+		err := st.removalOrphansEscrow("cohort-1")
+		if err == nil {
+			t.Fatal("want a refusal")
+		}
+		seen[err.Error()] = true
+	}
+	if len(seen) != 1 {
+		msgs := make([]string, 0, len(seen))
+		for m := range seen {
+			msgs = append(msgs, m)
+		}
+		sort.Strings(msgs)
+		t.Fatalf("%d distinct refusal texts across 200 calls -- map order leaked into hashed state: %q",
+			len(seen), msgs)
+	}
+	for only := range seen {
+		// The named bid is a function of committed facts: the lexicographically
+		// first binding id, not a runtime accident.
+		if !strings.Contains(only, shortHex("bid-0")) {
+			t.Fatalf("the refusal must name the first binding id in sorted order: %q", only)
+		}
+	}
+
+	// Two states that differ ONLY in insertion order record the same rejection
+	// and must therefore produce byte-identical canonical state and Params.
+	reversed := []string{"bid-5", "bid-4", "bid-3", "bid-2", "bid-1", "bid-0"}
+	a, b := item4SixEscrowState(ids), item4SixEscrowState(reversed)
+	ea, eb := a.removalOrphansEscrow("cohort-1"), b.removalOrphansEscrow("cohort-1")
+	if ea == nil || eb == nil {
+		t.Fatalf("want refusals, got %v and %v", ea, eb)
+	}
+	rej := func(reason string) []Rejection {
+		return []Rejection{{Height: 7, Time: 8, Kind: 1, Pubkey: "pk", Event: "ev", Reason: reason}}
+	}
+	a.Rejections, b.Rejections = rej(ea.Error()), rej(eb.Error())
+	if string(a.canonical()) != string(b.canonical()) {
+		t.Fatalf("insertion order changes the app hash:\n a reason: %v\n b reason: %v", ea, eb)
+	}
+	ja, err := json.Marshal(a.Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jb, err := json.Marshal(b.Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(ja) != string(jb) {
+		t.Fatalf("insertion order changes Params:\n a %s\n b %s", ja, jb)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// FIX 2 (MAJOR) -- THE COHORT IS RESOLVED INSIDE THE PREDICATE.
+//
+// The audit's probe: on a repointed chain, Params.legacyCohort() names cohort-1
+// but describes it with the CURRENT key. The old predicate took that struct and
+// answered nil ("safe to remove") while cohort-1 actually held a leading escrow
+// on the OLD key. It now takes the id and resolves it with CohortByID, so the
+// caller cannot hand it a cohort that is not the one settlement will use.
+
+func TestItem4Acc4RemovalResolvesTheCohortByID(t *testing.T) {
+	gkA := "02" + strings.Repeat("aa", 32)
+	gkB := "02" + strings.Repeat("bb", 32)
+
+	st := newState()
+	st.Params.GroupKey = gkB // top-level repointed at the NEW cohort
+	st.Params.Cohorts = []Cohort{
+		{ID: legacyCohortID, GroupKey: gkA},
+		{ID: "cohort-2", GroupKey: gkB},
+	}
+	// One pre-cohort bid: tag gkA, leading -- it will settle under cohort-1.
+	pre := fixtureBidWithPubkeysTag(gkA)
+	pre.ID, pre.Status, pre.Cohort, pre.Auction = "pre", "leading", "", "lot"
+	st.Bids[pre.ID] = pre
+
+	// THE HAZARD, stated as a property of the value: legacyCohort() still names
+	// cohort-1 yet now carries gkB. It is not an identity and the predicate no
+	// longer accepts one.
+	legacy := st.Params.legacyCohort()
+	if legacy.ID != legacyCohortID {
+		t.Fatalf("setup: legacyCohort() id = %q, want %q", legacy.ID, legacyCohortID)
+	}
+	if groupKeyX(legacy.GroupKey) != groupKeyX(gkB) || groupKeyX(legacy.GroupKey) == groupKeyX(gkA) {
+		t.Fatalf("setup: legacyCohort() must describe cohort-1 with the CURRENT key, got %+v", legacy)
+	}
+
+	// THE AUDIT PROBE: cohort-1 must refuse, because the stored cohort-1 is on
+	// gkA and still holds the leading escrow.
+	err := st.removalOrphansEscrow(legacyCohortID)
+	if !errors.Is(err, ErrMembershipOrphansEscrow) {
+		t.Fatalf("predicate(legacyCohort id) = %v, want membership_orphans_escrow", err)
+	}
+	if !strings.Contains(err.Error(), legacyCohortID) {
+		t.Fatalf("the refusal must name cohort-1: %v", err)
+	}
+
+	// ...and settlement resolves that same escrow to cohort-1 under gkA. The
+	// refusal and the settlement agree; that agreement is the point.
+	c, err := st.Params.ResolveBidCohort(pre.Cohort, pre.Proofs)
+	if err != nil || c.ID != legacyCohortID || groupKeyX(c.GroupKey) != groupKeyX(gkA) {
+		t.Fatalf("settlement must resolve the escrow to cohort-1 on gkA, got %+v err=%v", c, err)
+	}
+
+	// cohort-2 is safe: the escrow is not on it. Proves the predicate is still
+	// answering per cohort, not always refusing.
+	if err := st.removalOrphansEscrow("cohort-2"); err != nil {
+		t.Fatalf("cohort-2 holds no escrow and must be removable, got %v", err)
+	}
+
+	// A zero id is not a wildcard and an unknown id is not "safe": both refuse
+	// BY NAME with the applier's own error.
+	for _, id := range []string{"", "cohort-99"} {
+		err := st.removalOrphansEscrow(id)
+		if !errors.Is(err, ErrMembershipUnknownCohort) {
+			t.Fatalf("predicate(%q) = %v, want %q", id, err, ErrMembershipUnknownCohort)
+		}
+	}
+
+	// The legacy state (no Cohorts at all): cohort-1 is the top-level set and
+	// resolves; any other id does not.
+	legacyState := newState()
+	legacyState.Params.GroupKey = gkA
+	mid := fixtureBidWithPubkeysTag(gkA)
+	mid.ID, mid.Status = "midflight", "leading"
+	legacyState.Bids[mid.ID] = mid
+	if err := legacyState.removalOrphansEscrow(legacyCohortID); !errors.Is(err, ErrMembershipOrphansEscrow) {
+		t.Fatalf("a pre-cohort chain's cohort-1 must still refuse while it holds an escrow, got %v", err)
+	}
+	if err := legacyState.removalOrphansEscrow("cohort-2"); !errors.Is(err, ErrMembershipUnknownCohort) {
+		t.Fatalf("cohort-2 does not exist on a cohort-less chain, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// FIX 3 (MINOR) -- AN UNPLACEABLE BID FAILS CLOSED.
+//
+// Not reachable from committed state today (applyBid stamps a valid id and
+// checkSigAllLock pins the tag), but this predicate is the last line of defence
+// and it used to answer "safe" for a bid it could not locate. A delayed removal
+// is recoverable; a stranded escrow is not.
+
+func TestItem4Acc4UnplaceableBidsFailClosed(t *testing.T) {
+	gkA := "02" + strings.Repeat("aa", 32)
+	gkB := "02" + strings.Repeat("bb", 32)
+	unknownGroup := "02" + strings.Repeat("dd", 32)
+
+	cases := []struct {
+		name string
+		bid  *Bid
+	}{
+		// A recorded id the chain does not have. It used to compare unequal to
+		// every cohort and be read as "unbound".
+		{"absent-recorded-cohort", &Bid{ID: "bad-id", Status: "leading", Auction: "lot", Cohort: "cohort-99"}},
+		// Neither an id nor a usable tag.
+		{"no-id-no-tag", &Bid{ID: "untagged", Status: "leading", Auction: "lot"}},
+		// A tag naming a group the chain does not have (the chain is
+		// cohort-bearing, so rule 3's legacy fallback does not apply).
+		{"tag-names-unknown-group", func() *Bid {
+			b := fixtureBidWithPubkeysTag(unknownGroup)
+			b.ID, b.Status, b.Cohort, b.Auction = "orphan-tag", "leading", "", "lot"
+			return b
+		}()},
+	}
+
+	for _, tc := range cases {
+		tc := tc
+		t.Run(tc.name, func(t *testing.T) {
+			st := newState()
+			st.Params.GroupKey = gkB
+			st.Params.Cohorts = []Cohort{
+				{ID: "cohort-1", GroupKey: gkA},
+				{ID: "cohort-2", GroupKey: gkB},
+			}
+			st.Bids[tc.bid.ID] = tc.bid
+
+			// It must refuse for BOTH cohorts: the predicate cannot prove the
+			// bid is unbound, so it must not say either removal is safe.
+			for _, id := range []string{"cohort-1", "cohort-2"} {
+				err := st.removalOrphansEscrow(id)
+				if !errors.Is(err, ErrMembershipOrphansEscrow) {
+					t.Fatalf("removal of %s with an unplaceable bid was answered %v, want a refusal", id, err)
+				}
+				if !errors.Is(err, ErrMembershipUnknownCohort) {
+					t.Fatalf("the refusal must name the placement failure with %q: %v", ErrMembershipUnknownCohort, err)
+				}
+				if !strings.Contains(err.Error(), shortHex(tc.bid.ID)) {
+					t.Fatalf("the refusal must name the unplaceable bid: %v", err)
+				}
+			}
+
+			// POSITIVE CONTROL: the same cohorts answer "safe" once the
+			// unplaceable bid is gone. Fail-closed is not always-refuse.
+			delete(st.Bids, tc.bid.ID)
+			if err := st.removalOrphansEscrow("cohort-1"); err != nil {
+				t.Fatalf("an empty cohort must be removable, got %v", err)
+			}
+		})
 	}
 }
 
@@ -554,7 +842,9 @@ func TestItem4RemovalPredicateIsRemovalOnly(t *testing.T) {
 	f.state.Bids[pre.ID] = pre
 
 	// The REMOVAL predicate refuses: the legacy cohort still holds that escrow.
-	if err := f.state.removalOrphansEscrow(f.state.Params.legacyCohort()); !errors.Is(err, ErrMembershipOrphansEscrow) {
+	// It is named by ID; on a cohort-less chain that id resolves to the
+	// top-level set, and on a repointed chain to the STORED entry.
+	if err := f.state.removalOrphansEscrow(legacyCohortID); !errors.Is(err, ErrMembershipOrphansEscrow) {
 		t.Fatalf("a mid-flight escrow must make a REMOVAL refuse, got %v", err)
 	}
 
@@ -670,8 +960,14 @@ func TestItem4Acc5CohortsBindToBidsNotLots(t *testing.T) {
 // A cap would be a NEW refusal surface with no commensurate benefit, because the
 // safe case is already refused by the removal rule (acceptance 4) and an
 // addition is never refused at all. A superseded cohort stays signable
-// indefinitely, which acceptance 1 demonstrates end to end; the operator policy
-// (keep at most two live) stays a policy -- the chain does not enforce it.
+// indefinitely: acceptance 1 demonstrates the CHAIN-STATE half end to end (its
+// entry and key survive every later append). THE CAVEAT: chain state is not the
+// whole condition. Signing also needs the node's per-cohort share on disk
+// (loadShareForCohort, frost.go:236-238), so an operator who deletes
+// config/cohorts/<id>/frost_key.json or never wrote it makes that cohort
+// un-signable even though the chain still lists it. The chain alone is
+// necessary, not sufficient. The operator policy (keep at most two live) stays a
+// policy -- the chain does not enforce it.
 //
 // The only two writes to Params.Cohorts in the tree are APPENDS
 // (app.go:366 in MaterialiseLegacyCohort, membershipfact.go:664 in

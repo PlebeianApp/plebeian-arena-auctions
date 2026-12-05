@@ -32,6 +32,7 @@ package main
 import (
 	"errors"
 	"fmt"
+	"sort"
 )
 
 // ErrMembershipOrphansEscrow is the refusal for a membership change that would
@@ -46,12 +47,25 @@ import (
 // an addition.
 var ErrMembershipOrphansEscrow = errors.New("membership_orphans_escrow")
 
-// removalOrphansEscrow reports whether removing the cohort c -- a removal fact
-// is a future kind; see the package comment for why nothing calls this -- would
-// leave a committed escrow with no key to settle under.
+// removalOrphansEscrow reports whether removing the cohort named by cohortID --
+// a removal fact is a future kind; see the package comment for why nothing calls
+// this -- would leave a committed escrow with no key to settle under.
+//
+// IT TAKES AN ID, NOT A COHORT VALUE, AND RESOLVES THE ID ITSELF. A caller-built
+// Cohort is not an identity: Params.legacyCohort() returns ID "cohort-1" but the
+// CURRENT GroupKey, so after a repoint it describes cohort-1 with the NEW
+// cohort's key. Trusting that value made this predicate answer "safe to remove"
+// for a cohort that in fact held a leading escrow -- settlement would have used
+// the stored cohort-1 on its own key, and the removal would have stranded the
+// funds. Resolving Params.CohortByID here makes the caller's only input a durable
+// handle the chain itself stamped; there is no way to hand the predicate a
+// cohort that is not the one settlement will use.
 //
 // nil means "safe to remove". Any other value is ErrMembershipOrphansEscrow,
-// wrapped so the refusal NAMES the bid whose escrow would strand.
+// wrapped so the refusal NAMES the bid whose escrow would strand. A removal that
+// names no cohort, an id the chain does not have, or a cohort with no group key
+// is refused with ErrMembershipUnknownCohort -- the same name the removal
+// applier uses -- rather than answered "safe".
 //
 // IT READS COMMITTED STATE AND NOTHING ELSE. That is not an optimisation, it is
 // the correctness condition. The real completion record is the executor's
@@ -61,8 +75,9 @@ var ErrMembershipOrphansEscrow = errors.New("membership_orphans_escrow")
 // would accept and refuse the same removal, and a Code-2 rejection that differs
 // between validators is a consensus split. The journal is deliberately NOT read
 // here -- the signature cannot even see it. The inputs are State.Bids (committed),
-// Bid.Proofs (committed) and Bid.Cohort (committed), so the answer is a pure
-// function of committed facts and is identical on every validator.
+// Bid.Proofs (committed), Bid.Cohort (committed) and Params.Cohorts (committed,
+// the cohorts available to resolve the named id against), so the answer is a
+// pure function of committed facts and is identical on every validator.
 //
 // IT IS CONSERVATIVE, AND THAT IS THE POINT. escrowProvablyMoved is the single
 // place that says what committed state can PROVE about a move; it proves
@@ -71,22 +86,76 @@ var ErrMembershipOrphansEscrow = errors.New("membership_orphans_escrow")
 // removal -- never a stranded escrow. The asymmetry is the whole argument: the
 // escrow is somebody's money, and the removal can wait.
 //
-// The caller resolves the cohort id first. A removal applier must refuse an id
-// the chain does not have (ErrMembershipUnknownCohort) before it asks this
-// question; keeping that out of here leaves the predicate single-purpose --
-// one question ("does this cohort still hold an escrow?"), one refusal.
-func (s *State) removalOrphansEscrow(c Cohort) error {
-	for _, b := range s.Bids {
+// DETERMINISM IS PART OF THE CONTRACT, NOT A NICETY. The refusal text becomes
+// hashed state: FinalizeBlock records it as Rejection.Reason, appends it to
+// State.Rejections, and canonical() marshals all of State. A text that named
+// "whichever binding bid Go's randomised map iteration yielded first" would
+// therefore give two validators different app hashes for the same block -- the
+// consensus split this file exists to prevent. So the bids are visited in
+// SORTED id order and the refusal names the first binding one. The decision was
+// already order-independent (an OR); now the bytes are too.
+//
+// The id is resolved HERE, by CohortByID, and never taken from the caller. When
+// no cohort has been materialised the only candidate is the legacy set and the
+// top-level fields unambiguously describe it -- the same rule ResolveBidCohort
+// applies (app.go:225-227) -- so legacyCohortID resolves to legacyCohort() only
+// while Params.Cohorts is empty. After a repoint the entry exists and is used.
+func (s *State) removalOrphansEscrow(cohortID string) error {
+	c, err := s.removalCohort(cohortID)
+	if err != nil {
+		return err
+	}
+	ids := make([]string, 0, len(s.Bids))
+	for id := range s.Bids {
+		ids = append(ids, id)
+	}
+	sort.Strings(ids)
+	for _, id := range ids {
+		b := s.Bids[id]
 		if b == nil || escrowProvablyMoved(b) {
 			continue
 		}
-		if !bidBindsCohort(b, c) {
+		bound, err := bidBindsCohort(s.Params, b, c)
+		if err != nil {
+			// FAIL CLOSED. The bid cannot be placed, so the predicate cannot
+			// prove it is NOT bound to the cohort being removed. Answering
+			// "safe" here is the fail-open direction: it risks stranded funds.
+			return fmt.Errorf("%w: refusing to remove cohort %s because bid %s cannot be placed: %w",
+				ErrMembershipOrphansEscrow, c.ID, shortHex(id), err)
+		}
+		if !bound {
 			continue
 		}
 		return fmt.Errorf("%w: removing cohort %s would strand the escrow of bid %s (status %q)",
-			ErrMembershipOrphansEscrow, c.ID, shortHex(b.ID), b.Status)
+			ErrMembershipOrphansEscrow, c.ID, shortHex(id), b.Status)
 	}
 	return nil
+}
+
+// removalCohort resolves the cohort a removal names, or refuses by name.
+//
+// A zero id is not "the current cohort": there is no default. An id absent from
+// Params.Cohorts is refused with ErrMembershipUnknownCohort rather than being
+// answered "safe" -- the applier refuses the same id before it acts, and a
+// predicate that guessed would be deciding about a cohort settlement cannot
+// use. A cohort with no group key is refused too: no escrow can be attributed
+// to an empty key, so the "no escrow" answer would be unproven.
+func (s *State) removalCohort(cohortID string) (Cohort, error) {
+	if cohortID == "" {
+		return Cohort{}, fmt.Errorf("%w: a removal must name the cohort it removes", ErrMembershipUnknownCohort)
+	}
+	c, ok := s.Params.CohortByID(cohortID)
+	if !ok && len(s.Params.Cohorts) == 0 && cohortID == legacyCohortID {
+		c, ok = s.Params.legacyCohort(), true
+	}
+	if !ok {
+		return Cohort{}, fmt.Errorf("%w: no cohort %q", ErrMembershipUnknownCohort, cohortID)
+	}
+	if groupKeyX(c.GroupKey) == "" {
+		return Cohort{}, fmt.Errorf("%w: cohort %q has no group key, so no escrow can be attributed to it",
+			ErrMembershipUnknownCohort, cohortID)
+	}
+	return c, nil
 }
 
 // escrowProvablyMoved reports whether COMMITTED state proves that a bid's
@@ -113,33 +182,54 @@ func (s *State) removalOrphansEscrow(c Cohort) error {
 // the node-local journal, which is not authority (see removalOrphansEscrow).
 func escrowProvablyMoved(*Bid) bool { return false }
 
-// bidBindsCohort reports whether a committed bid's escrow is bound to c.
+// bidBindsCohort reports whether a committed bid's escrow is bound to c, and
+// FAILS CLOSED when the bid cannot be placed at all: the second result is a
+// named refusal (ErrMembershipUnknownCohort) rather than "false, so not bound".
 //
 // THE RECORDED COHORT ID WINS. Item 1's precedence rule makes the id the
 // durable handle the chain stamped at admission (app.go, applyBid), and it
 // survives a repoint; a bid whose id is absent must never be re-attributed to
-// whichever set the top-level fields happen to describe now.
+// whichever set the top-level fields happen to describe now. A non-empty id the
+// chain does not have is therefore a REFUSAL: without that check the comparison
+// below simply returned false and the predicate answered "safe" about an escrow
+// it could not locate.
 //
 // ONLY WHEN THE BID CARRIES NO ID is the binding read from the bid's own
 // committed `pubkeys` tag, compared X-ONLY -- the same source and the same
 // comparison ResolveBidCohort uses (app.go; groupKeyX, frost.go:190-196). The
 // parity byte is not part of the group identity, so a 02- and a 03-prefixed
-// encoding of one point are one group (rationale at sigall.go:615-618).
-//
-// A zero Cohort binds nothing: with no id and no key there is no group to have
-// bound to, so the predicate stays silent rather than matching every id-less
-// bid. (The removal applier validates the id before it gets here.)
-func bidBindsCohort(b *Bid, c Cohort) bool {
+// encoding of one point are one group (rationale at sigall.go:615-618). A bid
+// with no tag, a tag naming no cohort on a cohort-bearing chain, or a tag
+// naming no group on a cohort-less chain is a REFUSAL for the same reason: the
+// predicate cannot prove it is unbound, so it must not say the removal is safe.
+func bidBindsCohort(p Params, b *Bid, c Cohort) (bool, error) {
 	if b == nil {
-		return false
+		return false, nil
 	}
 	if b.Cohort != "" {
-		return b.Cohort == c.ID
+		if _, ok := p.CohortByID(b.Cohort); !ok {
+			return false, fmt.Errorf("%w: bid %s records cohort %q, which the chain does not have",
+				ErrMembershipUnknownCohort, shortHex(b.ID), b.Cohort)
+		}
+		return b.Cohort == c.ID, nil
 	}
 	key := pubkeysTagOf(b.Proofs)
 	if key == "" {
-		return false
+		return false, fmt.Errorf("%w: bid %s carries neither a cohort id nor a usable pubkeys tag",
+			ErrMembershipUnknownCohort, shortHex(b.ID))
+	}
+	if len(p.Cohorts) == 0 {
+		if groupKeyX(key) != groupKeyX(p.GroupKey) {
+			return false, fmt.Errorf("%w: the pubkeys tag of bid %s names no group this chain has",
+				ErrMembershipUnknownCohort, shortHex(b.ID))
+		}
+	} else if _, ok := p.CohortByGroupKey(key); !ok {
+		return false, fmt.Errorf("%w: the pubkeys tag of bid %s names no cohort this chain has",
+			ErrMembershipUnknownCohort, shortHex(b.ID))
 	}
 	cx := groupKeyX(c.GroupKey)
-	return cx != "" && groupKeyX(key) == cx
+	if cx == "" {
+		return false, fmt.Errorf("%w: cohort %q has no group key", ErrMembershipUnknownCohort, c.ID)
+	}
+	return groupKeyX(key) == cx, nil
 }
