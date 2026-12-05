@@ -86,6 +86,27 @@ type Params struct {
 	// not re-encode byte-identically, so a field that changed the encoding of
 	// existing state would be a hard fault.
 	Cohorts []Cohort `json:"cohorts,omitempty"`
+	// PrevParamsVersion is the paramsVersion() digest (verdict.go) of the
+	// Params this generation SUPERSEDED -- the lineage of a repoint. It is set
+	// in the SAME state transition that moves GroupKey (applyMembership,
+	// membershipfact.go) and carried in the kind-1448 params event beside
+	// ParamsVersion, so a client can tell that a newer generation descends from
+	// the one it holds rather than adopting a faithful-looking stranger by
+	// recency (spec Item 7).
+	//
+	// It is EMPTY on the first generation: there is no predecessor. That is the
+	// honest statement, not a missing value. omitempty and append-at-the-END
+	// are load-bearing for the same reason Cohorts states above: a chain that
+	// has never repointed re-encodes byte-identically to one that predates
+	// this field, so snapshot.go's re-encode check still passes.
+	//
+	// HONEST LIMITATION: this lineage is written by the SAME roster that signs
+	// the event. A hostile generation that knows the digest it is replacing can
+	// still forge a valid link. Lineage makes adoption traceable and
+	// non-accidental -- it defeats the recency takeover by an unrelated
+	// generation -- but it is NOT a substitute for the roster check, and must
+	// not be read as proof of authorship.
+	PrevParamsVersion string `json:"prevParamsVersion,omitempty"`
 }
 
 // Cohort is one durable validator set in Params.Cohorts: a snapshot of the
