@@ -327,6 +327,13 @@ Kinds **1443** (refund receipt), **1444** (settle receipt) and **1452** (settlem
 are **retired**: the chain publishes no receipts and ingests no carrier (ADR 0012). The
 numbers are not reused.
 
+**Membership (validator-set extension, in progress).** Three numbers are assigned:
+**1453** is the **membership fact** — a chain *transaction* a validator submits through the
+loopback path (not a relay kind, so it is absent from the table above); **1455** is the
+**join request** and **1456** the **acceptance**, both **relay-only** and never ingested by the
+chain. **1454 stays reserved** — it is *"the 1454 receipt"* (`vendor` note: `v4v.go:18`, `:193`),
+i.e. the recipient-binding receipt, and is not reused for this programme.
+
 One exported map per implementation; no scattered literals.
 
 **Coordinates.** `a = 1440:<seller_pubkey>:<d>` — our own convention, **not** NIP-01
