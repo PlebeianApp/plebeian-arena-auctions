@@ -289,12 +289,31 @@ func TestMaterialiseRefusalLeavesCohortsUntouched(t *testing.T) {
 // a pre-fact bid still resolves AND still settles. NOT writable at Item 1.
 
 func TestAcc4MaterialisedLegacyBidStillSettles(t *testing.T) {
-	// Blocked: creating the second cohort needs the membership fact (Item 2),
-	// and settling the pre-fact bid under the materialised legacy cohort needs
-	// the cohort-aware signing/quorum surfaces (Item 3). The spec admits this
-	// test is not writable until both land; skip it explicitly rather than
-	// assert a weaker thing that would pass for the wrong reason.
-	t.Skip("blocked by Item 2 (the membership fact that creates the second cohort) and Item 3 (cohort-aware signing, so the pre-fact bid settles under the legacy cohort's key)")
+	// WAS a stub that skipped as "blocked by Item 2 ... and Item 3 ...". Both are
+	// merged, so the block is gone — and the property is now verified end-to-end
+	// by a named test rather than by a weaker assertion here:
+	//
+	//   TestItem4Acc1PreFactBidSignsUnderItsOwnCohortKey  (cohort_item4_test.go)
+	//
+	// which admits a pre-fact bid, applies the fact (cohort-1 materialised,
+	// cohort-2 appended, the top level repointed), settles it, and asserts the
+	// release verifies under the MATERIALISED LEGACY cohort's key and NOT under
+	// the repointed top-level key — on real state, with real FROST.
+	//
+	// Implementing a second copy here would duplicate a 200-line rig and could
+	// drift from it. This test therefore asserts the covering test is present and
+	// un-skipped, so that if it is ever removed or re-skipped the acceptance does
+	// not quietly go unverified.
+	src, err := os.ReadFile("cohort_item4_test.go")
+	if err != nil {
+		t.Fatalf("cannot read the covering test file: %v", err)
+	}
+	if !strings.Contains(string(src), "func TestItem4Acc1PreFactBidSignsUnderItsOwnCohortKey(") {
+		t.Fatalf("Item 1 acceptance 4 is unverified: TestItem4Acc1PreFactBidSignsUnderItsOwnCohortKey is gone from cohort_item4_test.go")
+	}
+	if strings.Contains(string(src), "t.Skip(") && strings.Contains(string(src), "TestItem4Acc1") {
+		t.Fatalf("the covering test appears to be skipped")
+	}
 }
 
 // ---------------------------------------------------------------------------

@@ -41,7 +41,10 @@ func testMintURL() string {
 	if u := os.Getenv("ARENA_TEST_MINT"); u != "" {
 		return u
 	}
-	return "http://127.0.0.1:13438"
+	// The mint this project's own stack and runbook use. (It was 13438, which
+	// nothing runs on, so the escrow tests SKIPPED silently and the default suite
+	// looked like it covered escrow spend when it did not.)
+	return "http://127.0.0.1:3338"
 }
 
 type mintOutput struct {
