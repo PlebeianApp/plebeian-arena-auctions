@@ -15,10 +15,17 @@ package main
 // installed before node.NewNode (factcheck.go's default refuses with
 // ErrAnchorLookupUnavailable), so a green run here is the seam's evidence.
 //
+// The anchor it uses is the PARENT block (spec §7.5): the fact is anchored to
+// the block immediately preceding the one that must carry it, and the approval
+// round is run BEFORE the anchor is chosen -- the same approvals are re-anchored
+// and re-submitted if a heartbeat block makes the first anchor stale. Both are
+// properties of the settled design, and neither can be shown by a unit test.
+//
 // Skips unless ARENA_FROST is set (the ceremony cannot run without it), like
 // Item 1's binary test.
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
@@ -89,16 +96,6 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 		return err == nil && h >= 1
 	})
 
-	// The anchor: a committed block, taken from the node's own RPC.
-	anchorH, anchorHash, err := item2Status(rpc1)
-	if err != nil {
-		t.Fatalf("status: %v", err)
-	}
-	if anchorH < 1 || len(anchorHash) != 64 {
-		t.Fatalf("the chain has no committed block to anchor to: height %d hash %q", anchorH, anchorHash)
-	}
-	t.Logf("anchoring the fact to committed block %d (%s)", anchorH, anchorHash)
-
 	keys := map[string]*btcec.PrivateKey{}
 	for _, home := range []string{"v1", "v2"} {
 		sk, pub := readItem2VerdictKey(t, filepath.Join(root, home, "config", "verdict_key.json"))
@@ -147,40 +144,94 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 		{Pubkey: chain.Validators[1].Pubkey, Name: "v2", Index: 2},
 		{Pubkey: joiner, Name: "v3", Index: 3},
 	}
-	fact := MembershipFactContent{
+
+	// THE APPROVAL ROUND RUNS BEFORE ANY ANCHOR IS CHOSEN (spec §7.5). The
+	// payload is what the validators sign off-chain; the anchor is the
+	// SUBMITTER's choice at submission time, because that round takes minutes or
+	// days and no particular block survives it. So the digest must be the SAME
+	// with and without an anchor -- asserted here, then relied on below.
+	payload := MembershipFactContent{
 		CohortID: "cohort-2", Members: members, Threshold: 2, Max: 3,
 		GroupKey: added.GroupKey, FrostPublic: added.FrostPublic,
-		RequestID: request, Height: anchorH, BlockHash: anchorHash,
+		RequestID: request,
 	}
-	fact.Approvals = approve(fact, chain.Validators...)
-	ev, err := BuildMembershipFactEvent(signer, fact, time.Now().Unix())
+	payloadDigest, err := payload.admissionDigest()
 	if err != nil {
-		t.Fatalf("build the fact: %v", err)
+		t.Fatal(err)
 	}
+	anchored := payload
+	anchored.Height, anchored.BlockHash = 1, strings.Repeat("ab", 32)
+	anchoredDigest, err := anchored.admissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(anchoredDigest, payloadDigest) {
+		t.Fatal("the anchor is covered by the admission digest: an off-chain approval round could not survive to the block it must land in")
+	}
+	approvals := approve(payload, chain.Validators...)
 
 	// FAN OUT, exactly as the production submitter does: a tx must be in the
 	// proposer's OWN mempool to be proposed promptly (node.go:58-62).
 	submitter := RPCSubmitter{URLs: []string{rpc1, rpc2}, Timeout: 20 * time.Second}
-	if _, err := submitter.SubmitEvent(context.Background(), *ev); err != nil {
-		t.Fatalf("the chain refused the membership fact over the loopback RPC: %v", err)
-	}
-
-	// The chain's own published state is the assertion: the legacy set
-	// materialised, the new cohort appended, the top level repointed.
 	mesh := "http://127.0.0.1:7101/state"
-	var got Params
-	waitItem2(t, "the fact to be committed", 90*time.Second, func() bool {
-		p, err := item2MeshParams(mesh)
-		if err != nil || len(p.Cohorts) != 2 {
-			return false
+
+	// THE ANCHOR IS THE PARENT OF THE BLOCK THAT CARRIES THE FACT, so the anchor
+	// is read from the node's own RPC immediately before the submission: the
+	// fact has to land in the very next produced block. If a heartbeat block
+	// slips in between the two, the fact is refused at DELIVERY and the SAME
+	// approval round is re-anchored and re-submitted -- which is precisely the
+	// operator's retry (spec §7.5: the fact must land in the next produced
+	// block, ~a minute after a deliberate action), and only possible because the
+	// anchor is not signed.
+	var (
+		usedH    int64
+		usedHash string
+		got      Params
+	)
+	committed := false
+	for attempt := 1; attempt <= 6 && !committed; attempt++ {
+		h, hash, err := item2Status(rpc1)
+		if err != nil {
+			t.Fatalf("status: %v", err)
 		}
-		got = p
-		return true
-	})
+		if h < 1 || len(hash) != 64 {
+			t.Fatalf("the chain has no committed block to anchor to: height %d hash %q", h, hash)
+		}
+		usedH, usedHash = h, hash
+		fact := payload
+		fact.Height, fact.BlockHash, fact.Approvals = h, hash, approvals
+		ev, err := BuildMembershipFactEvent(signer, fact, time.Now().Unix())
+		if err != nil {
+			t.Fatalf("build the fact: %v", err)
+		}
+		t.Logf("attempt %d: anchoring the fact to block %d (%s), its parent-to-be", attempt, h, hash)
+		if _, err := submitter.SubmitEvent(context.Background(), *ev); err != nil {
+			t.Fatalf("the chain refused the membership fact over the loopback RPC: %v", err)
+		}
+		// The chain's own published state is the assertion: the legacy set
+		// materialised, the new cohort appended, the top level repointed.
+		committed = waitItem2OK(20*time.Second, func() bool {
+			p, err := item2MeshParams(mesh)
+			if err != nil || len(p.Cohorts) != 2 {
+				return false
+			}
+			got = p
+			return true
+		})
+		if !committed {
+			t.Logf("attempt %d: nothing committed after block %d; re-anchoring the SAME approvals to the new tip and resubmitting", attempt, h)
+		}
+	}
+	if !committed {
+		t.Fatal("the fact never committed: no attempt landed in the block immediately after its anchor")
+	}
 	if groupKeyX(got.Cohorts[0].GroupKey) != groupKeyX(chain.GroupKey) {
 		t.Fatalf("the materialised entry does not carry the pre-change key: %+v", got.Cohorts[0])
 	}
-	if got.Cohorts[0].ID != legacyCohortID || got.Cohorts[0].CreatedH != anchorH {
+	// CreatedH is the fact's anchor height, which the parent rule forces to be
+	// the block IMMEDIATELY BEFORE the one that carried the fact -- so a
+	// committed fact at this height is itself the proof of the parent rule.
+	if got.Cohorts[0].ID != legacyCohortID || got.Cohorts[0].CreatedH != usedH {
 		t.Fatalf("the materialised legacy entry is wrong: %+v", got.Cohorts[0])
 	}
 	if got.Cohorts[1].ID != "cohort-2" || got.Cohorts[1].Max != 3 || got.Cohorts[1].Threshold != 2 {
@@ -192,19 +243,36 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 	if len(got.Validators) != 3 || got.Validators[2].Pubkey != joiner {
 		t.Fatalf("the top-level roster was not repointed: %+v", got.Validators)
 	}
-	t.Logf("committed: cohort-1 materialised at height %d, cohort-2 appended, top level repointed to %s", anchorH, groupKeyX(got.GroupKey))
+	t.Logf("committed: cohort-1 materialised at its parent height %d, cohort-2 appended, top level repointed to %s", usedH, groupKeyX(got.GroupKey))
 
 	// A REFUSED fact: same shape, another key, but only two of the three
 	// pre-change roster members approved it. The refusal is the app's own,
 	// returned over the same loopback RPC, and the state must not move.
+	//
+	// BOTH validators must have APPLIED the fact first. broadcast_tx_sync runs
+	// CheckTx on every endpoint, and a node whose app still holds the OLD roster
+	// would judge this fact by the old set -- two approvals from two members,
+	// which is complete there. So wait for both published states to carry the
+	// new cohort before asserting the refusal; otherwise the test races the
+	// second validator's app, not the code under test.
+	mesh2 := "http://127.0.0.1:7102/state"
+	waitItem2(t, "both validators to publish the new cohort", 60*time.Second, func() bool {
+		p1, err1 := item2MeshParams(mesh)
+		p2, err2 := item2MeshParams(mesh2)
+		return err1 == nil && err2 == nil && len(p1.Cohorts) == 2 && len(p2.Cohorts) == 2
+	})
+
 	refused := MembershipFactContent{
 		CohortID: "cohort-3", Members: members, Threshold: 2, Max: 3,
 		GroupKey: third.GroupKey, FrostPublic: third.FrostPublic,
 		RequestID: strings.Repeat("5b", 32),
-		Height:    anchorH, BlockHash: anchorHash,
+		Height:    usedH, BlockHash: usedHash,
 	}
 	// Two of the three members of the roster now in force sign the admission
-	// itself, so the ONLY defect in this fact is the missing third approval.
+	// itself, so the ONLY defect in this fact is the missing third approval. Its
+	// anchor is deliberately stale (the tip has moved on): the admission gate is
+	// anchor-free by design (spec §7.5), so the refusal below is the approval set
+	// and nothing else.
 	refused.Approvals = approve(refused, members[0], members[1])
 	ev2, err := BuildMembershipFactEvent(signer, refused, time.Now().Unix())
 	if err != nil {
@@ -402,14 +470,23 @@ func startItem2Node(t *testing.T, bin, frost, root string, i int) {
 
 func waitItem2(t *testing.T, what string, timeout time.Duration, ok func() bool) {
 	t.Helper()
+	if !waitItem2OK(timeout, ok) {
+		t.Fatalf("timed out after %s waiting for %s", timeout, what)
+	}
+}
+
+// waitItem2OK polls until ok returns true or the timeout passes, and REPORTS
+// the outcome instead of failing: the self-healing loop above needs to tell
+// "not committed yet" from "an error".
+func waitItem2OK(timeout time.Duration, ok func() bool) bool {
 	deadline := time.Now().Add(timeout)
 	for time.Now().Before(deadline) {
 		if ok() {
-			return
+			return true
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Fatalf("timed out after %s waiting for %s", timeout, what)
+	return ok()
 }
 
 func item2Get(url string, out any) error {

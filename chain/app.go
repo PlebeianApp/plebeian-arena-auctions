@@ -1427,20 +1427,19 @@ func (a *App) CheckTx(_ context.Context, req *abci.CheckTxRequest) (*abci.CheckT
 		}
 	case KindMembership:
 		// ADMISSION: every refusal whose outcome cannot change without another
-		// tx in the same block, and NO anchor resolution. CheckTx has no height
+		// tx in the same block, and NO anchor decision. CheckTx has no height
 		// of its own -- a.st.Height is H-1 -- and a rejection here is terminal
 		// for the loopback fan-out (relaysubmit.go:53-58), so a fact whose
 		// anchor simply cannot be resolved YET must be admitted and decided in
-		// FinalizeBlock instead of being dropped. The retention bound IS checked
-		// here (structurally), because a fact anchored below the window can
-		// never be decided at all.
+		// FinalizeBlock instead of being dropped. The env carries nothing
+		// node-local: the anchor is the PARENT block (spec §7.5), and which
+		// block that is is known only at delivery.
 		//
 		// A structural refusal is Code 2, unlike the create branch above: a
 		// membership fact is submitted by a validator, which gets this answer
 		// synchronously, whereas a create's refusal has to be COMMITTED for a
 		// relay-only client that has no other way to learn it.
-		env := membershipEnv{Height: a.st.Height, Retain: a.retain}
-		if _, err = a.st.membershipCheck(ev, env); err != nil {
+		if _, err = a.st.membershipCheck(ev, membershipEnv{}); err != nil {
 			return &abci.CheckTxResponse{Code: 2, Log: err.Error()}, nil
 		}
 	}
@@ -1494,12 +1493,14 @@ func (a *App) FinalizeBlock(_ context.Context, req *abci.FinalizeBlockRequest) (
 			case KindBid:
 				err = s.applyBid(ev, now, req.Height, true, true)
 			case KindMembership:
-				// DELIVERY: the anchor is resolved HERE, where s.Height ==
-				// req.Height makes `height < current` evaluable and the node's
-				// block store can supply the committed hash through the one seam.
-				// The retained window lives on the App (a.retain) and the
-				// appliers are *State methods, so it is passed in explicitly.
-				err = s.applyMembershipFact(ev, membershipEnv{Height: req.Height, Retain: a.retain, Resolve: true})
+				// DELIVERY: the anchor is decided HERE, where s.Height ==
+				// req.Height makes `height == req.Height-1` evaluable and the
+				// node's block store can supply the PARENT block's hash through
+				// the one seam. The env carries nothing node-local: the node's
+				// retained window (-retain-blocks) drives pruning only (Commit
+				// -> RetainHeight) and is deliberately not an input to the
+				// state transition (spec §7.5).
+				err = s.applyMembershipFact(ev, membershipEnv{Height: req.Height, Resolve: true})
 			}
 		}
 		var late *lateBid

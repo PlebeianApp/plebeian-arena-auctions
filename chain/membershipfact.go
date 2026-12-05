@@ -10,7 +10,16 @@ package main
 // carries -- the new cohort's PUBLIC KEY PACKAGE (without it the aggregate at
 // frost.go:726 cannot be produced, so the new cohort could never sign) and the
 // COMPLETE APPROVAL SET (one signature from every member of the PRE-CHANGE
-// roster, all over one request id).
+// roster, all over one ADMISSION DIGEST of the fact's payload).
+//
+// THE ANCHOR IS THE PARENT BLOCK, AND THE ANCHOR IS NOT SIGNED (spec §7.5,
+// settled 2026-12-05). The fact must name the block immediately preceding the
+// one that carries it (checkMembershipAnchor), so every node holds it and no
+// node-local setting -- the old -retain-blocks window -- takes part in the state
+// transition. And the approval digest deliberately covers the PAYLOAD only, so
+// the off-chain approval round may take minutes or days while the SUBMITTER
+// picks the anchor at submission time. Replay is closed by the cohort id, not
+// the anchor: Params.Cohorts is unique and append-only.
 //
 // ADDITION ONLY. Removal is a future kind with its own rules (it is the case
 // that can orphan an escrow); this file defines addition and nothing else.
@@ -109,7 +118,7 @@ type MembershipApproval struct {
 const membershipApprovalDomain = "arena.membership.approval.v1"
 
 // admissionDigest returns the 32 bytes every approval signs -- the canonical
-// admission digest of the fact's OWN admission content (review FIX 1).
+// admission digest of the fact's PAYLOAD (review FIX 1, spec §7.5).
 //
 // WHY IT IS NOT A NONCE. The approvals used to be verified over c.RequestID
 // alone -- a free 64-hex field the SUBMITTER chooses and nothing else in the
@@ -119,36 +128,61 @@ const membershipApprovalDomain = "arena.membership.approval.v1"
 // committed top-level GroupKey became the attacker's key. An approval is an
 // authorisation of an ADMISSION, so it must sign the admission.
 //
-// WHAT IT COVERS -- everything the fact commits EXCEPT the approvals
-// themselves, in one stated canonical order:
+// WHAT IT COVERS -- this set, exactly, in this declared order:
 //
 //	schema, cohortId, members[{pubkey,name,index}] in declared order,
-//	threshold, max, groupKey, frostPublic, requestId, height, blockHash
+//	threshold, max, groupKey, frostPublic, requestId
 //
-// so a re-anchor (height/blockHash), a payload swap (cohortId, members,
-// groupKey, frostPublic), a threshold change or a different request id all
-// invalidate every signature. The anchor is therefore fixed at approval time
-// and cannot be moved afterwards.
+// so a payload swap (cohortId, members, groupKey, frostPublic), a threshold
+// change, a re-ordered member list or a different request id invalidates every
+// signature.
 //
-// It is computed by marshalling a copy with Approvals cleared rather than over
-// a second, hand-maintained field list: encoding/json emits struct fields in
-// declaration order (the order above) and compacts a RawMessage, so the
-// encoding is canonical and deterministic, and a field added to the fact later
-// is covered automatically instead of silently left unbound.
+// THE ANCHOR IS DELIBERATELY NOT COVERED (spec §7.5, settled 2026-12-05). The
+// approval round is MANUAL and OFF-CHAIN -- minutes or days -- so a digest that
+// included height/blockHash would freeze the anchor at signing time and force
+// the fact into the block immediately after that anchor. Under the parent rule
+// (checkMembershipAnchor) that block is long past by the time the humans are
+// done, so the pairing as first specified was IMPOSSIBLE. The SUBMITTER now
+// chooses the anchor at submission time and the round has no timing
+// constraint.
+//
+// Replay does NOT regress by leaving the anchor unsigned: the cohort id closes
+// it (ErrMembershipDuplicateCohort -- Params.Cohorts is unique and append-only),
+// so the anchor is a freshness stamp and the id is the identity. That is the
+// right division of labour.
+//
+// WHY IT IS AN EXPLICIT STRUCT AND NOT "marshal the content with the approvals
+// cleared". That is exactly what it used to be, and it is the mechanism that
+// caused the break above: a digest computed from the whole content silently
+// admits EVERY field added to the fact later, and height/blockHash joined it
+// that way without anyone deciding it. membershipAdmission names the covered
+// set field by field, so a field added to MembershipFactContent is NOT covered
+// until someone adds it here ON PURPOSE -- and the compiler sends them to this
+// type to do it.
 //
 // schema is NORMALISED to the one value the parser accepts before hashing. It
 // is a constant of the wire format -- ParseMembershipFact refuses anything but
-// MembershipFactSchema -- and BuildMembershipFactEvent fills it in on the
-// committed copy, so an approver that computes the digest from a content value
-// whose Schema field happens to be left empty must still get the digest the
-// chain will check. Leaving it raw made the binary test fail with
+// MembershipFactSchema and BuildMembershipFactEvent fills it in on the
+// committed copy -- so an approver that computes the digest from a content
+// value whose Schema field happens to be left empty must still get the digest
+// the chain will check. Leaving it raw made the binary test fail with
 // "did not sign this admission", which is exactly the sort of mismatch this
 // normalisation removes.
+//
+// The encoding is canonical and deterministic: encoding/json emits struct
+// fields in declaration order, preserves slice order and compacts a
+// json.RawMessage, so every validator hashes the same bytes.
 func (c *MembershipFactContent) admissionDigest() ([]byte, error) {
-	stripped := *c
-	stripped.Schema = MembershipFactSchema
-	stripped.Approvals = nil
-	body, err := json.Marshal(stripped)
+	body, err := json.Marshal(membershipAdmission{
+		Schema:      MembershipFactSchema,
+		CohortID:    c.CohortID,
+		Members:     c.Members,
+		Threshold:   c.Threshold,
+		Max:         c.Max,
+		GroupKey:    c.GroupKey,
+		FrostPublic: c.FrostPublic,
+		RequestID:   c.RequestID,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +190,24 @@ func (c *MembershipFactContent) admissionDigest() ([]byte, error) {
 	h.Write([]byte(membershipApprovalDomain))
 	h.Write(body)
 	return h.Sum(nil), nil
+}
+
+// membershipAdmission is the EXACT set of fields one approval authorises: the
+// fact's payload, and deliberately NOT its anchor. This type is the coverage
+// rule -- see admissionDigest for why an explicit field list replaced
+// "marshal the content and hope nothing new is added later".
+//
+// The JSON tags and their order ARE the digest's wire encoding (two validators
+// hash the bytes this produces), so neither may be reordered or renamed.
+type membershipAdmission struct {
+	Schema      string          `json:"schema"`
+	CohortID    string          `json:"cohortId"`
+	Members     []ValidatorKey  `json:"members"`
+	Threshold   int             `json:"threshold"`
+	Max         int             `json:"max"`
+	GroupKey    string          `json:"groupKey"`
+	FrostPublic json.RawMessage `json:"frostPublic"`
+	RequestID   string          `json:"requestId"`
 }
 
 // MembershipFactContent is the exact content JSON of a kind-1453 membership
@@ -442,19 +494,22 @@ func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) e
 }
 
 // membershipEnv is what each of the two gates can supply. Admission (CheckTx)
-// has no height of its own -- a.st.Height is H-1 -- so it passes what it has and
+// has no height of its own -- a.st.Height is H-1 -- so it passes nothing and
 // Resolve=false; delivery (FinalizeBlock) knows the height it is finalising and
-// resolves the anchor.
+// resolves the anchor against the PARENT block.
+//
+// IT CARRIES NO NODE-LOCAL INPUT, and that is the fix rather than an accident
+// (spec §7.5, settled 2026-12-05). It used to carry the node's retained block
+// window (-retain-blocks), which made the state transition a function of a
+// per-node setting: two validators with different windows accepted and refused
+// the same fact at the same height and ended with DIFFERENT state -- a
+// consensus split. The anchor is now the parent of the block being finalised,
+// which every node holds and which can never be pruned, so there is nothing
+// node-local left to pass in and no such divergence can exist.
 type membershipEnv struct {
-	// Height is the block being finalised (delivery) or the newest committed
-	// block (admission). Zero when unknown.
+	// Height is the block being finalised (delivery). Zero when unknown, which
+	// is admission: the anchor is NOT decided there.
 	Height int64
-	// Retain is the node's retained block window (App.retain, -retain-blocks).
-	// The window lives on the App and the appliers are *State methods, so the
-	// App passes it IN -- it is not ambient state, and a fact anchored below
-	// the window would be accepted by one node and refused by another whose
-	// snapshot boundary differs, which is a consensus split.
-	Retain int64
 	// Resolve asks for the anchor to be bound to a committed block through the
 	// one seam (BindFactAnchor). Admission must never set it: an unresolvable
 	// anchor at admission would drop the fact terminally instead of deciding it
@@ -513,19 +568,59 @@ func (s *State) checkMembershipAgainstState(c *MembershipFactContent, env member
 
 // checkMembershipAnchor decides what can be decided about the anchor without a
 // block hash, and (only at delivery) binds it through the seam.
+//
+// THE ANCHOR IS THE PARENT BLOCK (spec §7.5, settled 2026-12-05): the fact must
+// name the block IMMEDIATELY PRECEDING the one being finalised, so the rule is
+// `height == env.Height - 1` -- EQUALITY, never `height < env.Height`. The old
+// rule bounded the anchor to the node's retained window (App.retain,
+// -retain-blocks, default 100000). That window is NODE-LOCAL CONFIGURATION, and
+// a fact inside one validator's window and outside another's was accepted on
+// one and refused on the other, leaving the two app hashes different: a
+// node-local input inside a state transition is a consensus split.
+//
+// Removing the retention inequality is the whole fix. No node-local value reaches
+// this function any more, so the outcome is a function of the block being
+// finalised and of nothing else.
+//
+// WHY THIS COSTS NOTHING. Every node holds the parent, and it CAN NEVER BE
+// PRUNED: blocks are pruned only below `snap.lastHeight() - retain` (app.go
+// Commit, which answers with RetainHeight), and `snap.lastHeight()` is at most
+// `env.Height-1`, so the retained height is at most `env.Height-1-retain` and
+// the block at `env.Height-1` is always at or above it. The hash comes from the
+// one seam (BindFactAnchor -> blockHashLookup -> the block store through
+// blockHashFromStore, node.go), asked for exactly the anchor height. A failure
+// there is therefore a NODE FAULT -- no seam wired, or a damaged store -- and
+// not an input condition of the fact, which is why ErrAnchorLookupUnavailable
+// stays the name for the unwired case rather than being reported as a bad fact.
+//
+// COMPARISON CASE. A block hash only ever reaches this function already
+// lower-case: ParseMembershipFact refuses one that is not 64 lower-case hex, and
+// the seam lower-cases what the block store prints in UPPER case
+// (blockHashFromStore; verdictpublish.go:741-745). BindFactAnchor then compares
+// the two strings, so a well-formed fact is never refused as "anchored to a
+// different block" over case.
 func checkMembershipAnchor(c *MembershipFactContent, env membershipEnv) error {
 	if c.Height <= 0 || c.BlockHash == "" {
 		return fmt.Errorf("%w: height %d hash %q", ErrFactUnanchored, c.Height, c.BlockHash)
 	}
-	if env.Height > 0 && env.Retain > 0 && c.Height < env.Height-env.Retain {
-		return fmt.Errorf("%w: anchor height %d is below the retained window (block %d, retain %d)",
-			ErrFactUnanchored, c.Height, env.Height, env.Retain)
-	}
 	if !env.Resolve {
+		// ADMISSION: structural only, and never a decision on the anchor.
+		// CheckTx has no height of its own, and a rejection there is terminal
+		// for the loopback fan-out (relaysubmit.go:53-58), so an anchor that
+		// cannot be resolved YET must be admitted and decided at delivery
+		// rather than dropped here.
 		return nil
 	}
-	if env.Height > 0 && c.Height >= env.Height {
-		return fmt.Errorf("%w: anchor height %d is not below the block being finalised (%d)",
+	if env.Height <= 0 {
+		// Delivery always knows the block it is finalising (FinalizeBlock sets
+		// s.Height = req.Height before the applier runs), so a zero here is a
+		// CALLER fault, not an input condition: refuse rather than wave it
+		// through.
+		return fmt.Errorf("%w: height %d hash %q: the block being finalised is unknown",
+			ErrFactUnanchored, c.Height, c.BlockHash)
+	}
+	if c.Height != env.Height-1 {
+		return fmt.Errorf("%w: anchor height %d is not the parent of the block being finalised (%d)",
 			ErrFactUnanchored, c.Height, env.Height)
 	}
 	return BindFactAnchor(c.Height, c.BlockHash)

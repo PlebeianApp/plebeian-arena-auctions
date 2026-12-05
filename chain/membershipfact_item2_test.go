@@ -210,8 +210,9 @@ func (f *membershipFixture) fact(t *testing.T, mutate func(c *MembershipFactCont
 	return f.factWith(t, f.keys[f.roster[0].Pubkey], mutate)
 }
 
-// env is the delivery gate's environment: the anchor is one below the block
-// being finalised, so `height < current` holds.
+// env is the delivery gate's environment: the anchor is the PARENT of the block
+// being finalised (`height == current-1`), which is the only anchor rule the
+// applier has (spec §7.5). The env carries no node-local input at all.
 func (f *membershipFixture) env() membershipEnv {
 	return membershipEnv{Height: f.anchor + 1, Resolve: true}
 }
@@ -782,9 +783,14 @@ func TestItem2ApprovalsBindToTheAdmittedPayload(t *testing.T) {
 }
 
 // TestItem2AdmissionDigestCoversTheAdmission pins WHAT an approval signs: every
-// field of the fact EXCEPT the approvals themselves. If any one of these ever
-// stopped changing the digest, that field would be unauthenticated again --
+// field of the fact's PAYLOAD -- and nothing else. If any of the covered fields
+// ever stopped changing the digest, that field would be unauthenticated again,
 // which is the whole defect FIX 1 closes.
+//
+// The two fields that are NOT covered are pinned just as hard, in the opposite
+// direction: height and blockHash must leave the digest unchanged, because a
+// block-bound approval round could never complete before the anchor went stale
+// (spec §7.5).
 func TestItem2AdmissionDigestCoversTheAdmission(t *testing.T) {
 	f := newMembershipFixture(t)
 	base := f.defaultFactContent(t)
@@ -846,8 +852,6 @@ func TestItem2AdmissionDigestCoversTheAdmission(t *testing.T) {
 		{"groupKey", func(cx *MembershipFactContent) { cx.GroupKey = newPoint(t) }},
 		{"frostPublic", func(cx *MembershipFactContent) { cx.FrostPublic = pkpFor(t, cx.GroupKey, 3) }},
 		{"requestId", func(cx *MembershipFactContent) { cx.RequestID = strings.Repeat("00", 32) }},
-		{"height (the anchor cannot be moved after approval)", func(cx *MembershipFactContent) { cx.Height++ }},
-		{"blockHash", func(cx *MembershipFactContent) { cx.BlockHash = strings.Repeat("cd", 32) }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -860,6 +864,38 @@ func TestItem2AdmissionDigestCoversTheAdmission(t *testing.T) {
 			}
 			if bytes.Equal(got, baseDigest) {
 				t.Fatalf("changing %s left the admission digest unchanged: that field would not be authorised", tc.name)
+			}
+		})
+	}
+
+	// THE ANCHOR IS DELIBERATELY *NOT* COVERED (spec §7.5, settled 2026-12-05).
+	// The approval round is manual and off-chain -- minutes or days -- so a
+	// digest that covered height/blockHash would freeze the anchor at signing
+	// time and force the fact into the block immediately after that anchor.
+	// Under the parent rule that block is long past by the time humans finish,
+	// so the pair as first specified was impossible: the anchor must be the
+	// SUBMITTER's choice at submission time. On 6b10c67 these two cases fail --
+	// height and blockHash were covered, so moving the anchor invalidated every
+	// signature.
+	excluded := []struct {
+		name   string
+		mutate func(cx *MembershipFactContent)
+	}{
+		{"height", func(cx *MembershipFactContent) { cx.Height++ }},
+		{"height, moved up to a far later block", func(cx *MembershipFactContent) { cx.Height += 10000 }},
+		{"blockHash", func(cx *MembershipFactContent) { cx.BlockHash = strings.Repeat("cd", 32) }},
+	}
+	for _, tc := range excluded {
+		t.Run("the anchor is not covered: "+tc.name, func(t *testing.T) {
+			c := base
+			c.Members = append([]ValidatorKey(nil), base.Members...) // do not share backing arrays
+			tc.mutate(&c)
+			got, err := c.admissionDigest()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, baseDigest) {
+				t.Fatalf("changing %s changed the admission digest: the approval round would be bound to a block and could never land", tc.name)
 			}
 		})
 	}
@@ -1250,26 +1286,325 @@ func TestItem2CheckTxRefusesNamedStructuralErrors(t *testing.T) {
 	}
 }
 
-func TestItem2CheckTxRefusesAnAnchorBelowTheRetainedWindow(t *testing.T) {
+// ---------------------------------------------------------------------------
+// The anchor is the PARENT block, and the anchor is not in the digest (§7.5).
+//
+// These four tests replace TestItem2CheckTxRefusesAnAnchorBelowTheRetainedWindow:
+// the retained window no longer takes part in the state transition at all, so
+// there is nothing left for that test to assert.
+
+// cloneState is an honest deep copy of a State: it round-trips the JSON the
+// chain hashes, and it checks that the copy still canonicalises identically, so
+// a comparison between two copies is comparing two real starting points.
+func cloneState(t *testing.T, s *State) *State {
+	t.Helper()
+	raw, err := json.Marshal(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out State
+	if err := json.Unmarshal(raw, &out); err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(out.canonical(), s.canonical()) {
+		t.Fatal("cloneState did not reproduce the state: the comparison would be meaningless")
+	}
+	return &out
+}
+
+// TestItem2TheAnchorIsNotRetentionBound is the reviewer's divergence probe made
+// permanent. Two validators with DIFFERENT -retain-blocks settings must reach
+// byte-identical state on the same fact at the same height: with the parent
+// rule the anchor is a function of the block being finalised and of nothing
+// else, so the node-local retention window cannot separate them.
+//
+// It FAILS on 6b10c67, in the second case. checkMembershipAnchor then applied
+// `anchor >= current - retain` with the NODE-LOCAL retain (App.retain, the
+// -retain-blocks flag), so the validator with the small window REFUSED a fact
+// the others ACCEPTED: the two app hashes differed. A node-local input inside a
+// state transition is a consensus split, which is exactly what this pins shut.
+func TestItem2TheAnchorIsNotRetentionBound(t *testing.T) {
+	cases := []struct {
+		name      string
+		deliverAt int64 // the block being finalised; the fixture's anchor is 5
+		want      uint32
+	}{
+		{"the anchor is the parent of the block being finalised", 6, 0},
+		{"the anchor is far below the block being finalised", 200, 2},
+	}
+	windows := []int64{0, 100, 100000} // -retain-blocks 0 / 100 / the default
+	type outcome struct {
+		window int64
+		code   uint32
+		log    string
+		canon  []byte
+		params []byte
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newMembershipFixture(t)
+			ev, _ := f.fact(t, nil)
+			tx, err := EventTransaction(*ev)
+			if err != nil {
+				t.Fatal(err)
+			}
+			withSeam(t, f.lookup())
+
+			got := make([]outcome, 0, len(windows))
+			for _, w := range windows {
+				a := appWithFixture(f, w)
+				a.st = cloneState(t, f.state) // one clone per validator: same start, same fact
+				res, err := a.FinalizeBlock(context.Background(), &abci.FinalizeBlockRequest{
+					Height: tc.deliverAt, Time: time.Unix(tNow, 0), Txs: [][]byte{tx},
+				})
+				if err != nil {
+					t.Fatalf("retain %d: FinalizeBlock: %v", w, err)
+				}
+				if len(res.TxResults) != 1 {
+					t.Fatalf("retain %d: want one tx result, got %d", w, len(res.TxResults))
+				}
+				params, err := json.Marshal(a.st.Params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got = append(got, outcome{
+					window: w, code: res.TxResults[0].Code, log: res.TxResults[0].Log,
+					canon: a.st.canonical(), params: params,
+				})
+			}
+			// FIRST the divergence itself: same fact, same starting state, same
+			// height -- and the node-local window must not separate the two.
+			for _, o := range got[1:] {
+				if !bytes.Equal(o.canon, got[0].canon) {
+					t.Fatalf("-retain-blocks %d and %d reached DIFFERENT state on the same fact at the same height:\n %s\n %s",
+						got[0].window, o.window, got[0].canon, o.canon)
+				}
+				if !bytes.Equal(o.params, got[0].params) {
+					t.Fatalf("-retain-blocks %d and %d reached different Params:\n %s\n %s",
+						got[0].window, o.window, got[0].params, o.params)
+				}
+			}
+			for _, o := range got {
+				if o.code != tc.want {
+					t.Fatalf("-retain-blocks %d: tx code %d (%s), want %d", o.window, o.code, o.log, tc.want)
+				}
+			}
+			// The parent case must have really APPLIED, so the equality above is
+			// not "everyone refused".
+			if tc.want == 0 && !bytes.Contains(got[0].params, []byte(`"cohort-2"`)) {
+				t.Fatalf("the fact was not applied: %s", got[0].params)
+			}
+		})
+	}
+}
+
+// TestItem2TheAnchorMustBeTheParent pins the rule directly, with no retention
+// anywhere: the fact is accepted only when its anchor height is EXACTLY the
+// parent of the block being finalised (`height == req.Height − 1`), never
+// merely below it. The admitted case at the end is the admission gate, which
+// has no height of its own and must never decide the anchor.
+func TestItem2TheAnchorMustBeTheParent(t *testing.T) {
+	f := newMembershipFixture(t) // the fact is anchored at height 5
+	cases := []struct {
+		name string
+		env  membershipEnv
+		want error
+	}{
+		{"the parent of the block being finalised (req.Height-1)", membershipEnv{Height: f.anchor + 1, Resolve: true}, nil},
+		{"the grandparent (req.Height-2)", membershipEnv{Height: f.anchor + 2, Resolve: true}, ErrFactUnanchored},
+		{"the block being finalised itself (req.Height)", membershipEnv{Height: f.anchor, Resolve: true}, ErrFactUnanchored},
+		{"an anchor two blocks below even the parent", membershipEnv{Height: f.anchor + 3, Resolve: true}, ErrFactUnanchored},
+		{"admission: structural only, the anchor is not decided here", membershipEnv{}, nil},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newMembershipFixture(t)
+			ev, _ := fx.fact(t, nil)
+			withSeam(t, fx.lookup())
+
+			before := fx.state.canonical()
+			beforeParams, err := json.Marshal(fx.state.Params)
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := fx.state.applyMembershipFact(ev, tc.env)
+			if !errors.Is(got, tc.want) {
+				t.Fatalf("applier = %v, want %v", got, tc.want)
+			}
+			if tc.want != nil {
+				// A refusal is a non-event: Params must be byte-identical.
+				if after := fx.state.canonical(); !bytes.Equal(before, after) {
+					t.Fatalf("a refused anchor mutated the state:\n before %s\n after  %s", before, after)
+				}
+				afterParams, err := json.Marshal(fx.state.Params)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !bytes.Equal(beforeParams, afterParams) {
+					t.Fatalf("a refused anchor mutated Params: %s", afterParams)
+				}
+				return
+			}
+			if len(fx.state.Params.Cohorts) != 2 {
+				t.Fatalf("an accepted fact must materialise and append: %+v", fx.state.Params.Cohorts)
+			}
+		})
+	}
+}
+
+// TestItem2TheAnchorIsNotInTheAdmissionDigest is the second half of the pair:
+// the approval round is MANUAL and OFF-CHAIN, so it must not be block-bound.
+// Moving the anchor after the round neither changes the digest nor invalidates
+// a signature, which leaves the SUBMITTER choosing the anchor at submission
+// time. On 6b10c67 this fails: height and blockHash were covered, so the fact
+// could only ever be delivered in the block immediately after the one the
+// approvers saw -- impossible for a round that takes minutes or days.
+//
+// Replay does NOT regress by uncoupling the two: the cohort id closes it (see
+// TestItem2ReplayIsClosedByTheCohortID).
+func TestItem2TheAnchorIsNotInTheAdmissionDigest(t *testing.T) {
 	f := newMembershipFixture(t)
-	ev, _ := f.fact(t, nil) // anchored at height 5
-	tx, err := EventTransaction(*ev)
+	base := f.defaultFactContent(t)
+	baseDigest, err := base.admissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved := base
+	moved.Height = base.Height + 37
+	moved.BlockHash = strings.Repeat("cd", 32)
+	movedDigest, err := moved.admissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(movedDigest, baseDigest) {
+		t.Fatal("the anchor changes the admission digest: the approval round would be bound to a block")
+	}
+
+	// END TO END: an approval round that ran BEFORE the anchor was chosen
+	// authorises the fact at whatever anchor the submitter picks -- here the
+	// block that is genuinely the parent of the block being finalised.
+	payload := base
+	payload.Height, payload.BlockHash = 0, "" // the round signs the payload, not a block
+	round := f.approvalsFor(t, &payload, f.roster...)
+	submit := payload
+	submit.Height, submit.BlockHash, submit.Approvals = f.anchor, f.hash, round
+	ev, err := BuildMembershipFactEvent(f.keys[f.roster[0].Pubkey], submit, tNow)
 	if err != nil {
 		t.Fatal(err)
 	}
 	withSeam(t, f.lookup())
-	a := appWithFixture(f, 10)
-	a.st.Height = 100 // newest committed block, well past the anchor
-	resp, err := a.CheckTx(context.Background(), &abci.CheckTxRequest{Tx: tx})
+	if err := f.state.applyMembershipFact(ev, f.env()); err != nil {
+		t.Fatalf("an approval round made before the anchor was chosen must authorise the fact: %v", err)
+	}
+	if len(f.state.Params.Cohorts) != 2 {
+		t.Fatalf("the fact did not apply: %+v", f.state.Params.Cohorts)
+	}
+
+	// The same approvals do NOT authorise the anchor rule being skipped: a fact
+	// anchored somewhere that is not the parent is refused, so the anchor stays
+	// a freshness stamp rather than decoration. (Its approvals are still good --
+	// the anchor is not covered -- so the refusal is purely about the anchor.)
+	f2 := newMembershipFixture(t)
+	stale, _ := f2.fact(t, func(c *MembershipFactContent) {
+		c.Height, c.BlockHash = f2.anchor+1, f2.hash
+	})
+	withSeam(t, f2.lookup())
+	before := f2.state.canonical()
+	beforeParams, err := json.Marshal(f2.state.Params)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if resp.Code == 0 {
-		t.Fatal("an anchor below the retained window must be refused structurally at admission")
+	if err := f2.state.applyMembershipFact(stale, f2.env()); !errors.Is(err, ErrFactUnanchored) {
+		t.Fatalf("a fact anchored away from the parent = %v, want %v", err, ErrFactUnanchored)
 	}
-	if !strings.Contains(resp.Log, ErrFactUnanchored.Error()) {
-		t.Fatalf("refusal = %q, want %s", resp.Log, ErrFactUnanchored)
+	if after := f2.state.canonical(); !bytes.Equal(before, after) {
+		t.Fatalf("a fact anchored away from the parent moved the state:\n before %s\n after  %s", before, after)
 	}
+	afterParams, err := json.Marshal(f2.state.Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(beforeParams, afterParams) {
+		t.Fatalf("a fact anchored away from the parent moved Params: %s", afterParams)
+	}
+}
+
+// TestItem2ReplayIsClosedByTheCohortID: with the anchor OUT of the digest, the
+// anchor is no longer what closes replay, so prove what does. Params.Cohorts is
+// unique and append-only, so a second fact naming a cohort id that is already
+// committed cannot redefine a key that locks may already be bound to.
+//
+// It is TWO cases, because "the same bytes again" and "a second, freshly
+// approved fact naming the same cohort" are refused by different names: an
+// exact replay is refused before the cohort id is ever reached (its approvals
+// come from the roster the first delivery superseded), while a fact approved by
+// the roster now in force is refused by ErrMembershipDuplicateCohort itself.
+// Both must leave the state byte-identical.
+func TestItem2ReplayIsClosedByTheCohortID(t *testing.T) {
+	f := newMembershipFixture(t)
+	ev, _ := f.fact(t, nil)
+	withSeam(t, f.lookup())
+	if err := f.state.applyMembershipFact(ev, f.env()); err != nil {
+		t.Fatalf("the first delivery must apply, got %v", err)
+	}
+	applied := f.state.canonical()
+	appliedParams, err := json.Marshal(f.state.Params)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unchanged := func(t *testing.T, what string) {
+		t.Helper()
+		if after := f.state.canonical(); !bytes.Equal(applied, after) {
+			t.Fatalf("%s mutated the state:\n before %s\n after  %s", what, applied, after)
+		}
+		afterParams, err := json.Marshal(f.state.Params)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(appliedParams, afterParams) {
+			t.Fatalf("%s mutated Params:\n before %s\n after  %s", what, appliedParams, afterParams)
+		}
+		if len(f.state.Params.Cohorts) != 2 {
+			t.Fatalf("%s changed the cohort list: %+v", what, f.state.Params.Cohorts)
+		}
+	}
+
+	// (1) The SAME event, byte for byte, delivered again -- a proposer
+	// re-including the tx, or a block replayed after a restart. Deliberately
+	// asserted as a refusal and NOT as one particular name: after the first
+	// delivery the pre-change roster IS the new cohort, so the old set's
+	// approvals are stale and that check fires first.
+	if err := f.state.applyMembershipFact(ev, f.env()); err == nil {
+		t.Fatal("a replayed fact must be refused")
+	}
+	unchanged(t, "a replay")
+
+	// (2) A SECOND, otherwise-valid fact that re-uses the committed cohort id:
+	// the roster now in force approves it, its key is fresh, its anchor is the
+	// parent -- its ONLY defect is the id. That is the route the spec names.
+	k := newPoint(t)
+	second := MembershipFactContent{
+		Schema: MembershipFactSchema, CohortID: "cohort-2",
+		Members: []ValidatorKey{
+			{Pubkey: f.roster[0].Pubkey, Name: "v1", Index: 1},
+			{Pubkey: f.joiner, Name: "v3", Index: 2},
+		},
+		Threshold: 2, Max: 2, GroupKey: k, FrostPublic: pkpFor(t, k, 2),
+		RequestID: strings.Repeat("9f", 32), Height: f.anchor, BlockHash: f.hash,
+	}
+	rosterNow := f.state.Params.Validators
+	if len(rosterNow) != 2 {
+		t.Fatalf("the first delivery must repoint the roster, got %+v", rosterNow)
+	}
+	second.Approvals = f.approvalsFor(t, &second, rosterNow...)
+	ev2, err := BuildMembershipFactEvent(f.keys[rosterNow[0].Pubkey], second, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.state.applyMembershipFact(ev2, f.env()); !errors.Is(err, ErrMembershipDuplicateCohort) {
+		t.Fatalf("a second fact re-using a committed cohort id = %v, want %v", err, ErrMembershipDuplicateCohort)
+	}
+	unchanged(t, "a second fact re-using the cohort id")
 }
 
 func TestItem2FinalizeBlockAppliesTheFact(t *testing.T) {
