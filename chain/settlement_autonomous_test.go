@@ -50,6 +50,10 @@ func TestDueOutcomeSignsWithZeroHTTPToApiSettle(t *testing.T) {
 	pub := newTestPublisher(t, a, rec, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 	myKey := newBidder(t).pub
 	validators := []ValidatorKey{{Pubkey: myKey}}
+	// The roster must be COMMITTED: the pass resolves the election from committed
+	// state and a cohort with no member list is refused, not back-filled from a
+	// startup-captured side channel (review FIX C).
+	commitRoster(t, a, validators)
 	// The pass refuses an aggregate that does not cover this node's committed
 	// digest, so the fake signer returns a real group signature over it.
 	bid := a.st.Bids[ev1.ID]
@@ -133,6 +137,10 @@ func TestARefusedOutcomeIsBackedOff(t *testing.T) {
 	pub := newTestPublisher(t, a, rec, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 	myKey := newBidder(t).pub
 	validators := []ValidatorKey{{Pubkey: myKey}}
+	// The roster must be COMMITTED: the pass resolves the election from committed
+	// state and a cohort with no member list is refused, not back-filled from a
+	// startup-captured side channel (review FIX C).
+	commitRoster(t, a, validators)
 	state := newSignerState()
 	fail := &fakeCommitteeSigner{code: 409, res: releaseResult{Error: "refused"}}
 
@@ -162,6 +170,10 @@ func TestAggregateForAnotherDigestIsNotPublished(t *testing.T) {
 	pub := newTestPublisher(t, a, rec, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 	myKey := newBidder(t).pub
 	validators := []ValidatorKey{{Pubkey: myKey}}
+	// The roster must be COMMITTED: the pass resolves the election from committed
+	// state and a cohort with no member list is refused, not back-filled from a
+	// startup-captured side channel (review FIX C).
+	commitRoster(t, a, validators)
 	state := newSignerState()
 
 	// A valid group signature, but over a different message.
@@ -186,6 +198,10 @@ func TestRestartMidRoundDoesNotRepublishAggregate(t *testing.T) {
 	pub := newTestPublisher(t, a, rec, StateCommitEvery, 0, func() int64 { return tNow + 2 })
 	myKey := newBidder(t).pub
 	validators := []ValidatorKey{{Pubkey: myKey}}
+	// The roster must be COMMITTED: the pass resolves the election from committed
+	// state and a cohort with no member list is refused, not back-filled from a
+	// startup-captured side channel (review FIX C).
+	commitRoster(t, a, validators)
 	state := newSignerState()
 	bid := a.st.Bids[ev1.ID]
 	_, outs, err := a.st.settlementOutputs(bid, "refund")

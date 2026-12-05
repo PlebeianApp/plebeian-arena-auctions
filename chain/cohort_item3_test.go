@@ -147,10 +147,13 @@ func item3Coordinator(t *testing.T, app *App, sk *btcec.PrivateKey, peers ...*it
 			app.Read(func(s *State) { p = s.Params })
 			return p
 		},
-		post:   coordinatorPost(cl, addrs),
-		peers:  addrs,
-		client: cl,
-		sk:     sk,
+		// The cohort is the BID's (review FIX D), so a coordinator over live
+		// app state resolves it from that same state.
+		bidCohort: func(bidID string) (Cohort, error) { return cohortForBid(app, bidID) },
+		post:      coordinatorPost(cl, addrs),
+		peers:     addrs,
+		client:    cl,
+		sk:        sk,
 	}
 }
 

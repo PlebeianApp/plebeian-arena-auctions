@@ -557,6 +557,11 @@ func cmdNode(args []string) {
 					coordinator.sk = vk
 					coordinator.id = i + 1
 					coordinator.peers = meshPeerList
+					// The cohort a release is for is the BID's, resolved from
+					// live committed state (review FIX D). Without this the
+					// coordinator refuses every release by name rather than
+					// signing for a cohort the request merely names.
+					coordinator.bidCohort = func(bidID string) (Cohort, error) { return cohortForBid(app, bidID) }
 					coordinator.client = &http.Client{Timeout: 30 * time.Second}
 				}
 			}
@@ -863,7 +868,7 @@ func handleCommit(w http.ResponseWriter, r *http.Request, app *App, ss *frostSes
 		writeJSON(w, 503, map[string]string{"error": err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"validator": validatorLabel(i), "participant": fk.Participant, "session": id, "message": hex.EncodeToString(h[:]), "commitments": out.Commitments})
+	writeJSON(w, 200, map[string]any{"validator": validatorLabel(i), "pubkey": myPub, "participant": fk.Participant, "session": id, "message": hex.EncodeToString(h[:]), "commitments": out.Commitments})
 }
 
 // handleShare: FROST round 2. Sign only the release agreed in round 1; the
@@ -939,7 +944,7 @@ func handleShare(w http.ResponseWriter, r *http.Request, app *App, ss *frostSess
 		writeJSON(w, 409, map[string]string{"error": "sign failed: " + err.Error(), "validator": validatorLabel(i)})
 		return
 	}
-	writeJSON(w, 200, map[string]any{"validator": validatorLabel(i), "participant": fk.Participant, "share": out.Share})
+	writeJSON(w, 200, map[string]any{"validator": validatorLabel(i), "pubkey": myPub, "participant": fk.Participant, "share": out.Share})
 }
 
 // cohortForBid resolves, from LIVE committed state, the cohort a committed bid
@@ -1126,6 +1131,17 @@ func electionRankFor(st *State, move dueMove, myPubkey string) (int, Cohort, err
 	if err != nil {
 		return -1, Cohort{}, err
 	}
+	// A cohort with NO member list is a BROKEN STATE, not a legacy chain
+	// (review FIX C). It is unreachable from any committed fact -- checkMembers
+	// refuses an empty roster, Max != len(Members) is refused, and
+	// MaterialiseLegacyCohort refuses an empty roster -- but it IS reachable
+	// from an unvalidated genesis app_state or a hand-edited snapshot. There
+	// the old code silently substituted the chain-level roster captured once at
+	// startup, which is stale after a repoint: the move was then signed at a
+	// rank belonging to a roster the chain no longer elects on. Refuse by name.
+	if len(c.Members) == 0 {
+		return -1, Cohort{}, fmt.Errorf("cohort %q carries no member list, so no validator can be elected for it (a cohort with no members is a broken state, not a legacy chain)", c.ID)
+	}
 	return settlementRank(c.Members, myPubkey), c, nil
 }
 
@@ -1231,16 +1247,16 @@ func settlementTick(app *App, pub *Publisher, signer committeeSigner, validators
 		// The election roster is the MOVE's cohort's, resolved PER MOVE: a node
 		// can be rank 0 in one cohort and absent from another, and a cohort
 		// that arrived after startup changes the election with no restart.
-		// `validators` is the chain-level fallback, used only when a cohort
-		// carries no member list at all (a chain that predates the roster).
+		// There is NO chain-level fallback: a cohort with no member list is a
+		// broken state and electionRankFor refuses it by name (review FIX C).
+		// The `validators` parameter is the chain-level roster as captured at
+		// startup; it must never be substituted for a cohort's own members,
+		// because it goes stale at the first repoint and would elect the wrong
+		// validator silently.
 		rank, cohort, rerr := electionRankFor(st, move, myPubkey)
 		if rerr != nil {
 			log.Printf("settlement: %s %s: %v", move.Bid.ID, move.Outcome, rerr)
 			continue
-		}
-		if len(cohort.Members) == 0 {
-			cohort.Members = validators
-			rank = settlementRank(validators, myPubkey)
 		}
 		if rank < 0 || (state.x == nil && rank != 0) {
 			continue

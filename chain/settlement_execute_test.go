@@ -307,11 +307,31 @@ func twoValidators(t *testing.T) (k0, k1 string, vs []ValidatorKey) {
 	return k0, k1, []ValidatorKey{{Pubkey: k1}, {Pubkey: k0}}
 }
 
+// commitRoster puts a chain-level roster INTO the committed snapshot, exactly as
+// `arena init` writes it into the genesis app_state. The settlement pass resolves
+// the election from committed state: a cohort with no member list is refused by
+// name and never back-filled from a Params captured at startup (review FIX C --
+// a cohort with no members is a broken state, not a legacy chain), so a test that
+// wants a chain-level roster has to commit one.
+func commitRoster(t *testing.T, a *App, vs []ValidatorKey) {
+	t.Helper()
+	a.st.Params.Validators = vs
+	finalize(t, a, a.st.Height+1, tNow+2)
+}
+
+// twoValidatorsCommitted is twoValidators with that roster committed.
+func twoValidatorsCommitted(t *testing.T, a *App) (k0, k1 string, vs []ValidatorKey) {
+	t.Helper()
+	k0, k1, vs = twoValidators(t)
+	commitRoster(t, a, vs)
+	return k0, k1, vs
+}
+
 // TestTheFirstRankExecutesAtOnceAndABackupFailsOver.
 func TestTheFirstRankExecutesAtOnceAndABackupFailsOver(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, k1, vs := twoValidators(t)
+	k0, k1, vs := twoValidatorsCommitted(t, a)
 	bid := a.st.Bids[ev1.ID]
 	key := ev1.ID + "|refund"
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, bid)}}
@@ -351,7 +371,7 @@ func TestTheFirstRankExecutesAtOnceAndABackupFailsOver(t *testing.T) {
 func TestABackupSkipsAMoveTheMintShowsCompleted(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	_, k1, vs := twoValidators(t)
+	_, k1, vs := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{spent: true}
 	s := passFor(ex, nil)
@@ -369,7 +389,7 @@ func TestABackupSkipsAMoveTheMintShowsCompleted(t *testing.T) {
 func TestNoSwapStartsTooCloseToTheLocktime(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidators(t)
+	k0, _, vs := twoValidatorsCommitted(t, a)
 	bid := a.st.Bids[ev1.ID]
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, bid)}}
 	ex := &recordingExecutor{}
@@ -385,7 +405,7 @@ func TestNoSwapStartsTooCloseToTheLocktime(t *testing.T) {
 func TestAPanicInTheExecutorIsRecoveredAndBackedOff(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidators(t)
+	k0, _, vs := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{panic: true}
 	s := passFor(ex, nil)
@@ -401,7 +421,7 @@ func TestAPanicInTheExecutorIsRecoveredAndBackedOff(t *testing.T) {
 func TestAFailedExecutionIsRetriedWithoutANewRound(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidators(t)
+	k0, _, vs := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{err: errors.New("mint down")}
 	s := passFor(ex, nil)
@@ -419,7 +439,7 @@ func TestAFailedExecutionIsRetriedWithoutANewRound(t *testing.T) {
 func TestTheJournalSurvivesARestart(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidators(t)
+	k0, _, vs := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	path := filepath.Join(t.TempDir(), "settlement-journal.jsonl")
 
@@ -492,7 +512,7 @@ func TestSpentIntoTheCommittedOutputsIsCompleted(t *testing.T) {
 func TestABackupReportsAForeignSpendAsUnresolved(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	_, k1, vs := twoValidators(t)
+	_, k1, vs := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{status: escrowElsewhere}
 	s := passFor(ex, nil)
@@ -517,7 +537,7 @@ func TestABackupReportsAForeignSpendAsUnresolved(t *testing.T) {
 func TestAnUnresolvedSwapIsNotRetried(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidators(t)
+	k0, _, vs := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{err: fmt.Errorf("%w: test", errUnresolved)}
 	s := passFor(ex, nil)
@@ -535,7 +555,7 @@ func TestAnUnresolvedSwapIsNotRetried(t *testing.T) {
 func TestAMoveLeavingTheWindowUnfinishedIsCounted(t *testing.T) {
 	a, _, id, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidators(t)
+	k0, _, vs := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{err: errors.New("mint down")}
 	s := passFor(ex, nil)

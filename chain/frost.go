@@ -254,28 +254,81 @@ func loadShareForCohort(home string, c Cohort, myPub string, posIdx int) (frostK
 // escrow to, so it is the only safe basis for the choice. Selecting by name would
 // let a rename silently change which key a node signs with.
 //
+// THE COHORT DIRECTORY IS TRIED FIRST AND THE LEGACY FILE IS THE FALLBACK, never
+// a shadow. This ordering is load-bearing. Every validator `arena init` created
+// has a config/frost_key.json for the GENESIS key; once a membership fact
+// repoints the chain to a new cohort, that file matches nothing this node is
+// asked for. The old code returned on the legacy mismatch BEFORE reading
+// config/cohorts/, so the node could not start and every /frost/commit and
+// /frost/sign for the new cohort answered 500 -- the new cohort could never
+// sign, for anyone. A file that does not match is a reason to KEEP LOOKING, and
+// to say what was found if nothing matches.
+//
 // It returns the share and the path it came from, so a caller can say WHERE the
 // key it is about to sign with was found.
 func loadShareForGroup(home, groupKey string, roster []ValidatorKey, myPub string, posIdx int) (frostKeyFile, string, error) {
 	legacy := filepath.Join(home, "config", "frost_key.json")
-	if kb, err := os.ReadFile(legacy); err == nil {
-		var fk frostKeyFile
-		if err := json.Unmarshal(kb, &fk); err != nil {
-			return frostKeyFile{}, "", fmt.Errorf("%s is not valid JSON: %w", legacy, err)
-		}
-		if fk.Participant != posIdx+1 {
-			return frostKeyFile{}, "", fmt.Errorf("%s belongs to another validator (it is participant %d, this node is %d)", legacy, fk.Participant, posIdx+1)
-		}
-		if err := shareIsForGroup(fk, groupKey, legacy); err != nil {
-			return frostKeyFile{}, "", err
-		}
-		return fk, legacy, nil
+	dir := cohortKeyDir(home)
+
+	fk, src, cohortsPresent, cerr := scanCohortShares(dir, groupKey, roster, myPub)
+	if cerr == nil {
+		return fk, src, nil
+	}
+	lfk, lsrc, legacyPresent, lerr := loadLegacyShare(legacy, groupKey, posIdx)
+	if lerr == nil {
+		return lfk, lsrc, nil
 	}
 
-	dir := cohortKeyDir(home)
-	entries, err := os.ReadDir(dir)
-	if err != nil || len(entries) == 0 {
+	// Nothing matched. Say WHERE we looked and WHAT was found: the operator has
+	// to know which of the two commands they were meant to run, and which file
+	// was found but did not match.
+	switch {
+	case !legacyPresent && !cohortsPresent:
 		return frostKeyFile{}, "", fmt.Errorf("no FROST share found: neither %s nor any %s/<cohort>/frost_key.json exists (run `arena init` on one host, or `arena dkg` to pair machines)", legacy, dir)
+	case !legacyPresent:
+		return frostKeyFile{}, "", cerr
+	default:
+		return frostKeyFile{}, "", fmt.Errorf("%v; %v", lerr, cerr)
+	}
+}
+
+// loadLegacyShare reads the single-cohort layout. present reports whether the
+// file exists at all, so a caller can tell "no legacy file" from "a legacy file
+// that does not match the requested group" -- the second is a reason to fall
+// through, the first is not.
+func loadLegacyShare(legacy, groupKey string, posIdx int) (fk frostKeyFile, src string, present bool, err error) {
+	kb, rerr := os.ReadFile(legacy)
+	if rerr != nil {
+		return frostKeyFile{}, "", false, rerr
+	}
+	if err := json.Unmarshal(kb, &fk); err != nil {
+		return frostKeyFile{}, "", true, fmt.Errorf("%s is not valid JSON: %w", legacy, err)
+	}
+	if fk.Participant != posIdx+1 {
+		return frostKeyFile{}, "", true, fmt.Errorf("%s belongs to another validator (it is participant %d, this node is %d)", legacy, fk.Participant, posIdx+1)
+	}
+	if err := shareIsForGroup(fk, groupKey, legacy); err != nil {
+		return frostKeyFile{}, "", true, err
+	}
+	return fk, legacy, true, nil
+}
+
+// scanCohortShares reads the distributed layout, one directory per cohort, and
+// returns this node's share of the requested group. cohortsPresent reports
+// whether the directory held any cohort directory at all, so the caller's
+// "nothing anywhere" message can name both layouts.
+func scanCohortShares(dir, groupKey string, roster []ValidatorKey, myPub string) (fk frostKeyFile, src string, cohortsPresent bool, err error) {
+	entries, rerr := os.ReadDir(dir)
+	if rerr == nil {
+		for _, e := range entries {
+			if e.IsDir() {
+				cohortsPresent = true
+				break
+			}
+		}
+	}
+	if rerr != nil || !cohortsPresent {
+		return frostKeyFile{}, "", false, fmt.Errorf("no cohort under %s holds a FROST key", dir)
 	}
 
 	// Index from the ROSTER, not from the file or the directory name. The roster
@@ -294,23 +347,23 @@ func loadShareForGroup(home, groupKey string, roster []ValidatorKey, myPub strin
 		}
 		var fk frostKeyFile
 		if err := json.Unmarshal(kb, &fk); err != nil {
-			return frostKeyFile{}, "", fmt.Errorf("%s is not valid JSON: %w", path, err)
+			return frostKeyFile{}, "", true, fmt.Errorf("%s is not valid JSON: %w", path, err)
 		}
 		if groupKeyX(fk.GroupKey) != groupKeyX(groupKey) {
 			seen = append(seen, fmt.Sprintf("%s (group %s)", e.Name(), shortHex(fk.GroupKey)))
 			continue
 		}
 		if !inRoster {
-			return frostKeyFile{}, "", fmt.Errorf("cohort %q is the chain's cohort, but this node's identity %s is not in the committed roster — it cannot sign for a set it is not a member of", e.Name(), shortHex(myPub))
+			return frostKeyFile{}, "", true, fmt.Errorf("cohort %q is the chain's cohort, but this node's identity %s is not in the committed roster — it cannot sign for a set it is not a member of", e.Name(), shortHex(myPub))
 		}
 		fk.Participant = idx
-		return fk, path, nil
+		return fk, path, true, nil
 	}
 
 	if len(seen) == 0 {
-		return frostKeyFile{}, "", fmt.Errorf("no cohort under %s holds a FROST key", dir)
+		return frostKeyFile{}, "", true, fmt.Errorf("no cohort under %s holds a FROST key", dir)
 	}
-	return frostKeyFile{}, "", fmt.Errorf("no cohort key matches the chain's group key %s; the cohorts present are: %s",
+	return frostKeyFile{}, "", true, fmt.Errorf("no cohort key matches the chain's group key %s; the cohorts present are: %s",
 		shortHex(groupKey), strings.Join(seen, ", "))
 }
 
@@ -479,6 +532,10 @@ type releaseCoordinator struct {
 	// captured at startup goes stale at the first repoint and the coordinator
 	// would sign under a key the chain has left (spec Item 3).
 	params func() Params
+	// bidCohort resolves the cohort a COMMITTED bid is escrowed on, from live
+	// committed state. A release's cohort is the BID's, never a caller's field
+	// (FIX D): the request's cohort id is only a cross-check.
+	bidCohort func(bidID string) (Cohort, error)
 	// id is this node's OWN participant index (1-based) in the chain-level
 	// roster. It is a FALLBACK only: a release recomputes the index within the
 	// release's COHORT, because a node's position can differ per cohort. sk
@@ -536,11 +593,8 @@ func (rc *releaseCoordinator) Release(req SignReq) (int, releaseResult) {
 }
 
 func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) {
-	// Resolve the cohort PER RELEASE, from LIVE committed Params. This is what
-	// makes a cohort that arrived after the process started visible to the
-	// next release with no restart, and it is the only place the signing key,
-	// the quorum, the roster and the public key package come from.
 	var head struct {
+		Bid    string `json:"bid"`
 		Cohort string `json:"cohort"`
 	}
 	_ = json.Unmarshal(req, &head)
@@ -550,9 +604,29 @@ func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) 
 	if rc.params == nil {
 		return empty(errors.New("coordinator has no committed-params accessor"))
 	}
-	c, err := rc.params().releaseCohort(head.Cohort)
+	// Resolve the cohort PER RELEASE, from LIVE committed Params. This is what
+	// makes a cohort that arrived after the process started visible to the
+	// next release with no restart, and it is the only place the signing key,
+	// the quorum, the roster and the public key package come from.
+	//
+	// THE COHORT IS THE BID'S (review FIX D). The request's cohort field is
+	// resolved only so an unknown id is still refused by name, and is then
+	// CROSS-CHECKED against the cohort the committed bid is escrowed on: a
+	// coordinator handed a cohort that does not match the bid it is signing for
+	// refuses by name instead of signing for a set the bid does not bind. No
+	// peer trusts the field (every reader resolves the bid itself), so this is
+	// self-checking rather than a trust boundary.
+	named, err := rc.params().releaseCohort(head.Cohort)
 	if err != nil {
 		return empty(err)
+	}
+	c, err := rc.releaseBidCohort(head.Bid)
+	if err != nil {
+		return empty(err)
+	}
+	if named.ID != c.ID {
+		return empty(fmt.Errorf("release names cohort %q but committed bid %s is escrowed on cohort %q: refusing to sign under a cohort the bid does not bind",
+			named.ID, shortHex(head.Bid), c.ID))
 	}
 	res := releaseResult{GroupKey: c.GroupKey, Cosigners: []string{}, Refusals: []map[string]string{}}
 	exclude := map[int]bool{}
@@ -581,6 +655,29 @@ func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) 
 	return code, res
 }
 
+// releaseBidCohort resolves the cohort a release is FOR from the committed bid
+// the request names (review FIX D). It FAILS CLOSED: a coordinator with no
+// accessor to committed bids cannot check the cohort against the bid, so it
+// refuses rather than signing for whatever it was handed.
+func (rc *releaseCoordinator) releaseBidCohort(bidID string) (Cohort, error) {
+	if bidID == "" {
+		return Cohort{}, errors.New("release request names no bid: the cohort a release is for is resolved from the bid's committed state, never from the request")
+	}
+	if rc.bidCohort == nil {
+		return Cohort{}, errors.New("coordinator has no committed-bid accessor: it cannot check the cohort a release is for against the bid it names")
+	}
+	return rc.bidCohort(bidID)
+}
+
+// peerAddr names a peer for a refusal. It never indexes off the end: a short
+// peer table is itself a named address fault.
+func (rc *releaseCoordinator) peerAddr(i int) string {
+	if rc.peers == nil || i < 0 || i >= len(rc.peers) {
+		return fmt.Sprintf("peer %d (no mesh address)", i+1)
+	}
+	return rc.peers[i]
+}
+
 type frostCommit struct {
 	Validator   string          `json:"validator"`
 	Participant int             `json:"participant"`
@@ -588,6 +685,9 @@ type frostCommit struct {
 	Message     string          `json:"message"`
 	Commitments json.RawMessage `json:"commitments"`
 	Error       string          `json:"error"`
+	// Pubkey is the responder's OWN identity, echoed by /frost/commit so the
+	// coordinator can refuse a mis-addressed round BY NAME (FIX E).
+	Pubkey string `json:"pubkey"`
 }
 
 // pickSigners returns the first `min` commitments that all carry the same release
@@ -729,12 +829,34 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 			cmt := frostCommit{Validator: validatorLabel(i)}
 			code, err := rc.postSigned(i, "/frost/commit", req, &cmt, "", sendID)
 			if err != nil {
-				cmt.Error = "offline"
+				// Carry the CAUSE (review FIX B). "offline" collapsed a missing
+				// mesh address, an absent signing identity and an unreachable
+				// peer into one word, so the addressing faults FIX E names were
+				// undiagnosable from the operator's log.
+				cmt.Error = err.Error()
 			} else if code != 200 && cmt.Error == "" {
 				cmt.Error = fmt.Sprintf("http %d", code)
 			}
-			if cmt.Error == "" && cmt.Participant != i+1 {
-				cmt.Error = "wrong participant"
+			// The responder must BE the identity the cohort holds at this
+			// position (review FIX E). The peer table is chain-index ordered
+			// and the cohort is not necessarily a positional prefix of it, so a
+			// mis-address is a real, silent failure mode: name it, with the
+			// identity expected and the one that answered.
+			if cmt.Error == "" {
+				expected := ""
+				if i < len(c.Members) {
+					expected = c.Members[i].Pubkey
+				}
+				switch {
+				case expected == "":
+					cmt.Error = fmt.Sprintf("cohort %q has no member at position %d, so the peer at %s cannot be checked", c.ID, i+1, rc.peerAddr(i))
+				case cmt.Pubkey == "":
+					cmt.Error = fmt.Sprintf("mis-addressed: the peer at %s did not identify itself; cohort %q participant %d is %s", rc.peerAddr(i), c.ID, i+1, shortHex(expected))
+				case !strings.EqualFold(cmt.Pubkey, expected):
+					cmt.Error = fmt.Sprintf("mis-addressed: the peer at %s answered as %s but cohort %q participant %d is %s", rc.peerAddr(i), shortHex(cmt.Pubkey), c.ID, i+1, shortHex(expected))
+				case cmt.Participant != i+1:
+					cmt.Error = fmt.Sprintf("wrong participant: the peer at %s answered as participant %d but cohort %q position %d is %d", rc.peerAddr(i), cmt.Participant, c.ID, i+1, i+1)
+				}
 			}
 			commits[i] = cmt
 		}(i)
@@ -782,14 +904,31 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 		go func(cmt frostCommit) {
 			defer wg.Done()
 			var o struct {
-				Share json.RawMessage `json:"share"`
-				Error string          `json:"error"`
+				Share  json.RawMessage `json:"share"`
+				Pubkey string          `json:"pubkey"`
+				Error  string          `json:"error"`
 			}
 			code, err := rc.postSigned(cmt.Participant-1, "/frost/sign", map[string]any{"session": cmt.Session, "signing_package": sp.SigningPackage}, &o, cmt.Session, sendID)
 			smu.Lock()
 			defer smu.Unlock()
 			if err != nil || code != 200 || len(o.Share) == 0 {
-				failed = append(failed, fmt.Sprintf("%s: %s", cmt.Validator, firstNonEmpty(o.Error, "no share")))
+				why := firstNonEmpty(o.Error, "no share")
+				if err != nil {
+					// Keep the cause, as in round 1 (review FIX B).
+					why = err.Error()
+				}
+				failed = append(failed, fmt.Sprintf("%s: %s", cmt.Validator, why))
+				failedIdx = append(failedIdx, cmt.Participant-1)
+				return
+			}
+			// The share must come from the member it is attributed to, not
+			// merely from an address the table happens to hold (review FIX E).
+			want := ""
+			if p := cmt.Participant - 1; p >= 0 && p < len(c.Members) {
+				want = c.Members[p].Pubkey
+			}
+			if want == "" || !strings.EqualFold(o.Pubkey, want) {
+				failed = append(failed, fmt.Sprintf("%s: mis-addressed: the share came from %s, not from cohort member %s", cmt.Validator, firstNonEmpty(shortHex(o.Pubkey), "<unidentified>"), shortHex(want)))
 				failedIdx = append(failedIdx, cmt.Participant-1)
 				return
 			}
