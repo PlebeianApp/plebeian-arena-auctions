@@ -22,7 +22,7 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Println("usage: arena init|node|gateway|keygen|dkg [flags]")
+		fmt.Println("usage: arena init|node|gateway|keygen|dkg|bootstrap|joinrequest|joinlist|joinpropose|joinapprove|joindigest|joinsign|joinfact [flags]")
 		os.Exit(1)
 	}
 	switch os.Args[1] {
@@ -36,6 +36,22 @@ func main() {
 		cmdDKG(os.Args[2:])
 	case "keygen":
 		cmdKeygen(os.Args[2:])
+	case "bootstrap":
+		cmdBootstrap(os.Args[2:])
+	case "joinrequest":
+		cmdJoinRequest(os.Args[2:])
+	case "joinlist":
+		cmdJoinList(os.Args[2:])
+	case "joinpropose":
+		cmdJoinPropose(os.Args[2:])
+	case "joinapprove":
+		cmdJoinApprove(os.Args[2:])
+	case "joindigest":
+		cmdJoinDigest(os.Args[2:])
+	case "joinsign":
+		cmdJoinSign(os.Args[2:])
+	case "joinfact":
+		cmdJoinFact(os.Args[2:])
 	default:
 		log.Fatal("unknown command")
 	}

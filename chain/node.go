@@ -336,7 +336,7 @@ func cmdInit(args []string) {
 				peers = append(peers, fmt.Sprintf("%s@127.0.0.1:%d", nodeIDs[j], p2pPort(j)))
 			}
 		}
-		check(os.WriteFile(filepath.Join(home, "peers.txt"), []byte(strings.Join(peers, ",")), 0o600))
+		check(os.WriteFile(filepath.Join(home, "peers.txt"), []byte(formatPersistentPeers(peers)), 0o600))
 	}
 	check(os.WriteFile(filepath.Join(*root, "FORMAT"), []byte(chainFormat+"\n"), 0o600))
 	// Report the numbers the chain actually committed, derived from Params rather

@@ -338,6 +338,38 @@ func ParseMembershipFact(ev *Event, roster map[string]ValidatorKey) (*Membership
 	return &c, nil
 }
 
+// checkPayload validates the PAYLOAD of a fact -- the fields the admission
+// digest covers -- without an event, a roster or a state.
+//
+// It exists for the operator CLI: `arena joindigest` and `arena joinsign` must
+// refuse a malformed payload BEFORE a validator signs it, because a signature
+// over a payload the chain will refuse is time spent by every operator on the
+// round. It deliberately reuses checkMembers and checkFrostPublic, so the
+// payload rules cannot drift from the fact's.
+//
+// It does NOT decide the state-dependent refusals (a duplicate cohort id, a
+// colliding group key, the anchor): those need committed state and belong to
+// checkMembershipAgainstState. A payload that passes here can still be refused
+// by the chain, and the runbook says so.
+func (c *MembershipFactContent) checkPayload() error {
+	if c.Schema != MembershipFactSchema {
+		return fmt.Errorf("%w: schema %q, want %q", ErrMembershipBadSchema, c.Schema, MembershipFactSchema)
+	}
+	if c.CohortID == "" {
+		return fmt.Errorf("%w: the payload names no cohort", ErrMembershipBadSchema)
+	}
+	if !isPubHex(c.GroupKey) {
+		return fmt.Errorf("%w: groupKey %q is not a compressed secp256k1 point", ErrMembershipBadSchema, c.GroupKey)
+	}
+	if !lowerHex(c.RequestID, 64) {
+		return fmt.Errorf("%w: requestId %q is not 64 lowercase hex", ErrMembershipBadSchema, c.RequestID)
+	}
+	if err := c.checkMembers(); err != nil {
+		return err
+	}
+	return c.checkFrostPublic()
+}
+
 // checkMembers enforces the member list and the threshold arithmetic: 64
 // lowercase hex pubkeys, indices a dense 1..Max permutation with no duplicate
 // pubkey or index, and 2 <= Threshold <= Max <= 16 with Max == len(Members).

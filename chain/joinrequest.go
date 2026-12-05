@@ -448,14 +448,20 @@ type PendingJoin struct {
 	// request whose roster_pubkey is not its signer, so today the two are equal
 	// by construction; the field is reported separately so the operator sees
 	// who asked, not only what the content claims.
-	Signer       string               `json:"signer"`
-	RosterPubkey string               `json:"rosterPubkey"`
-	FIPSPubkey   string               `json:"fipsPubkey"`
-	At           int64                `json:"at"`
-	Approvals    []JoinApprovalRecord `json:"approvals"`
-	Missing      []string             `json:"missing"`
-	Rejected     []JoinApprovalRecord `json:"rejected"`
-	Complete     bool                 `json:"complete"`
+	Signer       string `json:"signer"`
+	RosterPubkey string `json:"rosterPubkey"`
+	FIPSPubkey   string `json:"fipsPubkey"`
+	// RequestHash is SHA-256 over the request's own content (requestDigest),
+	// and it is the value a kind-1456 approval must name. The operator CLI
+	// prints it so an approver can bind to the content instead of to an id
+	// somebody relayed to them; it is a pure function of the four fields above
+	// and the request time, so the raw and cached views agree byte for byte.
+	RequestHash string               `json:"requestHash"`
+	At          int64                `json:"at"`
+	Approvals   []JoinApprovalRecord `json:"approvals"`
+	Missing     []string             `json:"missing"`
+	Rejected    []JoinApprovalRecord `json:"rejected"`
+	Complete    bool                 `json:"complete"`
 }
 
 // joinEventSet is the parsed, verified input of the pending view: the one shape
@@ -582,8 +588,10 @@ func pendingJoinRows(set joinEventSet, p Params) []PendingJoin {
 			continue
 		}
 		row := PendingJoin{
-			RequestID: r.ID, Signer: r.Signer, RosterPubkey: r.RosterPubkey, FIPSPubkey: r.FIPSPubkey, At: r.At,
-			Approvals: []JoinApprovalRecord{}, Missing: []string{}, Rejected: []JoinApprovalRecord{},
+			RequestID: r.ID, Signer: r.Signer, RosterPubkey: r.RosterPubkey, FIPSPubkey: r.FIPSPubkey,
+			RequestHash: r.RequestHash(),
+			At:          r.At,
+			Approvals:   []JoinApprovalRecord{}, Missing: []string{}, Rejected: []JoinApprovalRecord{},
 		}
 		// Approvers in a fixed order, so a rejection list is never "whichever
 		// key the map yielded first" -- an error string that escapes into a
@@ -859,11 +867,19 @@ func EncodeFIPSPubkey(raw []byte) (string, error) {
 	if len(raw) != 32 {
 		return "", fmt.Errorf("npub: %d bytes, want 32", len(raw))
 	}
+	return encodeBech32("npub", raw)
+}
+
+// encodeBech32 renders raw bytes as a bech32 string under hrp (BIP-173). It is
+// the ONE encoder: EncodeFIPSPubkey uses it for npub and `arena bootstrap` uses
+// it for the nsec it writes to fips.key, so the two cannot drift. The checksum
+// is computed over the 5-bit payload with the six zero symbols BIP-173
+// reserves for it, then XORed with 1 (the bech32 constant).
+func encodeBech32(hrp string, raw []byte) (string, error) {
 	data, err := bech32ConvertBits(raw, 8, 5, true)
 	if err != nil {
 		return "", err
 	}
-	const hrp = "npub"
 	checksum := bech32Polymod(append(bech32ExpandHRP(hrp), append(append([]byte(nil), data...), 0, 0, 0, 0, 0, 0)...)) ^ 1
 	var sb strings.Builder
 	sb.WriteString(hrp)
