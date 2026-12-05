@@ -42,6 +42,7 @@ import (
 	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
 )
 
 const (
@@ -98,12 +99,31 @@ var (
 	// roster. Refused, never waved through: an approval's whole content is "a
 	// validator said yes".
 	ErrJoinNotRoster = errors.New("join_not_roster")
+	// ErrJoinRequestKeyMismatch: the request's roster_pubkey is not the key
+	// that signed the event. THE SIGNATURE IS THE AUTHORITY: roster_pubkey is
+	// a value the signer chooses, so without this binding any key can open a
+	// round on behalf of any roster identity -- and the operator, who opens a
+	// FIPS ACL for the npub in the request, would have no cryptographic basis
+	// for "this person asked" (LESSONS §1, the fourth instance).
+	ErrJoinRequestKeyMismatch = errors.New("join_request_key_mismatch")
+	// ErrJoinContentTooLarge: the event's content is over
+	// joinContentMaxBytes. The content length is attacker-controlled (unknown
+	// JSON fields are ignored), so it is bounded before it is parsed; a 4 MiB
+	// request would otherwise be retained by every validator.
+	ErrJoinContentTooLarge = errors.New("join_content_too_large")
 	// ErrJoinFactRequestMismatch: the membership fact does not name this
 	// request, or does not admit its joiner. A SUBMIT-TIME refusal on the
 	// validator assembling the fact -- it is never raised inside the state
 	// transition (see the file comment).
 	ErrJoinFactRequestMismatch = errors.New("join_fact_request_mismatch")
 )
+
+// joinContentMaxBytes bounds a join event's content. The request's five fields
+// total under 220 bytes and an approval's five the same, so 4 KiB leaves 20x
+// headroom for a field added later while making an attacker-sized payload
+// impossible to retain. Refused by name (ErrJoinContentTooLarge) BEFORE the
+// content is unmarshalled.
+const joinContentMaxBytes = 4 << 10
 
 // JoinRequestContent is the exact content JSON of a kind-1455 join request. It
 // carries the joiner's ROSTER identity (the pubkey the new cohort's member list
@@ -162,7 +182,12 @@ func (c JoinRequestContent) requestDigest() []byte {
 // id every approval names, and it is the event id -- one string, no second
 // identifier to get out of step.
 type JoinRequest struct {
-	ID           string
+	ID string
+	// Signer is the event's own pubkey: the key that signed the request, and
+	// -- because ParseJoinRequest refuses a mismatch -- always equal to
+	// RosterPubkey. It is carried separately so the operator view can say WHO
+	// ASKED rather than only what the content claims.
+	Signer       string
 	RosterPubkey string
 	FIPSPubkey   string
 	At           int64
@@ -186,6 +211,11 @@ func (r *JoinRequest) RequestHash() string {
 func BuildJoinRequestEvent(sk *btcec.PrivateKey, rosterPubkey, fipsPubkey string, at int64) (*Event, error) {
 	if sk == nil {
 		return nil, fmt.Errorf("%w: no signing key", ErrJoinBadSchema)
+	}
+	// The builder refuses the shape the parser refuses: a request is signed by
+	// the joiner's OWN key, so it cannot be built naming somebody else's.
+	if signer := NostrPubkeyHex(sk); rosterPubkey != signer {
+		return nil, fmt.Errorf("%w: roster_pubkey %q is not the signing key %q", ErrJoinRequestKeyMismatch, rosterPubkey, signer)
 	}
 	if err := checkJoinRequestFields(rosterPubkey, fipsPubkey, at); err != nil {
 		return nil, err
@@ -211,6 +241,12 @@ func ParseJoinRequest(ev *Event) (*JoinRequest, error) {
 		}
 		return nil, fmt.Errorf("%w: not a join request (kind %d)", ErrJoinBadSchema, kind)
 	}
+	// Bound the work and the retained payload BEFORE unmarshalling: the content
+	// length is the signer's to choose and unknown fields are ignored, so a
+	// 4 MiB request would otherwise cost every validator 4 MiB of heap.
+	if len(ev.Content) > joinContentMaxBytes {
+		return nil, fmt.Errorf("%w: content is %d bytes, over the %d-byte limit", ErrJoinContentTooLarge, len(ev.Content), joinContentMaxBytes)
+	}
 	if err := ev.Verify(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrJoinBadSchema, err)
 	}
@@ -224,8 +260,16 @@ func ParseJoinRequest(ev *Event) (*JoinRequest, error) {
 	if err := checkJoinRequestFields(c.RosterPubkey, c.FIPSPubkey, c.At); err != nil {
 		return nil, err
 	}
+	// THE BINDING. roster_pubkey must be the key that signed the event, or the
+	// content is merely a claim the signer chose and any key could ask on
+	// behalf of any roster identity. This is the same check the approval makes
+	// on its approver field (ParseJoinApproval), applied to the request.
+	if c.RosterPubkey != ev.Pubkey {
+		return nil, fmt.Errorf("%w: the request names roster key %q but was signed by %q",
+			ErrJoinRequestKeyMismatch, c.RosterPubkey, ev.Pubkey)
+	}
 	return &JoinRequest{
-		ID: ev.ID, RosterPubkey: c.RosterPubkey, FIPSPubkey: c.FIPSPubkey, At: c.At, Event: *ev,
+		ID: ev.ID, Signer: ev.Pubkey, RosterPubkey: c.RosterPubkey, FIPSPubkey: c.FIPSPubkey, At: c.At, Event: *ev,
 	}, nil
 }
 
@@ -288,13 +332,23 @@ func BuildJoinApprovalEvent(sk *btcec.PrivateKey, request *JoinRequest, at int64
 	if request == nil || !lowerHex(request.ID, 64) {
 		return nil, fmt.Errorf("%w: the approval needs the request it authorises", ErrJoinBadSchema)
 	}
+	// The hash this approval WRITES is validated, not trusted: it binds the
+	// approval to the request's content, so writing an unusable one would
+	// produce an event that can never verify against any request.
+	if err := checkJoinRequestFields(request.RosterPubkey, request.FIPSPubkey, request.At); err != nil {
+		return nil, err
+	}
+	hash := request.RequestHash()
+	if !lowerHex(hash, 64) {
+		return nil, fmt.Errorf("%w: the request hash %q is not 64 lowercase hex", ErrJoinBadSchema, hash)
+	}
 	if at <= 0 {
 		return nil, fmt.Errorf("%w: the approval names no time (at %d)", ErrJoinBadSchema, at)
 	}
 	c := JoinApprovalContent{
 		Schema:      JoinApproveSchema,
 		RequestID:   request.ID,
-		RequestHash: request.RequestHash(),
+		RequestHash: hash,
 		Approver:    NostrPubkeyHex(sk),
 		At:          at,
 	}
@@ -319,6 +373,9 @@ func ParseJoinApproval(ev *Event) (*JoinApproval, error) {
 	}
 	if err := ev.Verify(); err != nil {
 		return nil, fmt.Errorf("%w: %v", ErrJoinBadSchema, err)
+	}
+	if len(ev.Content) > joinContentMaxBytes {
+		return nil, fmt.Errorf("%w: content is %d bytes, over the %d-byte limit", ErrJoinContentTooLarge, len(ev.Content), joinContentMaxBytes)
 	}
 	var c JoinApprovalContent
 	if err := json.Unmarshal([]byte(ev.Content), &c); err != nil {
@@ -383,9 +440,15 @@ type JoinApprovalRecord struct {
 }
 
 // PendingJoin is one row of the validators' pending list: a request seen on the
-// relay, the approvals collected for it, and what is still missing.
+// relay, WHO SIGNED IT, the approvals collected for it, and what is still
+// missing.
 type PendingJoin struct {
-	RequestID    string               `json:"requestId"`
+	RequestID string `json:"requestId"`
+	// Signer is the request event's own pubkey. ParseJoinRequest refuses a
+	// request whose roster_pubkey is not its signer, so today the two are equal
+	// by construction; the field is reported separately so the operator sees
+	// who asked, not only what the content claims.
+	Signer       string               `json:"signer"`
 	RosterPubkey string               `json:"rosterPubkey"`
 	FIPSPubkey   string               `json:"fipsPubkey"`
 	At           int64                `json:"at"`
@@ -395,47 +458,105 @@ type PendingJoin struct {
 	Complete     bool                 `json:"complete"`
 }
 
-// PendingJoins is the validators' pending list, and it is a PURE FUNCTION of
-// the events the observer retained and the chain's committed Params: nothing
-// here reads a clock, a flag or any other node-local value, and every list it
-// emits is sorted. It is an OPERATOR VIEW, never committed state -- nothing in
-// this file writes Params, and the only thing that can admit anybody is a
-// membership fact carrying a complete approval set over the admission digest.
+// joinEventSet is the parsed, verified input of the pending view: the one shape
+// both entry points produce. The raw-event path parses here; the observer's
+// stored path carries the parse it already made when the event was retained.
+type joinEventSet struct {
+	requests  []JoinRequest
+	approvals []JoinApproval
+}
+
+func (set *joinEventSet) addEvent(ev Event) {
+	switch ev.Kind {
+	case KindJoinRequest:
+		if r, err := ParseJoinRequest(&ev); err == nil {
+			set.requests = append(set.requests, *r)
+		}
+	case KindJoinApprove:
+		if a, err := ParseJoinApproval(&ev); err == nil {
+			set.approvals = append(set.approvals, *a)
+		}
+	}
+}
+
+func (set *joinEventSet) addStored(item StoredJoin) {
+	if item.Request != nil {
+		set.requests = append(set.requests, *item.Request)
+	}
+	if item.Approval != nil {
+		set.approvals = append(set.approvals, *item.Approval)
+	}
+}
+
+// PendingJoins is the validators' pending list over raw relay events. It is a
+// PURE FUNCTION OF THE EVENT SET: requests are ordered by (created_at, id) and
+// the candidate approvals for one approver are ordered the same way, so neither
+// the slice order a caller happened to deliver nor a map's iteration order can
+// change a byte of the result. It is an OPERATOR VIEW, never committed state --
+// nothing in this file writes Params, and the only thing that can admit
+// anybody is a membership fact carrying a complete approval set over the
+// admission digest.
 //
-// WHY THE CACHE AND NOT A RELAY RE-READ. The observer already subscribes to
-// these kinds from the durable cursor, so a restart rebuilds this view
-// losslessly; a re-read would add a second network dependency to an operator's
-// admin path and would silently lose a request the relay has pruned. The
-// observer keeps payloads for exactly this reason (see StoreKinds).
+// WHY A STORE AND NOT A RELAY RE-READ. The store is this node's own view of the
+// join layer, and a re-read would add a second network dependency to an
+// operator's admin path. A restart does NOT rebuild it from the auction cursor
+// (that cursor advances on unrelated create/bid traffic, so it can sit past a
+// request this node retained before that traffic committed). It rebuilds from
+// the STORE'S OWN retention window instead -- storeTTL in relayobserve.go -- so
+// every request the store could still hold is inside the window the restart
+// asks for. See ObserverConfig.StoreKinds.
 func PendingJoins(seen []Event, p Params) []PendingJoin {
+	var set joinEventSet
+	for _, ev := range seen {
+		set.addEvent(ev)
+	}
+	return pendingJoinRows(set, p)
+}
+
+// PendingJoinsStored is PendingJoins over the observer's retained records. The
+// parse -- and the signature verification inside it -- happened ONCE, in the
+// observer's retain path, on the same bytes it stored. A GET therefore does no
+// cryptography, and the cached record is not a caller asserting "this was
+// verified": it is the verified result itself.
+func PendingJoinsStored(stored []StoredJoin, p Params) []PendingJoin {
+	var set joinEventSet
+	for _, item := range stored {
+		set.addStored(item)
+	}
+	return pendingJoinRows(set, p)
+}
+
+// pendingJoinRows is the one builder behind both entry points, so the raw and
+// the cached path cannot drift.
+func pendingJoinRows(set joinEventSet, p Params) []PendingJoin {
 	roster := p.Roster()
 	requests := map[string]JoinRequest{}
-	approvals := map[string]map[string]JoinApproval{}
-	for _, ev := range seen {
-		switch ev.Kind {
-		case KindJoinRequest:
-			r, err := ParseJoinRequest(&ev)
-			if err != nil {
-				// An event retained under a join kind that does not parse is
-				// not a request: it is reported nowhere, because it names
-				// nothing. (The observer only retains verified events, so this
-				// is a wire change, not an attack.)
-				continue
+	for _, r := range set.requests {
+		if existing, dup := requests[r.ID]; dup {
+			// The id is the event hash, so two events sharing one id are the
+			// same event; keep the fixed-order first anyway rather than depend
+			// on arrival order.
+			if joinRequestBefore(r, existing) {
+				requests[r.ID] = r
 			}
-			if _, dup := requests[r.ID]; !dup {
-				requests[r.ID] = *r
-			}
-		case KindJoinApprove:
-			a, err := ParseJoinApproval(&ev)
-			if err != nil {
-				continue
-			}
-			if approvals[a.RequestID] == nil {
-				approvals[a.RequestID] = map[string]JoinApproval{}
-			}
-			if _, dup := approvals[a.RequestID][a.Approver]; !dup {
-				approvals[a.RequestID][a.Approver] = *a
-			}
+			continue
+		}
+		requests[r.ID] = r
+	}
+	// EVERY candidate per (request, approver) is kept: the runbook requires
+	// hand-signing the approval content, so a mistyped request_hash is expected
+	// and a later correction must be able to supersede it. The list is sorted
+	// so choosing from it is a pure function of the set.
+	candidates := map[string]map[string][]JoinApproval{}
+	for _, a := range set.approvals {
+		if candidates[a.RequestID] == nil {
+			candidates[a.RequestID] = map[string][]JoinApproval{}
+		}
+		candidates[a.RequestID][a.Approver] = append(candidates[a.RequestID][a.Approver], a)
+	}
+	for _, byApprover := range candidates {
+		for _, list := range byApprover {
+			sort.Slice(list, func(i, j int) bool { return joinApprovalBefore(list[i], list[j]) })
 		}
 	}
 
@@ -461,21 +582,20 @@ func PendingJoins(seen []Event, p Params) []PendingJoin {
 			continue
 		}
 		row := PendingJoin{
-			RequestID: r.ID, RosterPubkey: r.RosterPubkey, FIPSPubkey: r.FIPSPubkey, At: r.At,
+			RequestID: r.ID, Signer: r.Signer, RosterPubkey: r.RosterPubkey, FIPSPubkey: r.FIPSPubkey, At: r.At,
 			Approvals: []JoinApprovalRecord{}, Missing: []string{}, Rejected: []JoinApprovalRecord{},
 		}
 		// Approvers in a fixed order, so a rejection list is never "whichever
 		// key the map yielded first" -- an error string that escapes into a
 		// message must be a pure function of the inputs (LESSONS §2).
-		approvers := make([]string, 0, len(approvals[id]))
-		for pubkey := range approvals[id] {
+		approvers := make([]string, 0, len(candidates[id]))
+		for pubkey := range candidates[id] {
 			approvers = append(approvers, pubkey)
 		}
 		sort.Strings(approvers)
 		counted := map[string]bool{}
 		for _, pubkey := range approvers {
-			a := approvals[id][pubkey]
-			if err := a.Verify(&r, roster); err != nil {
+			if err := chooseApproval(candidates[id][pubkey], &r, roster); err != nil {
 				row.Rejected = append(row.Rejected, JoinApprovalRecord{Approver: pubkey, Reason: err.Error()})
 				continue
 			}
@@ -499,6 +619,47 @@ func PendingJoins(seen []Event, p Params) []PendingJoin {
 		out = append(out, row)
 	}
 	return out
+}
+
+// chooseApproval reports whether ANY candidate for this (request, approver)
+// verifies. A VALID approval is preferred over an invalid one, which is what
+// makes the documented recovery from a mistyped request_hash work: the oldest
+// line used to win, so publishing a correction changed nothing. When none is
+// valid the refusal of the fixed-order FIRST candidate is returned, so the
+// reason string is reproducible from the set alone.
+func chooseApproval(list []JoinApproval, request *JoinRequest, roster map[string]ValidatorKey) error {
+	var firstErr error
+	for i := range list {
+		err := list[i].Verify(request, roster)
+		if err == nil {
+			return nil
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr == nil {
+		firstErr = fmt.Errorf("%w: no approval to check", ErrJoinBadSchema)
+	}
+	return firstErr
+}
+
+// joinRequestBefore and joinApprovalBefore are the fixed orders the view
+// dedupes and picks by. They are (created_at, id) in both cases: time first
+// because the operator's mental model is a round in progress, id to break a
+// tie reproducibly.
+func joinRequestBefore(a, b JoinRequest) bool {
+	if a.At != b.At {
+		return a.At < b.At
+	}
+	return a.ID < b.ID
+}
+
+func joinApprovalBefore(a, b JoinApproval) bool {
+	if a.At != b.At {
+		return a.At < b.At
+	}
+	return a.ID < b.ID
 }
 
 // BindsFact reports whether the membership fact c is the fact for THIS pending
@@ -660,8 +821,8 @@ func bech32ConvertBits(data []byte, from, to uint, pad bool) ([]byte, error) {
 }
 
 // decodeFIPSPubkey validates an npub and returns its 32-byte x-only key: the
-// bech32 checksum is verified, the prefix must be npub, and the payload must be
-// exactly 32 bytes. Everything else is ErrJoinBadFIPSPubkey.
+// bech32 checksum is verified, the prefix must be npub, the payload must be
+// exactly 32 bytes, and those bytes must be a secp256k1 x-coordinate.
 func decodeFIPSPubkey(s string) ([]byte, error) {
 	hrp, data, err := bech32Decode(s)
 	if err != nil {
@@ -676,6 +837,16 @@ func decodeFIPSPubkey(s string) ([]byte, error) {
 	}
 	if len(raw) != 32 {
 		return nil, fmt.Errorf("%w: %q carries %d bytes, want 32", ErrJoinBadFIPSPubkey, s, len(raw))
+	}
+	// FIPS IDENTITY KEYS ARE SECP256K1, not ed25519: the daemon links
+	// libsecp256k1 and signs BIP-340 schnorr, and the npub payload is the
+	// 32-byte x-only key. So a well-formed-length value can still be
+	// meaningless -- about half of all 32-byte strings are not an
+	// x-coordinate -- and that is exactly the hand-typed case this decoder
+	// exists to catch. Lift it here, where the refusal can name the request,
+	// rather than leaving fipsctl to refuse it at the ACL step hours later.
+	if _, err := schnorr.ParsePubKey(raw); err != nil {
+		return nil, fmt.Errorf("%w: %q is not a secp256k1 x-only point: %v", ErrJoinBadFIPSPubkey, s, err)
 	}
 	return raw, nil
 }

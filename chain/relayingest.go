@@ -125,6 +125,27 @@ func (v *relayObserverView) stored() []Event {
 	return out
 }
 
+// pending is the operator's pending-join view over every observer's retained
+// records. It uses the records the observer parsed when it retained them
+// (StoredJoins), so a GET performs no signature verification: the crypto
+// happened once per event, in retain, not once per request per GET.
+func (v *relayObserverView) pending(p Params) []PendingJoin {
+	v.mu.RLock()
+	observers := append([]*Observer(nil), v.observers...)
+	v.mu.RUnlock()
+	out := make([]StoredJoin, 0, len(observers))
+	for _, observer := range observers {
+		out = append(out, observer.StoredJoins()...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Event.CreatedAt != out[j].Event.CreatedAt {
+			return out[i].Event.CreatedAt < out[j].Event.CreatedAt
+		}
+		return out[i].Event.ID < out[j].Event.ID
+	})
+	return PendingJoinsStored(out, p)
+}
+
 // relayPublisher is how a client's event reaches the relay (the transport) when
 // the gateway is configured with one.  The gateway keeps its direct-submit path
 // as a fallback for a client that has no relay.

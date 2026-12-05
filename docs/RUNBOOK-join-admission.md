@@ -48,6 +48,12 @@ recovered later:
 the kind. A request on its own admits nobody: it changes no `Params` and is never
 submitted to the chain.
 
+**The event must be signed by the key it names.** `roster_pubkey` is the joiner's own
+Nostr key; the chain refuses a request whose content names a different signer with
+`join_request_key_mismatch`. The pending row reports the event's `signer` beside the
+named `rosterPubkey`, so "who asked" is visible and is not merely a claim inside the
+content an operator would copy into an ACL rule.
+
 ---
 
 ## 2. Validators: read the pending list
@@ -63,6 +69,13 @@ Each row names the request, the joiner's roster pubkey and FIPS npub, the approv
 collected so far, and which roster members are **missing**. A row is `complete: true`
 only when every current validator has approved. Treat the list as a view: it is built
 from node-local relay state, it is not consensus, and it admits nobody.
+
+**This route answers the validator set only.** `/joins` is served to loopback and to
+the hosts named in `-mesh-peers`; every other caller gets `403 joins_not_a_peer`. That
+gate matters because §4 opens the FIPS ACL for the joiner *before* the ceremony: an
+admitted-to-the-ACL but not-yet-committed stranger must not be able to enumerate every
+other pending request (roster pubkeys and FIPS npubs) and each validator's votes.
+Run the `curl` from a validator host (or on the node itself), not from the joiner.
 
 ---
 
@@ -98,6 +111,11 @@ one genuine round authorise a cohort nobody had approved.
 A proposal admits nobody. A **partial** approval set is refused by the fact's own
 validation, by name (`membership_approval_incomplete`), and leaves `Params`
 byte-identical.
+
+**If you mistype the hash, publish a correction.** A later approval that verifies
+supersedes an invalid one for the same approver, so the row stops reporting `Rejected`
+and the round can complete. An invalid approval is never counted, and an event is
+never edited in place: the correction is a **new** signed event with a later `at`.
 
 ---
 
@@ -174,8 +192,29 @@ arena dkg -root <every validator's home> …        # 2-of-2 or larger; FROST re
 
 The ceremony writes the new cohort's `frost_key.json` and public key package. Then a
 validator assembles the **membership fact (kind 1453)** — carrying the new public key
-package, the new cohort's members, and the **approval set** — and submits it through the
-loopback RPC.
+package, the new cohort's members, and **a second approval set, signed after the
+ceremony** — and submits it through the loopback RPC.
+
+### 5.1 ROUND 2 — the fact's approvals are FRESH signatures, not the relay round
+
+**An admission costs two signing rounds per validator, and the relay round cannot be
+reused.** The approvals collected in §3 (kind 1456) sign the **request**: its id and
+the hash of its content. The fact's approval set signs the **admission digest**: the
+new cohort's group key, its public key package and its member list. Those values do
+not exist until the ceremony has finished, so the two sets are over a **different
+signature domain**. Paste the 1456 approvals into the fact and the chain refuses it
+with `membership_approval_incomplete: … did not sign this admission`.
+
+So **after the ceremony, each validator signs the admission digest**, and *that* set
+is what the fact carries. Round 1 (§3) authorises running the ceremony; round 2 signs
+the payload the ceremony produced.
+
+**Round 1 is not enforced by the chain.** Nothing in `decodeTx`/`CheckTx` reads the
+relay kinds — 1455/1456 never become transactions — so the relay round's only binding
+is the operators' discipline plus the fact's own complete set over the admission
+digest. Treat §3 as a human agreement that the ceremony may run, not as a
+chain-checked precondition: a validator that skipped it would not be stopped by the
+chain, it would be stopped by the operators.
 
 - The fact must be anchored to the **parent block**: the block immediately before the
   one that carries it. Anchor it to anything older and the chain refuses it by name
@@ -185,8 +224,8 @@ loopback RPC.
   to commit about a minute after the deliberate operator action.**
 - If a heartbeat block lands between reading the tip and the transaction reaching the
   proposer's mempool, the anchor goes stale, the fact is refused, and **the same
-  approval round is simply re-anchored and re-submitted** — the approvals do not cover
-  the anchor, so nothing has to be signed again.
+  round-2 approval set is simply re-anchored and re-submitted** — the admission digest
+  does not cover the anchor, so nothing has to be signed again.
 
 A **complete** approval set is accepted and the fact applies: the pre-change set is
 materialised as `cohort-1`, the new cohort is appended, and the top-level fields are

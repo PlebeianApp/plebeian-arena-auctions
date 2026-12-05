@@ -662,10 +662,12 @@ func cmdNode(args []string) {
 	// state: nothing here is committed, nothing here is submitted, and nothing
 	// here admits anybody -- only a membership fact carrying a complete approval
 	// set does, and that is submitted by a validator over the loopback RPC.
+	// It is GATED to loopback and the -mesh-peers hosts (joinsHandler): the
+	// runbook opens the joiner's FIPS ACL before the ceremony, so an ungated
+	// route would let a not-yet-admitted stranger enumerate every pending
+	// request and every validator's votes.
 	joinView := &relayObserverView{}
-	mux.HandleFunc("/joins", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, 200, PendingJoins(joinView.stored(), cache.get(app).Params))
-	})
+	mux.HandleFunc("/joins", joinsHandler(joinView, func() Params { return cache.get(app).Params }, meshPeerList))
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
@@ -1088,6 +1090,69 @@ func parseMeshPeers(raw string) ([]string, error) {
 		out[j] = entry
 	}
 	return out, nil
+}
+
+// joinsHandler serves the pending-join view, and ONLY to the mesh peers.
+//
+// WHAT THIS SURFACE IS. A read-only operator view over node-local relay state,
+// resolved against committed Params. It is not an admission surface: nothing
+// here submits anything and nothing here changes state.
+//
+// WHY IT IS GATED. The FIPS ACL is opened for the joiner BEFORE the ceremony --
+// the approval authorises the ceremony and every participant must reach every
+// other one -- so between the ACL step and the committed fact the joiner is a
+// stranger who can reach this listener. Ungated, that stranger could enumerate
+// every OTHER pending request (roster pubkeys and FIPS npubs) and each
+// validator's per-approver vote. The gate is the mesh peer list: loopback (a
+// single-host node) plus the addresses named in -mesh-peers, which is exactly
+// the set that is already a validator. The joiner is refused until it has been
+// admitted; after that, this is a validator's own view of its own set.
+//
+// WHY NOT AN ENVELOPE. meshenvelope.go is the stronger check -- it names a
+// validator, not a host -- but no client can produce one until Item 6's CLI
+// exists, and the runbook's operator step is a plain curl. On a read-only route
+// whose payload is not secret from the validator set, the transport check is
+// the right cost; the fact's own validation remains the only admission.
+func joinsHandler(view *relayObserverView, params func() Params, peers []string) http.HandlerFunc {
+	allowed := map[string]bool{"loopback": true}
+	for _, peer := range peers {
+		if host, _, err := net.SplitHostPort(peer); err == nil {
+			allowed[peerHostKey(host)] = true
+		}
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+			return
+		}
+		if !allowed[peerHostKey(remoteHost(r))] {
+			log.Printf("refuse /joins from %s: not a mesh peer", r.RemoteAddr)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "joins_not_a_peer: the pending list is served to loopback and the mesh peers only",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, view.pending(params()))
+	}
+}
+
+// remoteHost is the client's address without its ephemeral port.
+func remoteHost(r *http.Request) string {
+	if host, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+		return host
+	}
+	return r.RemoteAddr
+}
+
+// peerHostKey normalises a host for the peer comparison: every loopback
+// spelling collapses to one key, and the rest is lower-cased and unbracketed.
+func peerHostKey(host string) string {
+	h := strings.ToLower(strings.Trim(host, "[]"))
+	switch h {
+	case "127.0.0.1", "::1", "localhost":
+		return "loopback"
+	}
+	return h
 }
 
 // coordinatorPost builds the releaseCoordinator's egress: the four validators'

@@ -78,20 +78,29 @@ type ObserverConfig struct {
 	ProbeKinds []int
 	// StoreKinds are kinds subscribed and RETAINED but NEVER submitted: the
 	// third category beside the submitted kinds and the liveness probes. The
-	// observer keeps their payloads (StoredEvents) so the node has a view of
-	// them, and no code path hands one to the submitter -- a store kind is not
-	// an auction fact and must not become a chain transaction. nil defaults to
-	// JoinKinds: the join request (1455) and its approval (1456) are relay
-	// events under the off-chain model (spec §1 ITEM 5), and the production
-	// observer is built with URL/Submitter/Cursor/Logger only (relayingest.go),
-	// so a default is the only thing that can subscribe them. A kind that is
-	// also in Kinds is not a store kind.
+	// observer keeps their payloads (StoredEvents/StoredJoins) so the node has
+	// a view of them, and no code path hands one to the submitter -- a store
+	// kind is not an auction fact and must not become a chain transaction. nil
+	// defaults to JoinKinds: the join request (1455) and its approval (1456) are
+	// relay events under the off-chain model (spec §1 ITEM 5), and the
+	// production observer is built with URL/Submitter/Cursor/Logger only
+	// (relayingest.go), so a default is the only thing that can subscribe them.
+	// A kind that is also in Kinds is not a store kind.
 	//
-	// Unlike a probe, a store kind is RETAINED with its payload, and (also
-	// unlike a probe) it IS signature-verified: the node acts on what it
-	// retains, so unverifiable bytes are dropped rather than stored. It never
-	// enters seenIDs and never advances the durable cursor, exactly like a
-	// probe: nothing about it is settled by the chain.
+	// THEIR OWN ANCHOR, NOT THE AUCTION CURSOR. A store kind is retained with
+	// its payload and IS signature-verified (the node acts on what it retains).
+	// It never enters seenIDs and never advances the durable cursor. It is also
+	// NOT subscribed from that cursor: the cursor advances on unrelated
+	// create/bid traffic, so asking from it would skip a request retained
+	// before that traffic committed -- the request would be lost on restart and
+	// its later approvals would become orphans. The store kinds are subscribed
+	// from the STORE'S OWN RETENTION WINDOW (storeTTL below): at any instant the
+	// store can only hold join events created within storeTTL, so a window of
+	// storeTTL covers every retained request by construction and cannot be
+	// advanced past one. Retention itself is bounded by storeTTL and
+	// storeMaxEvents. The store is in memory, so the relay is the durable copy
+	// for that window: the restart re-reads it, and an event the relay has
+	// already pruned outside the window is outside the retention policy too.
 	StoreKinds []int
 	// IdleTimeout is how long a session may receive no frame at all before it
 	// is torn down and resubscribed.  It is what turns the half-open socket
@@ -149,9 +158,11 @@ type Observer struct {
 	subscribed bool
 
 	// stored holds the payloads of the store kinds (StoreKinds): retained,
-	// verified, and never submitted. It is this node's own view of the join
-	// layer, and the pending list (PendingJoins) is built from it.
-	stored map[string]Event
+	// verified and parsed once, and never submitted. It is this node's own view
+	// of the join layer, and the pending list (PendingJoins) is built from it.
+	// It is in-memory by design; a restart re-reads the STORE'S OWN retention
+	// window from the relay (storeTTL), never the auction cursor.
+	stored map[string]StoredJoin
 
 	// queue holds events whose submit failed transiently, in arrival order; the
 	// retry worker drains it with exponential backoff.  workerOnce keeps exactly
@@ -186,6 +197,17 @@ func NewObserver(config ObserverConfig) (*Observer, error) {
 	if config.StoreKinds == nil {
 		config.StoreKinds = append([]int(nil), JoinKinds...)
 	}
+	// A kind in BOTH lists is silently never retained: handle() asks probeKind
+	// first, so the event returns as a liveness frame and the store never sees
+	// it. That is a configuration defect with no visible symptom, so it is
+	// refused by name at construction.
+	for _, probe := range config.ProbeKinds {
+		for _, stored := range config.StoreKinds {
+			if probe == stored {
+				return nil, fmt.Errorf("%w: kind %d is in both ProbeKinds and StoreKinds; handle() would treat it as a probe and never retain it", ErrObserverKindOverlap, probe)
+			}
+		}
+	}
 	if config.IdleTimeout == 0 {
 		config.IdleTimeout = defaultIdleTimeout
 	}
@@ -198,7 +220,7 @@ func NewObserver(config ObserverConfig) (*Observer, error) {
 	if config.Logger == nil {
 		config.Logger = log.Default()
 	}
-	observer := &Observer{config: config, seenIDs: map[string]struct{}{}, stored: map[string]Event{}, queue: newRetryQueue(), connect: connectAndSubscribe}
+	observer := &Observer{config: config, seenIDs: map[string]struct{}{}, stored: map[string]StoredJoin{}, queue: newRetryQueue(), connect: connectAndSubscribe}
 	if config.Since != nil {
 		observer.lastSeen = *config.Since
 	}
@@ -212,6 +234,34 @@ func NewObserver(config ObserverConfig) (*Observer, error) {
 const (
 	retryBackoff    = 250 * time.Millisecond
 	retryBackoffMax = 5 * time.Second
+)
+
+// ErrObserverKindOverlap: a kind is named in both ProbeKinds and StoreKinds.
+// handle() asks probeKind first, so the event would be counted as a liveness
+// frame and never retained -- a silent hole in the operator's pending view.
+var ErrObserverKindOverlap = errors.New("observer_kind_overlap")
+
+const (
+	// storeTTL bounds how long a stored (join-layer) event is retained, and is
+	// ALSO the store subscription's anchor: at any instant the store can only
+	// hold events created within storeTTL, so asking the relay for the same
+	// window covers every retained request.
+	//
+	// 24 h because a join round is an operator ceremony -- the approval, then
+	// an ACL loop over every validator, then the DKG -- measured in minutes to
+	// a few hours. A day covers an overnight window with margin; a request
+	// older than that is not actionable (the fact is anchored to the parent
+	// block, so an admission that waited a day needs a fresh request anyway).
+	// The cost it bounds is real: every retained event is permanent heap on
+	// every validator, and requests are public by design.
+	storeTTL = 24 * time.Hour
+	// storeMaxEvents bounds how many stored events one relay observer holds.
+	// 256 covers a handful of concurrent joiners times the roster: 8 requests
+	// with 32 approvals each, or 32 requests with 8. It also bounds the work a
+	// GET can cause: with the parsed cache in retain, a view over 256 records
+	// does no signature verification at all. The oldest by (created_at, id) is
+	// evicted first, deterministically.
+	storeMaxEvents = 256
 )
 
 // defaultIdleTimeout is how long a subscription may receive no frame at all
@@ -234,6 +284,24 @@ func probeWindow(idle time.Duration) time.Duration {
 		idle = defaultIdleTimeout
 	}
 	return idle + probeSlack
+}
+
+// storeWindowStart is the instant the store kinds' subscription asks from: the
+// store's OWN retention horizon. It is a pure function of the clock and
+// storeTTL, not of any event the observer has seen, which is what makes it
+// impossible for unrelated auction traffic to advance it past a retained
+// request (the defect the audit found in the shared cursor).
+func storeWindowStart(now time.Time) time.Time { return now.Add(-storeTTL) }
+
+// kindIn reports whether kind is in kinds. It is a local helper rather than a
+// map because the lists are at most a handful of entries.
+func kindIn(kinds []int, kind int) bool {
+	for _, k := range kinds {
+		if k == kind {
+			return true
+		}
+	}
+	return false
 }
 
 // maxAppRetries bounds how many times an application rejection is submitted
@@ -482,23 +550,21 @@ func (observer *Observer) session(ctx context.Context) error {
 	stores := append([]int(nil), observer.config.StoreKinds...)
 	observer.mu.Unlock()
 
-	// Probe kinds ride alongside the real ones so a subscription carrying no
-	// auction traffic still carries the validators' state commitments.  A kind
-	// named in both lists gets one filter.
+	// Three categories, three anchors. A kind named in more than one list gets
+	// ONE filter and the precedence handle() uses: Kinds, then ProbeKinds,
+	// then StoreKinds (ProbeKinds and StoreKinds may not overlap at all --
+	// NewObserver refuses that by name).
 	//
-	// Store kinds (the join layer) are CURSOR-anchored, like the real kinds and
-	// unlike a probe: a join request published while this observer was down must
-	// be re-read by the reconnect replay, because the pending list is built from
-	// what it retained. They are re-read on every resubscribe until the cursor
-	// moves past them, which is free -- there are a handful of them, and the
-	// observer de-duplicates by id.
-	real := map[int]bool{}
-	for _, kind := range kinds {
-		real[kind] = true
-	}
-	for _, kind := range stores {
-		real[kind] = true
-	}
+	//   - a submitted kind resumes from the durable cursor;
+	//   - a probe asks a recent window: a cursor can lag days, and replaying
+	//     every state commitment since then would flood the session;
+	//   - a store kind (the join layer) asks the STORE'S OWN retention window.
+	//     It must NOT use the auction cursor: that cursor advances on unrelated
+	//     create/bid traffic, so a request retained before that traffic
+	//     committed would fall outside the restart's window, be lost, and leave
+	//     its later approvals as orphans. storeTTL is the store's own bound, so
+	//     the window covers every request it could still hold and cannot be
+	//     advanced past one by anything but time.
 	subscribed := map[int]bool{}
 	filters := make([]nostr.Filter, 0, len(kinds)+len(probes)+len(stores))
 	for _, kind := range append(append(append([]int(nil), kinds...), probes...), stores...) {
@@ -507,14 +573,15 @@ func (observer *Observer) session(ctx context.Context) error {
 		}
 		subscribed[kind] = true
 		filter := nostr.Filter{Kinds: []int{kind}}
-		if real[kind] {
+		switch {
+		case kindIn(kinds, kind):
 			if !since.IsZero() {
 				// One second of slack so an event created in the same second as
 				// the last one seen is not skipped by the boundary.
 				stamp := nostr.Timestamp(since.Unix() - 1)
 				filter.Since = &stamp
 			}
-		} else {
+		case observer.probeKind(kind):
 			// A probe is anchored near now, never at the durable cursor: the
 			// cursor can sit hours or days behind while no auction traffic
 			// arrives, and replaying every state commitment since then would
@@ -522,6 +589,9 @@ func (observer *Observer) session(ctx context.Context) error {
 			// A window a little wider than the idle deadline still proves the
 			// socket is moving bytes, and bounds the replay to that window.
 			stamp := nostr.Timestamp(time.Now().Add(-probeWindow(observer.config.IdleTimeout)).Unix())
+			filter.Since = &stamp
+		case observer.storeKind(kind):
+			stamp := nostr.Timestamp(storeWindowStart(time.Now()).Unix())
 			filter.Since = &stamp
 		}
 		filters = append(filters, filter)
@@ -592,15 +662,12 @@ func (observer *Observer) handle(ctx context.Context, event *nostr.Event) {
 		return
 	}
 	if observer.storeKind(signed.Kind) {
-		// A store kind: subscribed and RETAINED, never submitted. It is
-		// VERIFIED first, unlike a probe, because the node acts on what it
-		// keeps -- an unverifiable payload is dropped rather than stored. It
-		// never enters the id de-dupe set and never advances the cursor: the
-		// chain settles nothing about it.
-		if err := signed.Verify(); err != nil {
-			observer.config.Logger.Printf("relay observer: dropping unverifiable store event %s: %v", event.ID, err)
-			return
-		}
+		// A store kind: subscribed and RETAINED, never submitted. retain()
+		// verifies it and, for a join kind, PARSES it once -- the parse is the
+		// verification, and holding its result is what lets a GET do no
+		// cryptography. An unverifiable payload is dropped rather than stored.
+		// It never enters the id de-dupe set and never advances the cursor:
+		// the chain settles nothing about it.
 		observer.retain(signed)
 		return
 	}
@@ -690,34 +757,135 @@ func (observer *Observer) storeKind(kind int) bool {
 	return false
 }
 
-// retain keeps one verified store-kind event.  De-duplicated by id, so a
-// reconnect's replay (which re-reads from the cursor, because a store kind never
-// advances it) does not accumulate copies.  It is deliberately NOT recorded as
-// seen or settled: the submit path's bookkeeping is not this path's.
-func (observer *Observer) retain(event Event) {
-	observer.mu.Lock()
-	if _, duplicate := observer.stored[event.ID]; !duplicate {
-		observer.stored[event.ID] = event
-	}
-	observer.mu.Unlock()
+// StoredJoin is one retained store-kind event: the wire event, with the parsed
+// record for a join kind. The parse happens ONCE, here in retain(), on the same
+// bytes just verified, so the operator view is built without re-verifying every
+// retained signature on every GET.
+type StoredJoin struct {
+	Event    Event
+	Request  *JoinRequest
+	Approval *JoinApproval
 }
 
-// StoredEvents returns the retained store-kind events in a deterministic order
-// (created_at, then id), so a caller building an operator view from them cannot
-// inherit the map's iteration order.
-func (observer *Observer) StoredEvents() []Event {
+// retain keeps one verified store-kind event. De-duplicated by id, so a
+// reconnect's replay (which re-reads the store's own window, because a store
+// kind never advances the auction cursor) does not accumulate copies. It is
+// deliberately NOT recorded as seen or settled: the submit path's bookkeeping
+// is not this path's.
+//
+// The join kinds are parsed BEFORE they are stored. That parse is the
+// verification (ParseJoinRequest/ParseJoinApproval check the Schnorr signature
+// and the content bound), so an unverifiable or oversize event never reaches
+// the store, and the verified result is what PendingJoinsStored reads. A caller
+// cannot assert "this was verified": there is no such parameter.
+func (observer *Observer) retain(event Event) {
+	item := StoredJoin{Event: event}
+	switch event.Kind {
+	case KindJoinRequest:
+		request, err := ParseJoinRequest(&event)
+		if err != nil {
+			observer.config.Logger.Printf("relay observer: dropping join request %s: %v", event.ID, err)
+			return
+		}
+		item.Request = request
+	case KindJoinApprove:
+		approval, err := ParseJoinApproval(&event)
+		if err != nil {
+			observer.config.Logger.Printf("relay observer: dropping join approval %s: %v", event.ID, err)
+			return
+		}
+		item.Approval = approval
+	default:
+		// A store kind that is not part of the join layer: retained raw, but
+		// still only if its signature verifies, because the node acts on what
+		// it keeps.
+		if err := event.Verify(); err != nil {
+			observer.config.Logger.Printf("relay observer: dropping unverifiable store event %s: %v", event.ID, err)
+			return
+		}
+	}
+	observer.store(item)
+}
+
+// store inserts one retained event and prunes the store to its bounds.
+func (observer *Observer) store(item StoredJoin) {
+	now := time.Now()
 	observer.mu.Lock()
-	out := make([]Event, 0, len(observer.stored))
-	for _, event := range observer.stored {
-		out = append(out, event)
+	defer observer.mu.Unlock()
+	if _, duplicate := observer.stored[item.Event.ID]; duplicate {
+		return
+	}
+	observer.stored[item.Event.ID] = item
+	observer.pruneLocked(now)
+}
+
+// pruneLocked enforces storeTTL and storeMaxEvents.
+//
+// The TTL is measured on the event's OWN created_at: that is the clock the
+// subscription window uses, so "still retained" and "inside the window a
+// restart asks for" stay the same predicate. An event dated in the future is
+// not TTL-pruned (a signer chooses created_at); the cap is what bounds those.
+//
+// The cap evicts the oldest by (created_at, id). Deterministic deletion matters
+// even here: the set an operator sees must not depend on map iteration order
+// (LESSONS §2).
+func (observer *Observer) pruneLocked(now time.Time) {
+	cutoff := storeWindowStart(now).Unix()
+	for id, item := range observer.stored {
+		if item.Event.CreatedAt < cutoff {
+			delete(observer.stored, id)
+		}
+	}
+	if len(observer.stored) <= storeMaxEvents {
+		return
+	}
+	ids := make([]string, 0, len(observer.stored))
+	for id := range observer.stored {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := observer.stored[ids[i]].Event, observer.stored[ids[j]].Event
+		if a.CreatedAt != b.CreatedAt {
+			return a.CreatedAt < b.CreatedAt
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids[:len(ids)-storeMaxEvents] {
+		delete(observer.stored, id)
+	}
+}
+
+// StoredJoins returns the retained store-kind events and their parsed records
+// in a deterministic order (created_at, then id), so a caller building an
+// operator view from them cannot inherit the map's iteration order.
+func (observer *Observer) StoredJoins() []StoredJoin {
+	now := time.Now()
+	observer.mu.Lock()
+	// Prune on read as well as on write: a node that stops receiving join
+	// traffic must not keep an expired request until the next arrival.
+	observer.pruneLocked(now)
+	out := make([]StoredJoin, 0, len(observer.stored))
+	for _, item := range observer.stored {
+		out = append(out, item)
 	}
 	observer.mu.Unlock()
 	sort.Slice(out, func(i, j int) bool {
-		if out[i].CreatedAt != out[j].CreatedAt {
-			return out[i].CreatedAt < out[j].CreatedAt
+		if out[i].Event.CreatedAt != out[j].Event.CreatedAt {
+			return out[i].Event.CreatedAt < out[j].Event.CreatedAt
 		}
-		return out[i].ID < out[j].ID
+		return out[i].Event.ID < out[j].Event.ID
 	})
+	return out
+}
+
+// StoredEvents is StoredJoins reduced to the wire events. It is kept for
+// callers (and tests) that want the payloads without the parse.
+func (observer *Observer) StoredEvents() []Event {
+	stored := observer.StoredJoins()
+	out := make([]Event, 0, len(stored))
+	for _, item := range stored {
+		out = append(out, item.Event)
+	}
 	return out
 }
 

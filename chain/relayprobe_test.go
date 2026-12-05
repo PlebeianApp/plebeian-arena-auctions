@@ -168,8 +168,9 @@ func TestObserverIdleResubscribesAndReplays(t *testing.T) {
 	// The real kinds resume from the cursor, not from zero.  The probe is
 	// anchored near now instead: a cursor can lag days, and replaying every
 	// state commitment since then would flood the session it exists to keep.
-	// The store kinds resume from the cursor too: a join request published
-	// while the observer was down must be re-read.
+	// The store kinds ask the STORE'S OWN retention window -- never the auction
+	// cursor, which advances on unrelated traffic and would skip a request
+	// retained before that traffic committed.
 	for _, f := range allFilters[1] {
 		if f.Since == nil {
 			t.Fatalf("resumed filter %+v has no since", f)
@@ -177,6 +178,16 @@ func TestObserverIdleResubscribesAndReplays(t *testing.T) {
 		if f.Kinds[0] == KindStateCommit {
 			if int64(*f.Since) == resumeAt-1 {
 				t.Fatalf("probe filter asked from the cursor %d; want a recent window", resumeAt-1)
+			}
+			continue
+		}
+		if kindIn(JoinKinds, f.Kinds[0]) {
+			if int64(*f.Since) == resumeAt-1 {
+				t.Fatalf("store kind %d is anchored to the auction cursor %d; want the store window", f.Kinds[0], resumeAt-1)
+			}
+			got, want := int64(*f.Since), storeWindowStart(time.Now()).Unix()
+			if got < want-5 || got > want+5 {
+				t.Fatalf("store kind %d asked from %d, want the store window %d", f.Kinds[0], got, want)
 			}
 			continue
 		}

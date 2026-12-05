@@ -381,8 +381,9 @@ func TestItem5PendingViewAggregatesEveryObserverDeterministically(t *testing.T) 
 }
 
 // TestItem5ObserverSubscribesTheStoreKinds pins the subscription: the join
-// kinds ride the CURSOR window (a request published while the observer was
-// down must be re-read), never the recent liveness window.
+// kinds ride the STORE's OWN retention window (a request retained before
+// unrelated auction traffic committed must be re-read on restart), never the
+// auction cursor and never the recent liveness window.
 func TestItem5ObserverSubscribesTheStoreKinds(t *testing.T) {
 	submitter := NewMemorySubmitter()
 	const resumeAt = 1_800_000_500
@@ -420,6 +421,13 @@ func TestItem5ObserverSubscribesTheStoreKinds(t *testing.T) {
 	for _, f := range filters {
 		byKind[f.Kinds[0]] = f
 	}
+	now := time.Now().Unix()
+	// The store kinds must NOT be anchored to the auction cursor: it advances
+	// on unrelated create/bid traffic, so a request retained before that
+	// traffic committed would fall outside a restart's window and be lost.
+	// They ask the STORE'S OWN retention window instead -- a function of the
+	// clock and storeTTL, never of what the auction cursor has seen.
+	low, high := storeWindowStart(time.Unix(now-2, 0)).Unix(), storeWindowStart(time.Unix(now+2, 0)).Unix()
 	for _, kind := range JoinKinds {
 		f, ok := byKind[kind]
 		if !ok {
@@ -428,8 +436,12 @@ func TestItem5ObserverSubscribesTheStoreKinds(t *testing.T) {
 		if f.Since == nil {
 			t.Fatalf("store kind %d has no since window", kind)
 		}
-		if int64(*f.Since) != resumeAt-1 {
-			t.Fatalf("store kind %d asked from %d, want the cursor %d", kind, int64(*f.Since), resumeAt-1)
+		got := int64(*f.Since)
+		if got == resumeAt-1 {
+			t.Fatalf("store kind %d is anchored to the shared auction cursor %d: a retained request would be lost", kind, resumeAt-1)
+		}
+		if got < low || got > high {
+			t.Fatalf("store kind %d asked from %d, want the store window in [%d,%d]", kind, got, low, high)
 		}
 	}
 }
@@ -437,9 +449,10 @@ func TestItem5ObserverSubscribesTheStoreKinds(t *testing.T) {
 // TestItem5PendingListIsTheObserversViewPlusCommittedFacts: the pending list is
 // the observer's retained relay events resolved against committed Params. The
 // cache is the observer's own store (an explicit request cache) -- chosen
-// because it is rebuilt losslessly from the cursor and costs the admin path no
-// second network dependency; a relay re-read is the alternative and is named in
-// the report.
+// because a relay re-read would add a second network dependency to the admin
+// path. A restart rebuilds it from the STORE'S OWN retention window, not from
+// the auction cursor (which advances on unrelated create/bid traffic and would
+// skip a request retained before that traffic committed).
 func TestItem5PendingListIsTheObserversViewPlusCommittedFacts(t *testing.T) {
 	j := newJoinFixture(t)
 	seen := []Event{j.request.Event}
