@@ -63,7 +63,7 @@ func TestDueOutcomeSignsWithZeroHTTPToApiSettle(t *testing.T) {
 	}
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: groupSign(t, sigAllMessage(bid.Proofs, outs))}}
 	state := newSignerState()
-	settlementTick(a, pub, signer, validators, myKey, state)
+	settlementTick(a, pub, signer, myKey, state)
 
 	if signer.calls != 1 {
 		t.Fatalf("signer calls = %d, want 1", signer.calls)
@@ -144,12 +144,12 @@ func TestARefusedOutcomeIsBackedOff(t *testing.T) {
 	state := newSignerState()
 	fail := &fakeCommitteeSigner{code: 409, res: releaseResult{Error: "refused"}}
 
-	settlementTick(a, pub, fail, validators, myKey, state)
+	settlementTick(a, pub, fail, myKey, state)
 	if fail.calls != 1 {
 		t.Fatalf("signer calls = %d, want 1", fail.calls)
 	}
 	// A second tick inside the backoff window must not reach the round again.
-	settlementTick(a, pub, fail, validators, myKey, state)
+	settlementTick(a, pub, fail, myKey, state)
 	if fail.calls != 1 {
 		t.Fatalf("a backed-off move was retried immediately: calls = %d", fail.calls)
 	}
@@ -178,7 +178,7 @@ func TestAggregateForAnotherDigestIsNotPublished(t *testing.T) {
 
 	// A valid group signature, but over a different message.
 	bad := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: groupSign(t, "another message entirely")}}
-	settlementTick(a, pub, bad, validators, myKey, state)
+	settlementTick(a, pub, bad, myKey, state)
 
 	if got := len(eventsOfKind(rec, KindCommitteeSignature)); got != 0 {
 		t.Fatalf("an aggregate over another digest published %d events, want 0", got)
@@ -210,7 +210,7 @@ func TestRestartMidRoundDoesNotRepublishAggregate(t *testing.T) {
 	}
 
 	fail := &fakeCommitteeSigner{code: 500, res: releaseResult{Error: "mesh down"}}
-	settlementTick(a, pub, fail, validators, myKey, state)
+	settlementTick(a, pub, fail, myKey, state)
 	if got := len(eventsOfKind(rec, KindCommitteeSignature)); got != 0 {
 		t.Fatalf("a failed round published %d events, want 0", got)
 	}
@@ -222,11 +222,11 @@ func TestRestartMidRoundDoesNotRepublishAggregate(t *testing.T) {
 	// A restart is a NEW process: the in-memory signed/backoff maps are gone, so the
 	// pass runs the round again even though the previous one failed (and was backed off).
 	restarted := newSignerState()
-	settlementTick(a, pub, ok, validators, myKey, restarted)
+	settlementTick(a, pub, ok, myKey, restarted)
 	if got := len(eventsOfKind(rec, KindCommitteeSignature)); got != 1 {
 		t.Fatalf("after restart published %d events, want 1", got)
 	}
-	settlementTick(a, pub, ok, validators, myKey, restarted)
+	settlementTick(a, pub, ok, myKey, restarted)
 	if got := len(eventsOfKind(rec, KindCommitteeSignature)); got != 1 {
 		t.Fatalf("a second tick republished: %d events, want 1", got)
 	}

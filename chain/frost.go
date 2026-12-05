@@ -335,36 +335,70 @@ func scanCohortShares(dir, groupKey string, roster []ValidatorKey, myPub string)
 	// is committed Params, which is the identity root the mesh cannot forge.
 	idx, inRoster := validatorIndexIn(roster, myPub)
 
-	var seen []string
+	// reasons collects every candidate this scan REJECTED, and why. A file that
+	// does not match is a reason to KEEP LOOKING, never a reason to stop: one
+	// unreadable sibling must not hide a good share in a later directory.
+	var reasons []string
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
 		}
 		path := filepath.Join(dir, e.Name(), "frost_key.json")
+		// Lstat, never ReadFile-and-hope: os.ReadFile FOLLOWS a file symlink, so
+		// a symlinked frost_key.json would read a key record from OUTSIDE the
+		// tree. A symlinked DIRECTORY is already skipped above (a symlink is not
+		// e.IsDir(), and `..` cannot come out of os.ReadDir). A regular file is
+		// the only thing this loader accepts.
+		fi, lerr := os.Lstat(path)
+		if lerr != nil {
+			continue // a cohort directory with no key yet is not an error
+		}
+		if !fi.Mode().IsRegular() {
+			reasons = append(reasons, fmt.Sprintf("%s is not a regular file (mode %s), so it was not read", path, fi.Mode()))
+			continue
+		}
 		kb, err := os.ReadFile(path)
 		if err != nil {
-			continue // a cohort directory with no key yet is not an error
+			continue // unreadable is not a match either; keep looking
 		}
 		var fk frostKeyFile
 		if err := json.Unmarshal(kb, &fk); err != nil {
-			return frostKeyFile{}, "", true, fmt.Errorf("%s is not valid JSON: %w", path, err)
+			// COLLECT AND CONTINUE. os.ReadDir returns entries SORTED, so
+			// returning here made a corrupt EARLIER-sorting cohort directory
+			// abort the whole scan and hide a good share in a later one -- and
+			// with no matching legacy file the node then log.Fatalf'd at startup
+			// and answered 500 on /frost/*, the exact symptom the
+			// cohort-primary ordering exists to remove. A half-written
+			// frost_key.json from an interrupted `arena dkg` is the field case.
+			reasons = append(reasons, fmt.Sprintf("%s is not valid JSON: %v", path, err))
+			continue
 		}
 		if groupKeyX(fk.GroupKey) != groupKeyX(groupKey) {
-			seen = append(seen, fmt.Sprintf("%s (group %s)", e.Name(), shortHex(fk.GroupKey)))
+			reasons = append(reasons, fmt.Sprintf("%s (group %s)", e.Name(), shortHex(fk.GroupKey)))
 			continue
 		}
 		if !inRoster {
 			return frostKeyFile{}, "", true, fmt.Errorf("cohort %q is the chain's cohort, but this node's identity %s is not in the committed roster — it cannot sign for a set it is not a member of", e.Name(), shortHex(myPub))
 		}
+		// The file's OWN participant, when it declares one, must agree with the
+		// roster. `arena dkg` writes no participant field -- the index is a
+		// property of the roster -- so 0 means "not declared". A file that names
+		// a DIFFERENT participant is a share for another node, and this refuses
+		// it by name instead of stamping the roster index over it, exactly as
+		// the legacy path does. The roster stays the authority for where the
+		// share is EXPECTED; the file is checked against it, never rewritten.
+		if fk.Participant != 0 && fk.Participant != idx {
+			return frostKeyFile{}, "", true, fmt.Errorf("%s belongs to another validator (it declares participant %d, this node is %d in the cohort roster)", path, fk.Participant, idx)
+		}
 		fk.Participant = idx
 		return fk, path, true, nil
 	}
 
-	if len(seen) == 0 {
+	if len(reasons) == 0 {
 		return frostKeyFile{}, "", true, fmt.Errorf("no cohort under %s holds a FROST key", dir)
 	}
-	return frostKeyFile{}, "", true, fmt.Errorf("no cohort key matches the chain's group key %s; the cohorts present are: %s",
-		shortHex(groupKey), strings.Join(seen, ", "))
+	return frostKeyFile{}, "", true, fmt.Errorf("no cohort key matches the chain's group key %s; the cohorts under %s were rejected: %s",
+		shortHex(groupKey), dir, strings.Join(reasons, "; "))
 }
 
 // frostDKG runs the three-round key ceremony for four participants. Each

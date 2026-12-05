@@ -307,12 +307,16 @@ func twoValidators(t *testing.T) (k0, k1 string, vs []ValidatorKey) {
 	return k0, k1, []ValidatorKey{{Pubkey: k1}, {Pubkey: k0}}
 }
 
-// commitRoster puts a chain-level roster INTO the committed snapshot, exactly as
-// `arena init` writes it into the genesis app_state. The settlement pass resolves
-// the election from committed state: a cohort with no member list is refused by
-// name and never back-filled from a Params captured at startup (review FIX C --
-// a cohort with no members is a broken state, not a legacy chain), so a test that
-// wants a chain-level roster has to commit one.
+// commitRoster puts a chain-level roster INTO the committed snapshot's Params.
+//
+// It is deliberately NOT a reproduction of `arena init`: that command also writes
+// an explicit `Cohorts: [cohort-1{...}]` entry (node.go, cmdInit), and this helper
+// sets Params.Validators and nothing else. It does what these tests need and no
+// more -- the settlement pass resolves the election from committed state, a
+// cohort with no member list is refused by name and never back-filled from a
+// Params captured at startup (review FIX C: a cohort with no members is a broken
+// state, not a legacy chain), so a test that wants a chain-level roster has to
+// commit one.
 func commitRoster(t *testing.T, a *App, vs []ValidatorKey) {
 	t.Helper()
 	a.st.Params.Validators = vs
@@ -331,14 +335,14 @@ func twoValidatorsCommitted(t *testing.T, a *App) (k0, k1 string, vs []Validator
 func TestTheFirstRankExecutesAtOnceAndABackupFailsOver(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, k1, vs := twoValidatorsCommitted(t, a)
+	k0, k1, _ := twoValidatorsCommitted(t, a)
 	bid := a.st.Bids[ev1.ID]
 	key := ev1.ID + "|refund"
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, bid)}}
 
 	ex0 := &recordingExecutor{}
 	first := passFor(ex0, nil)
-	settlementTick(a, pub, signer, vs, k0, first)
+	settlementTick(a, pub, signer, k0, first)
 	if len(ex0.calls) != 1 || ex0.calls[0] != key {
 		t.Fatalf("rank 0 must execute on its first tick, calls = %v", ex0.calls)
 	}
@@ -346,7 +350,7 @@ func TestTheFirstRankExecutesAtOnceAndABackupFailsOver(t *testing.T) {
 		t.Fatal("rank 0 must record the move done")
 	}
 	// Done is done: a later tick does not sign or execute again.
-	settlementTick(a, pub, signer, vs, k0, first)
+	settlementTick(a, pub, signer, k0, first)
 	if signer.calls != 1 || len(ex0.calls) != 1 {
 		t.Fatalf("a done move was repeated: signer %d, exec %v", signer.calls, ex0.calls)
 	}
@@ -354,13 +358,13 @@ func TestTheFirstRankExecutesAtOnceAndABackupFailsOver(t *testing.T) {
 	// Rank 1 with rank 0 dead (escrow still unspent).
 	ex1 := &recordingExecutor{}
 	second := passFor(ex1, nil)
-	settlementTick(a, pub, signer, vs, k1, second)
+	settlementTick(a, pub, signer, k1, second)
 	if len(ex1.calls) != 0 || ex1.checks != 0 {
 		t.Fatal("rank 1 must wait before failing over")
 	}
 	second.now = func() int64 { return tNow + 2 + settlementFailoverSec }
-	settlementTick(a, pub, signer, vs, k1, second) // checks the mint: unspent
-	settlementTick(a, pub, signer, vs, k1, second) // signs and executes
+	settlementTick(a, pub, signer, k1, second) // checks the mint: unspent
+	settlementTick(a, pub, signer, k1, second) // signs and executes
 	if ex1.checks != 1 || len(ex1.calls) != 1 {
 		t.Fatalf("rank 1 must fail over after %ds: checks %d, calls %v", settlementFailoverSec, ex1.checks, ex1.calls)
 	}
@@ -371,14 +375,14 @@ func TestTheFirstRankExecutesAtOnceAndABackupFailsOver(t *testing.T) {
 func TestABackupSkipsAMoveTheMintShowsCompleted(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	_, k1, vs := twoValidatorsCommitted(t, a)
+	_, k1, _ := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{spent: true}
 	s := passFor(ex, nil)
-	settlementTick(a, pub, signer, vs, k1, s) // starts the failover clock
+	settlementTick(a, pub, signer, k1, s) // starts the failover clock
 	s.now = func() int64 { return tNow + 2 + settlementFailoverSec }
-	settlementTick(a, pub, signer, vs, k1, s)
-	settlementTick(a, pub, signer, vs, k1, s)
+	settlementTick(a, pub, signer, k1, s)
+	settlementTick(a, pub, signer, k1, s)
 	if ex.checks != 1 || signer.calls != 0 || len(ex.calls) != 0 || !s.x.isDone(ev1.ID+"|refund") {
 		t.Fatalf("a spent escrow must be done with no round and no swap: signer %d, exec %v", signer.calls, ex.calls)
 	}
@@ -389,13 +393,13 @@ func TestABackupSkipsAMoveTheMintShowsCompleted(t *testing.T) {
 func TestNoSwapStartsTooCloseToTheLocktime(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidatorsCommitted(t, a)
+	k0, _, _ := twoValidatorsCommitted(t, a)
 	bid := a.st.Bids[ev1.ID]
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, bid)}}
 	ex := &recordingExecutor{}
 	s := passFor(ex, nil)
 	s.now = func() int64 { return bid.Locktime - settlementLocktimeMarginSec }
-	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, k0, s)
 	if signer.calls != 0 || len(ex.calls) != 0 {
 		t.Fatalf("no round and no swap inside the locktime margin: signer %d, exec %v", signer.calls, ex.calls)
 	}
@@ -405,11 +409,11 @@ func TestNoSwapStartsTooCloseToTheLocktime(t *testing.T) {
 func TestAPanicInTheExecutorIsRecoveredAndBackedOff(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidatorsCommitted(t, a)
+	k0, _, _ := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{panic: true}
 	s := passFor(ex, nil)
-	settlementTick(a, pub, signer, vs, k0, s) // must not panic
+	settlementTick(a, pub, signer, k0, s) // must not panic
 	key := ev1.ID + "|refund"
 	if s.x.isDone(key) || s.x.ready(key, tNow+2) {
 		t.Fatal("a panicked move must be backed off, not done and not retried at once")
@@ -421,14 +425,14 @@ func TestAPanicInTheExecutorIsRecoveredAndBackedOff(t *testing.T) {
 func TestAFailedExecutionIsRetriedWithoutANewRound(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidatorsCommitted(t, a)
+	k0, _, _ := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{err: errors.New("mint down")}
 	s := passFor(ex, nil)
-	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, k0, s)
 	ex.err = nil
 	s.now = func() int64 { return tNow + 2 + signerRetryInSec(1) }
-	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, k0, s)
 	if signer.calls != 1 || len(ex.calls) != 2 || !s.x.isDone(ev1.ID+"|refund") {
 		t.Fatalf("retry must reuse the signature: signer %d, exec %v", signer.calls, ex.calls)
 	}
@@ -439,16 +443,16 @@ func TestAFailedExecutionIsRetriedWithoutANewRound(t *testing.T) {
 func TestTheJournalSurvivesARestart(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidatorsCommitted(t, a)
+	k0, _, _ := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	path := filepath.Join(t.TempDir(), "settlement-journal.jsonl")
 
-	settlementTick(a, pub, signer, vs, k0, passFor(&recordingExecutor{}, openSettlementJournal(path)))
+	settlementTick(a, pub, signer, k0, passFor(&recordingExecutor{}, openSettlementJournal(path)))
 	if signer.calls != 1 {
 		t.Fatalf("signer calls = %d, want 1", signer.calls)
 	}
 	restarted := passFor(&recordingExecutor{}, openSettlementJournal(path))
-	settlementTick(a, pub, signer, vs, k0, restarted)
+	settlementTick(a, pub, signer, k0, restarted)
 	if signer.calls != 1 {
 		t.Fatal("a journalled move must not be signed again after a restart")
 	}
@@ -512,14 +516,14 @@ func TestSpentIntoTheCommittedOutputsIsCompleted(t *testing.T) {
 func TestABackupReportsAForeignSpendAsUnresolved(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	_, k1, vs := twoValidatorsCommitted(t, a)
+	_, k1, _ := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{status: escrowElsewhere}
 	s := passFor(ex, nil)
-	settlementTick(a, pub, signer, vs, k1, s)
+	settlementTick(a, pub, signer, k1, s)
 	s.now = func() int64 { return tNow + 2 + settlementFailoverSec }
-	settlementTick(a, pub, signer, vs, k1, s)
-	settlementTick(a, pub, signer, vs, k1, s)
+	settlementTick(a, pub, signer, k1, s)
+	settlementTick(a, pub, signer, k1, s)
 	key := ev1.ID + "|refund"
 	if signer.calls != 0 || len(ex.calls) != 0 {
 		t.Fatalf("a foreign spend needs no round and no swap: signer %d, exec %v", signer.calls, ex.calls)
@@ -537,13 +541,13 @@ func TestABackupReportsAForeignSpendAsUnresolved(t *testing.T) {
 func TestAnUnresolvedSwapIsNotRetried(t *testing.T) {
 	a, _, _, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidatorsCommitted(t, a)
+	k0, _, _ := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{err: fmt.Errorf("%w: test", errUnresolved)}
 	s := passFor(ex, nil)
-	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, k0, s)
 	s.now = func() int64 { return tNow + 2 + signerRetryInSec(5) }
-	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, k0, s)
 	snap := s.x.snapshot()
 	if len(ex.calls) != 1 || snap["unresolved"] != int64(1) || snap["failed"] != int64(0) || snap["signed"] != int64(1) {
 		t.Fatalf("calls %v, status %v", ex.calls, snap)
@@ -555,11 +559,11 @@ func TestAnUnresolvedSwapIsNotRetried(t *testing.T) {
 func TestAMoveLeavingTheWindowUnfinishedIsCounted(t *testing.T) {
 	a, _, id, ev1 := dueRefundApp(t)
 	pub := newTestPublisher(t, a, &recordingRelay{}, StateCommitEvery, 0, func() int64 { return tNow + 2 })
-	k0, _, vs := twoValidatorsCommitted(t, a)
+	k0, _, _ := twoValidatorsCommitted(t, a)
 	signer := &fakeCommitteeSigner{code: 200, res: releaseResult{Signature: committeeSigFor(t, a, a.st.Bids[ev1.ID])}}
 	ex := &recordingExecutor{err: errors.New("mint down")}
 	s := passFor(ex, nil)
-	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, k0, s)
 	if s.x.snapshot()["failed"] != int64(1) {
 		t.Fatal("the failed attempt must be counted")
 	}
@@ -576,7 +580,7 @@ func TestAMoveLeavingTheWindowUnfinishedIsCounted(t *testing.T) {
 	a.committed = b
 	a.mu.Unlock()
 	s.now = func() int64 { return later }
-	settlementTick(a, pub, signer, vs, k0, s)
+	settlementTick(a, pub, signer, k0, s)
 	if got := s.x.snapshot()["expired"]; got != int64(1) {
 		t.Fatalf("expired = %v, want 1", got)
 	}
