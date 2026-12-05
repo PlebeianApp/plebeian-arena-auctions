@@ -234,14 +234,21 @@ type StatePulseContent struct {
 // client that reads params + height can tell they belong together: the terms
 // here are the terms committed in THAT app hash (handover §4 consistency rule).
 type ParamsContent struct {
-	Schema        string            `json:"schema"`
-	Height        int64             `json:"height"`
-	AppHash       string            `json:"app_hash"`
-	ParamsVersion string            `json:"params_version"`
-	GroupKey      string            `json:"group_key"`
-	MintURL       string            `json:"mint_url"`
-	KeysetID      string            `json:"keyset_id"`
-	Keys          map[string]string `json:"keys"`
+	Schema        string `json:"schema"`
+	Height        int64  `json:"height"`
+	AppHash       string `json:"app_hash"`
+	ParamsVersion string `json:"params_version"`
+	// PrevParamsVersion is the lineage link: the params_version of the
+	// generation this one REPLACED, and EMPTY on the first generation (there is
+	// no predecessor). Unlike the committed Params field it is deliberately NOT
+	// omitempty on the wire: a client must be able to distinguish "no
+	// predecessor" ("") from "a publisher that predates this field" (key
+	// absent), and spec Item 7 treats those two cases differently.
+	PrevParamsVersion string            `json:"prev_params_version"`
+	GroupKey          string            `json:"group_key"`
+	MintURL           string            `json:"mint_url"`
+	KeysetID          string            `json:"keyset_id"`
+	Keys              map[string]string `json:"keys"`
 	// InputFeePpk is NUT-02's input_fee_ppk for the pinned keyset, published so
 	// a relay-only client derives the same dust floor keysetDustFloor(ppk) the
 	// chain enforces when it decides whether a v4v row is paid or deferred
@@ -690,7 +697,8 @@ func BuildParamsEvent(sk *btcec.PrivateKey, p Params, height int64, appHashHex s
 	}
 	c := ParamsContent{
 		Schema: ParamsSchema, Height: height, AppHash: appHashHex, ParamsVersion: paramsVersion(p),
-		GroupKey: p.GroupKey, MintURL: p.MintURL, KeysetID: p.KeysetID, Keys: p.Keys, InputFeePpk: p.InputFeePpk,
+		PrevParamsVersion: p.PrevParamsVersion,
+		GroupKey:          p.GroupKey, MintURL: p.MintURL, KeysetID: p.KeysetID, Keys: p.Keys, InputFeePpk: p.InputFeePpk,
 		SettlementSafetySec: p.SettlementSafetySec, BidToConsensusLatencySec: p.BidToConsensusLatencySec,
 		MinIncrementBps: effectiveMinIncrementBps(p),
 		MinWindowSec:    p.MinWindowSec, MaxWindowSec: p.MaxWindowSec,

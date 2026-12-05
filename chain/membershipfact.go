@@ -650,6 +650,19 @@ func (s *State) applyMembershipFact(ev *Event, env membershipEnv) error {
 // and the top-level fields are the current set.
 func (s *State) applyMembership(c *MembershipFactContent) error {
 	anchorH := c.Height
+	// Lineage (spec Item 7): the digest of the Params this transition
+	// SUPERSEDES. It is taken BEFORE anything here mutates state -- before
+	// MaterialiseLegacyCohort appends the legacy entry and before the top-level
+	// fields move -- because that pre-transition Params is what the kind-1448
+	// event last published and therefore what a client can actually hold.
+	// Taking it after either step would name a digest that never appeared on
+	// the wire, and the app's "is the new generation linked to mine?" check
+	// could never match.
+	//
+	// The limitation is the field's own (app.go: PrevParamsVersion): the same
+	// roster writes this link and signs the event, so a hostile generation that
+	// knows the digest can forge it. It makes adoption traceable, not trusted.
+	prev := paramsVersion(s.Params)
 	if _, err := s.MaterialiseLegacyCohort(anchorH); err != nil {
 		return err
 	}
@@ -670,6 +683,9 @@ func (s *State) applyMembership(c *MembershipFactContent) error {
 		FrostPublic: c.FrostPublic,
 		CreatedH:    anchorH,
 	})
+	// The repoint. PrevParamsVersion is written in the SAME transition that
+	// moves GroupKey, and it names the state left behind -- never the new one.
+	s.Params.PrevParamsVersion = prev
 	s.Params.GroupKey = c.GroupKey
 	s.Params.FrostPublic = c.FrostPublic
 	s.Params.Threshold = c.Threshold
