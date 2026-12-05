@@ -404,7 +404,7 @@ func cmdNode(args []string) {
 	fs.Var(&relays, "relay", "relay websocket URL: ingests auction events from it and publishes verdicts and state commitments to it (repeatable)")
 	commitMax := fs.Duration("commit-max-interval", StateCommitMaxInterval, "maximum wall-clock gap between state commitments")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the mesh HTTP listener (the internal /state, /bid, /height, /due, /status and /frost endpoints) binds to; on a deployed node this is the node's FIPS address, on a single host it stays loopback")
-	meshPeers := fs.String("mesh-peers", defaultMeshPeers(), "comma-separated host:port of the four validators' mesh listeners in index order 1..4; default 127.0.0.1:<httpPort(j)>")
+	meshPeers := fs.String("mesh-peers", defaultMeshPeers(), "comma-separated mesh listeners of the validator SET: <roster pubkey>@<host:port> (addressed BY IDENTITY) or a bare <host:port> (POSITIONAL: slot i is participant i+1). Any NUMBER of entries: a cohort larger than four is addressable. Default 127.0.0.1:<httpPort(j)> for a single-host run; a member with no address is refused by name")
 	fs.Parse(args)
 	if *every < 0 || *retain < 0 {
 		log.Fatal("-snapshot-every and -retain-blocks must be >= 0")
@@ -547,7 +547,7 @@ func cmdNode(args []string) {
 			verdictPubkey = NostrPubkeyHex(vk)
 			verdictPub = startVerdictPublish(app, n, vk, i, relays, *commitMax)
 			if verdictPub != nil {
-				coordinator, err = loadCoordinator(*root, coordinatorPost(&http.Client{Timeout: 4 * time.Second}, meshPeerList), func() Params { return committedParams(app) })
+				coordinator, err = loadCoordinator(*root, func() Params { return committedParams(app) })
 				if err != nil {
 					log.Printf("%s: settlement coordinator off: %v", validatorLabel(i), err)
 				} else {
@@ -677,7 +677,7 @@ func cmdNode(args []string) {
 	// route would let a not-yet-admitted stranger enumerate every pending
 	// request and every validator's votes.
 	joinView := &relayObserverView{}
-	mux.HandleFunc("/joins", joinsHandler(joinView, func() Params { return cache.get(app).Params }, meshPeerList))
+	mux.HandleFunc("/joins", joinsHandler(joinView, func() Params { return cache.get(app).Params }, meshPeerList.addresses()))
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
@@ -1103,42 +1103,6 @@ func runCloser(app *App, rpc string, stop <-chan struct{}) {
 	}
 }
 
-// defaultMeshPeers is the loopback mesh for the four validators in index order.
-func defaultMeshPeers() string {
-	parts := make([]string, 4)
-	for j := range 4 {
-		parts[j] = fmt.Sprintf("127.0.0.1:%d", httpPort(j))
-	}
-	return strings.Join(parts, ",")
-}
-
-// parseMeshPeers parses -mesh-peers into four host:port entries.  A missing or
-// empty entry falls back to the loopback default for that index, so a single
-// host needs no flag at all and a deployed node can name only the peers it
-// differs on.
-func parseMeshPeers(raw string) ([]string, error) {
-	parts := strings.Split(strings.TrimSpace(raw), ",")
-	if len(parts) > 4 {
-		return nil, fmt.Errorf("-mesh-peers takes at most 4 host:port entries, got %d", len(parts))
-	}
-	defaults := strings.Split(defaultMeshPeers(), ",")
-	out := make([]string, 4)
-	for j := range 4 {
-		entry := ""
-		if j < len(parts) {
-			entry = strings.TrimSpace(parts[j])
-		}
-		if entry == "" {
-			entry = defaults[j]
-		}
-		if _, _, err := net.SplitHostPort(entry); err != nil {
-			return nil, fmt.Errorf("-mesh-peers[%d] %q is not host:port: %w", j+1, entry, err)
-		}
-		out[j] = entry
-	}
-	return out, nil
-}
-
 // joinsHandler serves the pending-join view, and ONLY to the mesh peers.
 //
 // WHAT THIS SURFACE IS. A read-only operator view over node-local relay state,
@@ -1200,32 +1164,6 @@ func peerHostKey(host string) string {
 		return "loopback"
 	}
 	return h
-}
-
-// coordinatorPost builds the releaseCoordinator's egress: the four validators'
-// mesh listeners, in index order.  It is the node's only outbound mesh call and
-// it reaches only the frozen /frost/commit and /frost/sign endpoints.
-func coordinatorPost(client *http.Client, peers []string) func(i int, path string, body any, out any) (int, error) {
-	return func(i int, path string, body any, out any) (int, error) {
-		if i < 0 || i >= len(peers) {
-			return 0, fmt.Errorf("mesh peer %d out of range", i+1)
-		}
-		b, err := json.Marshal(body)
-		if err != nil {
-			return 0, err
-		}
-		resp, err := client.Post("http://"+peers[i]+path, "application/json", bytes.NewReader(b)) // #nosec G107 -- operator-configured mesh peer
-		if err != nil {
-			return 0, err
-		}
-		defer resp.Body.Close()
-		if out != nil {
-			if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(out); err != nil {
-				return resp.StatusCode, err
-			}
-		}
-		return resp.StatusCode, nil
-	}
 }
 
 // committeeSigner is the one method the signing pass needs from the FROST

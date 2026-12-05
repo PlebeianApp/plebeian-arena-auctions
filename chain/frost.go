@@ -526,7 +526,6 @@ func signingPackageMessage(sp json.RawMessage) (string, error) {
 // aggregates them into one BIP-340 signature with the PUBLIC KEY PACKAGE OF
 // THE COHORT THE RELEASE IS FOR.
 type releaseCoordinator struct {
-	post func(i int, path string, body any, out any) (int, error)
 	// params returns the LIVE committed Params. It is a FUNCTION, not a value:
 	// the genesis file is never rewritten by a committed fact, so a Params
 	// captured at startup goes stale at the first repoint and the coordinator
@@ -541,13 +540,32 @@ type releaseCoordinator struct {
 	// release's COHORT, because a node's position can differ per cohort. sk
 	// signs its round messages.  Without both a peer refuses its requests
 	// (meshenvelope.go, issue A1).
-	id     int
-	sk     *btcec.PrivateKey
-	peers  []string
+	id int
+	sk *btcec.PrivateKey
+	// peers is the mesh ADDRESS TABLE, keyed by IDENTITY (meshpeers.go). It is
+	// not a positional list: a round resolves each COHORT MEMBER to its address
+	// by the member's roster pubkey, so a cohort larger than four is
+	// addressable and a cohort whose member order differs from the flag order
+	// still reaches the right machine.
+	peers  *meshPeerTable
 	client *http.Client
 }
 
-func loadCoordinator(root string, post func(int, string, any, any) (int, error), params func() Params) (*releaseCoordinator, error) {
+// peerTable is the addressing table, never nil: a coordinator with no table
+// resolves no address and refuses every member by name.
+func (rc *releaseCoordinator) peerTable() *meshPeerTable {
+	if rc.peers == nil {
+		return &meshPeerTable{}
+	}
+	return rc.peers
+}
+
+// loadCoordinator builds the settlement coordinator. It takes NO poster: the
+// round resolves every address itself, by identity, from the cohort
+// (meshpeers.go). The old injected poster was addressed by POSITION
+// (`post(i, …)`), which is the very shape this item removes, and nothing in the
+// production path used it.
+func loadCoordinator(root string, params func() Params) (*releaseCoordinator, error) {
 	// The genesis file is read ONLY to fail early on a root that carries no
 	// FROST key at all. Its Params are deliberately NOT held: the genesis file
 	// is never rewritten by a committed fact, so the key it names is stale the
@@ -569,7 +587,7 @@ func loadCoordinator(root string, post func(int, string, any, any) (int, error),
 	if params == nil {
 		return nil, errors.New("loadCoordinator: no committed-params accessor: the coordinator must never sign from genesis state")
 	}
-	return &releaseCoordinator{post: post, params: params}, nil
+	return &releaseCoordinator{params: params}, nil
 }
 
 type releaseResult struct {
@@ -616,7 +634,11 @@ func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) 
 	// refuses by name instead of signing for a set the bid does not bind. No
 	// peer trusts the field (every reader resolves the bid itself), so this is
 	// self-checking rather than a trust boundary.
-	named, err := rc.params().releaseCohort(head.Cohort)
+	// The committed Params are read ONCE per release and used for cohort
+	// resolution AND for checking the mesh address table against the chain's
+	// identities, so the two cannot disagree about which chain this is.
+	p := rc.params()
+	named, err := p.releaseCohort(head.Cohort)
 	if err != nil {
 		return empty(err)
 	}
@@ -627,6 +649,13 @@ func (rc *releaseCoordinator) release(req json.RawMessage) (int, releaseResult) 
 	if named.ID != c.ID {
 		return empty(fmt.Errorf("release names cohort %q but committed bid %s is escrowed on cohort %q: refusing to sign under a cohort the bid does not bind",
 			named.ID, shortHex(head.Bid), c.ID))
+	}
+	// The MESH ADDRESS TABLE is checked against committed Params BEFORE any peer
+	// is contacted: an entry naming an identity the chain does not hold is a
+	// typo or a stale row, and ignoring it would leave the member it was meant
+	// for unaddressed — a liveness fault with no name on it (meshpeers.go).
+	if err := rc.peerTable().validateIdentities(p); err != nil {
+		return empty(err)
 	}
 	res := releaseResult{GroupKey: c.GroupKey, Cosigners: []string{}, Refusals: []map[string]string{}}
 	exclude := map[int]bool{}
@@ -669,15 +698,6 @@ func (rc *releaseCoordinator) releaseBidCohort(bidID string) (Cohort, error) {
 	return rc.bidCohort(bidID)
 }
 
-// peerAddr names a peer for a refusal. It never indexes off the end: a short
-// peer table is itself a named address fault.
-func (rc *releaseCoordinator) peerAddr(i int) string {
-	if rc.peers == nil || i < 0 || i >= len(rc.peers) {
-		return fmt.Sprintf("peer %d (no mesh address)", i+1)
-	}
-	return rc.peers[i]
-}
-
 type frostCommit struct {
 	Validator   string          `json:"validator"`
 	Participant int             `json:"participant"`
@@ -688,6 +708,11 @@ type frostCommit struct {
 	// Pubkey is the responder's OWN identity, echoed by /frost/commit so the
 	// coordinator can refuse a mis-addressed round BY NAME (FIX E).
 	Pubkey string `json:"pubkey"`
+	// addr is the mesh address this commit came from, resolved by IDENTITY from
+	// the cohort member's roster pubkey (meshpeers.go). Round 2 posts to the
+	// SAME machine, so it is carried rather than re-resolved. Unexported: it is
+	// transport state, never part of a request or a response body.
+	addr string
 }
 
 // pickSigners returns the first `min` commitments that all carry the same release
@@ -719,23 +744,22 @@ func pickSigners(commits []frostCommit, min int) ([]frostCommit, string) {
 	return chosen, msg
 }
 
-// postSigned sends one signed round request. It wraps the injected poster so
-// every outgoing /frost/* message carries an envelope naming THIS validator
-// (meshenvelope.go, issue A1). If the coordinator has no signing identity this
-// fails closed: an unsigned round message would be refused by the peer anyway,
-// and silently falling back would hide a misconfiguration.
-func (rc *releaseCoordinator) postSigned(i int, path string, body any, out any, session string, sendID int) (int, error) {
+// postSigned sends one signed round request TO A RESOLVED ADDRESS. It wraps the
+// injected poster so every outgoing /frost/* message carries an envelope naming
+// THIS validator (meshenvelope.go, issue A1). The address is resolved by the
+// caller from the COHORT MEMBER's identity (meshpeers.go, addrFor), never from
+// a position in a list. If the coordinator has no signing identity this fails
+// closed: an unsigned round message would be refused by the peer anyway, and
+// silently falling back would hide a misconfiguration.
+func (rc *releaseCoordinator) postSigned(addr, path string, body any, out any, session string, sendID int) (int, error) {
 	if rc.sk == nil || sendID <= 0 {
 		return 0, errors.New("mesh envelope: this coordinator has no signing identity")
-	}
-	if rc.peers == nil || i < 0 || i >= len(rc.peers) {
-		return 0, fmt.Errorf("mesh envelope: no mesh address for peer %d", i+1)
 	}
 	cl := rc.client
 	if cl == nil {
 		cl = &http.Client{Timeout: 4 * time.Second}
 	}
-	return sendMeshRequest(cl, "http://"+rc.peers[i]+path, path, rc.sk, sendID, session, body, out, time.Now())
+	return sendMeshRequest(cl, "http://"+addr+path, path, rc.sk, sendID, session, body, out, time.Now())
 }
 
 // validatorNames produces the roster's display names for a set of ANY size. The
@@ -797,8 +821,9 @@ func cohortMin(c Cohort) (int, error) {
 
 // round is one commit + sign round for a COHORT. failed lists validators
 // (0-based) whose round-2 share failed, so the caller can retry without them.
-// The size, the quorum, the roster the peers are addressed by, the sender's
-// participant index and the public key package all come from c.
+// The size, the quorum, the ROSTER THE PEERS ARE ADDRESSED BY (by identity, not
+// by list position — meshpeers.go), the sender's participant index and the
+// public key package all come from c.
 func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, res *releaseResult, c Cohort) (int, []int) {
 	n := cohortMax(c)
 	thresh, err := cohortMin(c)
@@ -827,7 +852,19 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 		go func(i int) {
 			defer wg.Done()
 			cmt := frostCommit{Validator: validatorLabel(i)}
-			code, err := rc.postSigned(i, "/frost/commit", req, &cmt, "", sendID)
+			// WHERE THIS MEMBER IS, resolved BY IDENTITY (meshpeers.go): the
+			// cohort member's roster pubkey is the key, so this works for a
+			// cohort larger than four and for a cohort whose member order
+			// differs from the flag order. A member with no address is refused
+			// BY NAME here, before anything is dialled.
+			addr, aerr := rc.peerTable().addrFor(c, i)
+			if aerr != nil {
+				cmt.Error = aerr.Error()
+				commits[i] = cmt
+				return
+			}
+			cmt.addr = addr
+			code, err := rc.postSigned(addr, "/frost/commit", req, &cmt, "", sendID)
 			if err != nil {
 				// Carry the CAUSE (review FIX B). "offline" collapsed a missing
 				// mesh address, an absent signing identity and an unreachable
@@ -838,24 +875,19 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 				cmt.Error = fmt.Sprintf("http %d", code)
 			}
 			// The responder must BE the identity the cohort holds at this
-			// position (review FIX E). The peer table is chain-index ordered
-			// and the cohort is not necessarily a positional prefix of it, so a
-			// mis-address is a real, silent failure mode: name it, with the
-			// identity expected and the one that answered.
+			// position (review FIX E). With the address resolved by identity the
+			// table no longer sends this member's round to another machine, but
+			// a positional entry (or a host that moved) still can: name it, with
+			// the identity expected and the one that answered.
 			if cmt.Error == "" {
-				expected := ""
-				if i < len(c.Members) {
-					expected = c.Members[i].Pubkey
-				}
+				expected := c.Members[i].Pubkey
 				switch {
-				case expected == "":
-					cmt.Error = fmt.Sprintf("cohort %q has no member at position %d, so the peer at %s cannot be checked", c.ID, i+1, rc.peerAddr(i))
 				case cmt.Pubkey == "":
-					cmt.Error = fmt.Sprintf("mis-addressed: the peer at %s did not identify itself; cohort %q participant %d is %s", rc.peerAddr(i), c.ID, i+1, shortHex(expected))
+					cmt.Error = fmt.Sprintf("mis-addressed: the peer at %s did not identify itself; cohort %q participant %d is %s", addr, c.ID, i+1, shortHex(expected))
 				case !strings.EqualFold(cmt.Pubkey, expected):
-					cmt.Error = fmt.Sprintf("mis-addressed: the peer at %s answered as %s but cohort %q participant %d is %s", rc.peerAddr(i), shortHex(cmt.Pubkey), c.ID, i+1, shortHex(expected))
+					cmt.Error = fmt.Sprintf("mis-addressed: the peer at %s answered as %s but cohort %q participant %d is %s", addr, shortHex(cmt.Pubkey), c.ID, i+1, shortHex(expected))
 				case cmt.Participant != i+1:
-					cmt.Error = fmt.Sprintf("wrong participant: the peer at %s answered as participant %d but cohort %q position %d is %d", rc.peerAddr(i), cmt.Participant, c.ID, i+1, i+1)
+					cmt.Error = fmt.Sprintf("wrong participant: the peer at %s answered as participant %d but cohort %q position %d is %d", addr, cmt.Participant, c.ID, i+1, i+1)
 				}
 			}
 			commits[i] = cmt
@@ -908,7 +940,7 @@ func (rc *releaseCoordinator) round(req json.RawMessage, exclude map[int]bool, r
 				Pubkey string          `json:"pubkey"`
 				Error  string          `json:"error"`
 			}
-			code, err := rc.postSigned(cmt.Participant-1, "/frost/sign", map[string]any{"session": cmt.Session, "signing_package": sp.SigningPackage}, &o, cmt.Session, sendID)
+			code, err := rc.postSigned(cmt.addr, "/frost/sign", map[string]any{"session": cmt.Session, "signing_package": sp.SigningPackage}, &o, cmt.Session, sendID)
 			smu.Lock()
 			defer smu.Unlock()
 			if err != nil || code != 200 || len(o.Share) == 0 {

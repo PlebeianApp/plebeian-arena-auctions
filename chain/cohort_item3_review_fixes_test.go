@@ -194,15 +194,20 @@ func TestItem3FixBTheRoundKeepsTheMeshFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	t.Run("no mesh address for a peer", func(t *testing.T) {
+	t.Run("no mesh address for a member", func(t *testing.T) {
 		rc := &releaseCoordinator{peers: nil, id: 1, sk: newKey(t)}
 		var res releaseResult
 		if code, _ := rc.round(req, map[int]bool{}, &res, c); code != 409 {
 			t.Fatalf("code = %d, want 409", code)
 		}
-		// The address fault must reach the operator BY NAME.
-		if !strings.Contains(res.Error, "no mesh address for peer 2") {
+		// The address fault must reach the operator BY NAME -- the name being
+		// the IDENTITY (Item 8): "peer 2" named a position, which is exactly the
+		// addressing this item removes, and "offline" named nothing.
+		if !strings.Contains(res.Error, "no mesh address") {
 			t.Fatalf("the refusal lost the address fault: %q", res.Error)
+		}
+		if !strings.Contains(res.Error, c.Members[0].Pubkey) {
+			t.Fatalf("the refusal does not name the unaddressed identity %s: %q", c.Members[0].Pubkey, res.Error)
 		}
 		if strings.Contains(res.Error, "offline") {
 			t.Fatalf("the refusal flattened the cause to %q: %q", "offline", res.Error)
@@ -210,7 +215,7 @@ func TestItem3FixBTheRoundKeepsTheMeshFailure(t *testing.T) {
 	})
 
 	t.Run("no signing identity", func(t *testing.T) {
-		rc := &releaseCoordinator{peers: []string{"127.0.0.1:1"}, id: 1}
+		rc := &releaseCoordinator{peers: meshPositionalTable(t, "127.0.0.1:1"), id: 1}
 		var res releaseResult
 		rc.round(req, map[int]bool{}, &res, c)
 		if !strings.Contains(res.Error, "no signing identity") {
@@ -225,7 +230,7 @@ func TestItem3FixBTheRoundKeepsTheMeshFailure(t *testing.T) {
 		}))
 		defer srv.Close()
 		addr := strings.TrimPrefix(srv.URL, "http://")
-		rc := &releaseCoordinator{peers: []string{addr, addr}, id: 1, sk: newKey(t), client: srv.Client()}
+		rc := &releaseCoordinator{peers: meshPositionalTable(t, addr, addr), id: 1, sk: newKey(t), client: srv.Client()}
 		var res releaseResult
 		rc.round(req, map[int]bool{}, &res, c)
 		if !strings.Contains(res.Error, "did not identify itself") {
@@ -235,22 +240,32 @@ func TestItem3FixBTheRoundKeepsTheMeshFailure(t *testing.T) {
 
 	// The reviewers' probe: a cohort larger than the FOUR-entry peer table. The
 	// fifth member is unaddressable, and that must be a NAMED liveness fault --
-	// never the old generic "offline".
-	t.Run("a cohort larger than the mesh peer table", func(t *testing.T) {
+	// never the old generic "offline", and never a bare position.
+	//
+	// Item 8 makes this shape unnecessary (a five-member cohort IS addressable --
+	// TestItem8Acc1...), but the refusal must still be the named one: a member
+	// the table cannot address is a liveness fault with an identity on it.
+	t.Run("a cohort larger than the positional addresses named", func(t *testing.T) {
 		big := Cohort{ID: "cohort-big", Threshold: 2, Max: 5}
 		for i := 0; i < 5; i++ {
-			big.Members = append(big.Members, ValidatorKey{Pubkey: "02" + strings.Repeat(string(rune('a'+i)), 32), Index: i + 1})
+			big.Members = append(big.Members, ValidatorKey{Pubkey: strings.Repeat(string(rune('a'+i)), 64), Index: i + 1})
 		}
 		rc := &releaseCoordinator{
-			peers:  []string{"127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4"},
+			peers:  meshPositionalTable(t, "127.0.0.1:1", "127.0.0.1:2", "127.0.0.1:3", "127.0.0.1:4"),
 			id:     1,
 			sk:     newKey(t),
 			client: &http.Client{Timeout: 500 * time.Millisecond},
 		}
 		var res releaseResult
 		rc.round(req, map[int]bool{}, &res, big)
-		if !strings.Contains(res.Error, "no mesh address for peer 5") {
-			t.Fatalf("the unaddressable fifth member must be named: %q", res.Error)
+		if !strings.Contains(res.Error, "no mesh address") {
+			t.Fatalf("the unaddressable fifth member must be refused by name: %q", res.Error)
+		}
+		if !strings.Contains(res.Error, big.Members[4].Pubkey) {
+			t.Fatalf("the refusal must name the fifth member's IDENTITY %s: %q", big.Members[4].Pubkey, res.Error)
+		}
+		if strings.Contains(res.Error, "offline") {
+			t.Fatalf("the refusal flattened the cause to %q: %q", "offline", res.Error)
 		}
 	})
 }
@@ -345,7 +360,7 @@ func TestItem3FixDReleaseRefusesACohortThatIsNotTheBids(t *testing.T) {
 		bidCohort: func(bidID string) (Cohort, error) {
 			return cohortForBid(app, bidID)
 		},
-		peers: []string{"127.0.0.1:1", "127.0.0.1:2"},
+		peers: meshPositionalTable(t, "127.0.0.1:1", "127.0.0.1:2"),
 		id:    1,
 		sk:    newKey(t),
 	}

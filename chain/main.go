@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"os/exec"
@@ -73,11 +72,12 @@ type supervisor struct {
 	// reached at, so a restart rebuilds the same -mesh-host the initial start
 	// used (see nodeArgs).
 	meshHost string
-	// meshPeers are the peers' mesh listeners, in index order 1..4, that a
-	// validator's elected coordinator posts FROST rounds to. Kept for the same
-	// reason as meshHost: on a deployed (non-loopback) mesh every node must be
-	// told the FIPS addresses, or the coordinator dials a loopback nobody
-	// listens on and never publishes a kind-1451.
+	// meshPeers are the peers' mesh listeners — `<roster pubkey>@<host:port>` or a
+	// positional `<host:port>` — that a validator's elected coordinator posts
+	// FROST rounds to. Kept for the same reason as meshHost: on a deployed
+	// (non-loopback) mesh every node must be told the FIPS addresses, or the
+	// coordinator dials a loopback nobody listens on and never publishes a
+	// kind-1451.
 	meshPeers string
 }
 
@@ -108,23 +108,6 @@ func nodeArgs(root string, i int, relays []string, commitMax time.Duration, mesh
 		args = append(args, "-mesh-peers", meshPeers)
 	}
 	return args
-}
-
-// meshPeersAreLoopback reports whether every named peer address is loopback.
-// Dev mode is a single-host run, so a FIPS peer list there would have the
-// coordinator dial an address nothing listens on.
-func meshPeersAreLoopback(raw string) bool {
-	peers, err := parseMeshPeers(raw)
-	if err != nil {
-		return false
-	}
-	for _, p := range peers {
-		host, _, err := net.SplitHostPort(p)
-		if err != nil || !isLoopbackHost(host) {
-			return false
-		}
-	}
-	return true
 }
 
 // argsFor is the argv a start of validator i uses.  Both the initial start and
@@ -218,7 +201,7 @@ func cmdGateway(args []string) {
 	mint := fs.String("mint", "http://127.0.0.1:3338", "mint")
 	dev := fs.Bool("dev", false, "DEV ONLY: serve the repository's public UI/probe routes (/api/*, /mint/) and the static UI. A deployed gateway serves none of them and no static files; dev mode is never a deployed role.")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the internal validator mesh listeners are reached at (the node's FIPS address on a deployed node, loopback on a single host)")
-	meshPeers := fs.String("mesh-peers", defaultMeshPeers(), "comma-separated host:port of the four validators' mesh listeners in index order 1..4 (the FIPS addresses on a deployed node; loopback on a single host)")
+	meshPeers := fs.String("mesh-peers", defaultMeshPeers(), "comma-separated mesh listeners of the validator SET: <roster pubkey>@<host:port> (addressed BY IDENTITY) or a bare <host:port> (POSITIONAL: slot i is participant i+1); the FIPS addresses on a deployed node, loopback on a single host, any number of entries")
 	demo := fs.Bool("demo-controls", false, "expose the unauthenticated validator stop/start route (dev/demo only, never on a real-sats deployment)")
 	commitMaxInterval := fs.Duration("commit-max-interval", StateCommitMaxInterval, "maximum wall-clock gap between state commitments")
 	var relays relayURLs

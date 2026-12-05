@@ -134,6 +134,11 @@ func (p *item3Peer) addr() string { return strings.TrimPrefix(p.srv.URL, "http:/
 
 // item3Coordinator builds a coordinator over LIVE app state (never a Params
 // captured at startup), posting to the given peers in cohort-member order.
+//
+// The table is POSITIONAL (bare host:port entries, slot i = participant i+1):
+// that is the single-host shape these Item 3 cases were written against, and it
+// is why FIX E's mis-address check stays reachable. Item 8's identity-keyed
+// table is exercised in meshpeers_item8_test.go.
 func item3Coordinator(t *testing.T, app *App, sk *btcec.PrivateKey, peers ...*item3Peer) *releaseCoordinator {
 	t.Helper()
 	addrs := make([]string, 0, len(peers))
@@ -150,8 +155,7 @@ func item3Coordinator(t *testing.T, app *App, sk *btcec.PrivateKey, peers ...*it
 		// The cohort is the BID's (review FIX D), so a coordinator over live
 		// app state resolves it from that same state.
 		bidCohort: func(bidID string) (Cohort, error) { return cohortForBid(app, bidID) },
-		post:      coordinatorPost(cl, addrs),
-		peers:     addrs,
+		peers:     meshPositionalTable(t, addrs...),
 		client:    cl,
 		sk:        sk,
 	}
@@ -586,7 +590,7 @@ func TestItem3LoadCoordinatorResolvesFromLiveParams(t *testing.T) {
 		"app_state": map[string]any{"groupKey": genesisKey, "frostPublic": map[string]any{"verifying_key": genesisKey}},
 	})
 	liveKey := "02" + strings.Repeat("44", 32)
-	rc, err := loadCoordinator(root, nil, func() Params { return Params{GroupKey: liveKey} })
+	rc, err := loadCoordinator(root, func() Params { return Params{GroupKey: liveKey} })
 	if err != nil {
 		t.Fatalf("loadCoordinator: %v", err)
 	}
@@ -607,7 +611,7 @@ func TestItem3LoadCoordinatorResolvesFromLiveParams(t *testing.T) {
 	}
 	// And a coordinator with no accessor at all is refused at construction: it
 	// could only ever sign from the genesis state.
-	if _, err := loadCoordinator(root, nil, nil); err == nil {
+	if _, err := loadCoordinator(root, nil); err == nil {
 		t.Fatal("loadCoordinator must refuse to build a coordinator with no committed-params accessor")
 	}
 }

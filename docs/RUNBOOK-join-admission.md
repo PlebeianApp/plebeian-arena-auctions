@@ -61,6 +61,11 @@ precondition.
 | 9 | nodes pick the cohort up, no restart | all validators | none |
 | 10 | the app reads the new generation | app | none |
 
+Two cross-references worth knowing before step 5: `-mesh-peers` (§5.3) is the address table the
+FROST round dials, and it must name **every** machine in the new cohort — by identity, not by
+position. The DKG participant ids (`arena dkg -peer <i>:…`, §6) follow the **cohort's** member
+order, which is a different thing from the flag's order.
+
 ---
 
 ## 1. The machine: `arena bootstrap` (a fresh VPS has nothing)
@@ -339,6 +344,71 @@ aggregate.
 a **transport** boundary, not an authorisation — it proves *which host* called, never *which
 validator*; the round envelopes carry that proof. And the arena's own code has no FIPS
 integration, so mesh privacy is as good as the firewall, not as good as the protocol.
+
+### 5.3 The mesh address table: `-mesh-peers` is keyed by IDENTITY (Item 8)
+
+`arena node` and `arena gateway` both take **`-mesh-peers`**: the mesh listeners of the validator
+set, comma-separated. It is the table every FROST round is dialled from, so it must name every
+machine that will take part. An entry is one of two forms:
+
+```
+<roster pubkey>@<host:port>      addressed BY IDENTITY — use this on a real deployment
+<host:port>                      POSITIONAL: slot i is participant i+1 (single host only)
+```
+
+- The **roster pubkey** is the validator's 64-hex identity — the same string that appears in
+  `params.validators[].pubkey`, in the membership fact and in the admission digest (§7). It is
+  **not** the FIPS npub (that is the HOST) and not a CometBFT node id: it is the identity a FROST
+  round is signed and checked against.
+- **There is no limit on the number of entries.** A cohort of five, eight or sixteen is addressed
+  like any other — name every member. (Before Item 8 the flag held exactly four slots, so a fifth
+  member could never be reached; that failed as a liveness fault — a round that never aggregates —
+  never as a wrong signature.)
+- **Order stops mattering.** The round resolves each cohort member by its identity, so the flag
+  may be written in any order relative to the cohort's member list. A cohort whose member order
+  differs from the flag still reaches the right host.
+- **The positional form is the single-host default and is positional by definition.** With no
+  flag at all the table is the four loopback listeners `127.0.0.1:7101..7104`, padded to four
+  slots — that is a local-development convenience and is unchanged. A flag that names any identity
+  is taken **literally**: only the machines you name are dialled.
+- **The flag is read at start-up.** The chain-side cohort is picked up with no restart (Item 3,
+  all six surfaces), but a machine that is not in `-mesh-peers` cannot be dialled: when you add a
+  validator, add its entry on **every** host and restart the node there. **Do it after §8's fact
+  has committed**: before that the joiner's identity is on no committed roster, and an entry naming
+  it is refused by name until the fact lands (the check is against the chain's identities, not
+  against the flag on its own).
+
+**Five machines** (validator *n* listens on its own host at `7100 + n`; the FIPS address is the
+host, so it is bracketed if it is IPv6):
+
+```bash
+# on EVERY validator host — the same list of ROSTER PUBKEYS, each with its own address
+arena node -root /opt/arena/chain -i 5 \
+  -mesh-host <this machine's FIPS address> \
+  -mesh-peers 4f8a…@[fd00::a]:7101,9c21…@[fd00::b]:7102,77be…@[fd00::c]:7103,0d5f…@[fd00::d]:7104,b3e7…@[fd00::e]:7105 \
+  -relay wss://relay.playday.it
+```
+
+A five-machine cohort is 5-of-5/3-of-5 or anything the ceremony declares; the flag does not care —
+it only has to name all five.
+
+**What you get wrong, and how you find out.** All three failures are **refused by name** — at
+start-up, or at the release that needs the address. None of them silently mis-sends a round:
+
+| what you wrote | what happens |
+|---|---|
+| a malformed entry (`127.0.0.1` with no port, a pubkey that is not 64 hex, two `@`) | `arena node` **exits at start-up**, quoting the entry |
+| the same identity twice | refused at start-up, quoting both entries: which address wins is not something you should have to guess |
+| an identity that is not on any committed roster (a typo, or a stale row) | the release is refused **before any peer is contacted**: `-mesh-peers entry "…" names identity … which is not on any committed roster of this chain`. Ignoring it is how a misconfiguration becomes a liveness fault |
+| a cohort member with **no entry at all** | refused by name: `no mesh address for cohort "cohort-2" participant 5, identity <pubkey>: name it in -mesh-peers as <pubkey>@<host:port>` — it does **not** say "offline" and it does not name a position, because a reachability word hides which machine was never dialled |
+
+That last row is the one to expect while you are still adding machines: the refusal tells you
+**which identity** is missing and prints the entry to add.
+
+**One more trap, from the ceremony.** The cohort's member order (the `index` in the membership
+fact) fixes the DKG participant ids: the machine at cohort position *i* runs `arena dkg -peer
+i:<npub>:<host>`. The **flag** does not have to follow that order — that is the point of keying it
+by identity — but the key material must match the cohort position.
 
 ---
 

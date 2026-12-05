@@ -47,8 +47,9 @@ prerequisite for any accusation or protest artefact, and why the programme's
 The settlement coordinator now lives INSIDE the
 elected validator node (the smallest `Params.Validators` pubkey): each node
 reaches the others' `/frost/commit` and `/frost/sign` on this same listener, and
-a deployed node names its peers with `-mesh-peers` (default
-`127.0.0.1:<httpPort(j)>`). The deployed gateway is only the validator
+a deployed node names its peers with `-mesh-peers` — `<roster pubkey>@<host:port>`
+per entry, keyed by IDENTITY, any number of entries (default
+`127.0.0.1:<httpPort(j)>`, positional, for a single host). The deployed gateway is only the validator
 supervisor and starts no HTTP listener at all; ops visibility stays on the
 validators' mesh `/status`. (Handover §8.6 / Q2.)
 
