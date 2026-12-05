@@ -162,6 +162,13 @@ func nostrEvent(t *testing.T, ev *Event) *nostr.Event {
 // cannot be produced the normal way.
 func signedJoinRequest(t *testing.T, sk *btcec.PrivateKey, rosterPubkey, fipsPubkey string, at int64) *Event {
 	t.Helper()
+	// Fixtures are written in the operator's vocabulary (npub) and normalised
+	// to the wire's hex, exactly as BuildJoinRequestEvent does. A value that is
+	// not an npub is left untouched, so the malformed-field cases still reach
+	// the parser as malformed input.
+	if hexKey, err := fipsKeyHexFromNpub(fipsPubkey); err == nil {
+		fipsPubkey = hexKey
+	}
 	c := JoinRequestContent{Schema: JoinRequestSchema, RosterPubkey: rosterPubkey, FIPSPubkey: fipsPubkey, At: at}
 	body, err := json.Marshal(c)
 	if err != nil {
@@ -177,13 +184,27 @@ func signedJoinRequest(t *testing.T, sk *btcec.PrivateKey, rosterPubkey, fipsPub
 // ---------------------------------------------------------------------------
 // Acceptance 1 — the request is seen by the observer and appears as pending.
 
-// TestItem5RequestCarriesTheFIPSNpubAndNoSecret is the handover's mandatory
-// assertion: without the FIPS npub the mesh step cannot run, and neither event
-// may carry key material.
-func TestItem5RequestCarriesTheFIPSNpubAndNoSecret(t *testing.T) {
+// TestItem5RequestCarriesTheFIPSKeyAndNoSecret is the handover's mandatory
+// assertion: without the FIPS key the mesh step cannot run, and neither event
+// may carry key material. The wire carries the key as 64 lowercase hex; the
+// npub the operator was shown is derived from it, not repeated in the content.
+func TestItem5RequestCarriesTheFIPSKeyAndNoSecret(t *testing.T) {
 	j := newJoinFixture(t)
-	if j.request.FIPSPubkey != j.npub {
-		t.Fatalf("the request must carry the joiner's FIPS npub: got %q want %q", j.request.FIPSPubkey, j.npub)
+	if !lowerHex(j.request.FIPSPubkey, 64) {
+		t.Fatalf("the request must carry the joiner's FIPS key as 64 lowercase hex: got %q", j.request.FIPSPubkey)
+	}
+	npub, err := j.request.FIPSNpub()
+	if err != nil {
+		t.Fatalf("the wire key does not render as an npub: %v", err)
+	}
+	if npub != j.npub {
+		t.Fatalf("the request's key renders as %q, want the operator's npub %q", npub, j.npub)
+	}
+	lowerContent := strings.ToLower(j.request.Event.Content)
+	for _, forbidden := range []string{"npub1", "nsec1", "note1"} {
+		if strings.Contains(lowerContent, forbidden) {
+			t.Fatalf("the request content carries the bech32 reference %q, which the relay blocks: %s", forbidden, j.request.Event.Content)
+		}
 	}
 	if j.request.RosterPubkey != j.joiner {
 		t.Fatalf("the request must carry the joiner's roster pubkey: got %q want %q", j.request.RosterPubkey, j.joiner)
@@ -295,9 +316,15 @@ func TestItem5ObserverSeesTheRequestAndNeverSubmitsIt(t *testing.T) {
 	if strings.Join(ids, ",") != strings.Join(want, ",") {
 		t.Fatalf("retained ids = %v, want %v", ids, want)
 	}
-	// A tampered store event is dropped rather than retained.
+	// A tampered store event is dropped rather than retained. Swap the hex key for
+	// a DIFFERENT valid key: the content was signed, so any change breaks the
+	// event id/signature check.
 	tampered := j.request.Event
-	tampered.Content = strings.Replace(tampered.Content, j.npub, testNpub(t), 1)
+	otherHex, err := fipsKeyHexFromNpub(testNpub(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tampered.Content = strings.Replace(tampered.Content, j.request.FIPSPubkey, otherHex, 1)
 	observer.HandleForTest(context.Background(), nostrEvent(t, &tampered))
 	if n := len(observer.StoredEvents()); n != 2 {
 		t.Fatalf("an unverifiable store event was retained (%d stanzas)", n)
@@ -462,7 +489,7 @@ func TestItem5PendingListIsTheObserversViewPlusCommittedFacts(t *testing.T) {
 	if len(pending) != 1 {
 		t.Fatalf("pending = %d, want 1", len(pending))
 	}
-	if pending[0].RequestID != j.request.ID || pending[0].FIPSPubkey != j.npub {
+	if pending[0].RequestID != j.request.ID || pending[0].FIPSNpub != j.npub {
 		t.Fatalf("pending row = %+v", pending[0])
 	}
 	if pending[0].Complete {
@@ -650,7 +677,7 @@ func TestItem5MalformedRequestsAndApprovalsAreRefusedByName(t *testing.T) {
 			want:  ErrJoinBadRequestKey,
 		},
 		{
-			name: "request whose fips pubkey is not an npub",
+			name: "request whose fips pubkey is not the wire's 64-hex key",
 			build: func(t *testing.T) *Event {
 				return signedJoinRequest(t, j.joinerSk, j.joiner, "fd85:4474:5d85::1", tNow)
 			},
@@ -658,7 +685,7 @@ func TestItem5MalformedRequestsAndApprovalsAreRefusedByName(t *testing.T) {
 			want:  ErrJoinBadFIPSPubkey,
 		},
 		{
-			name: "request with a tampered npub (bad bech32 checksum)",
+			name: "request that still carries the old bech32 form",
 			build: func(t *testing.T) *Event {
 				last := j.npub[len(j.npub)-1]
 				replacement := byte('x')

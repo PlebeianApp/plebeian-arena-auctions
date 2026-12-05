@@ -87,12 +87,14 @@ type dkgService struct {
 	// ceremony finalises so the peer can fetch and verify it. It is what the
 	// receipt exchange compares — see judgePair.
 	receipt *dkgReceipt
-	// served counts how many times our receipt has been fetched by a peer. It is
-	// the exchange's rendezvous: we fetch the peer's only AFTER serving ours, so
-	// each side knows the other has finalised and is still listening. Without it a
-	// side finished first, exited, closed its listener, and the other got
-	// "connection refused" — the race this replaces.
-	served int
+	// served is the set of declared peers that have FETCHED our receipt, keyed by
+	// their proven participant index. It is the exchange's rendezvous: a peer
+	// fetches ours only after it has ours, so its presence means that peer has
+	// finalised and is still listening. A SET, not a counter: at three or more
+	// participants "someone fetched" and "everyone fetched" are different facts,
+	// and a numeric rendezvous counts a duplicate fetch from one peer as another
+	// peer arriving.
+	served map[int]bool
 
 	call func(string, any, any) error
 	now  func() time.Time
@@ -119,6 +121,7 @@ func newDKGService(spec dkgSpec, id int, sk *btcec.PrivateKey, call func(string,
 		part:   part,
 		round1: map[int]dkgAnnounce{},
 		inbox:  map[int]json.RawMessage{},
+		served: map[int]bool{},
 		sk:     sk,
 		pub:    NostrPubkeyHex(sk),
 		call:   call,
@@ -464,7 +467,7 @@ func dkgServe(mux *http.ServeMux, svc *dkgService, params func() Params) {
 	// Until the ceremony finalises there is nothing to serve, so it says so
 	// rather than answering an empty 200 that a peer would have to interpret.
 	mux.HandleFunc("/dkg/receipt", func(w http.ResponseWriter, r *http.Request) {
-		body, _, err := dkgAuth(w, r, "/dkg/receipt", params)
+		body, from, err := dkgAuth(w, r, "/dkg/receipt", params)
 		if err != nil {
 			return
 		}
@@ -488,7 +491,7 @@ func dkgServe(mux *http.ServeMux, svc *dkgService, params func() Params) {
 			return
 		}
 		svc.mu.Lock()
-		svc.served++
+		svc.served[from] = true
 		svc.mu.Unlock()
 		writeJSON(w, 200, map[string]any{"receipt": rc})
 	})

@@ -200,7 +200,11 @@ func runJoinRequest(opts joinRequestOpts, out io.Writer, publish joinPublishFunc
 	fmt.Fprintf(out, "  event id      : %s\n", req.ID)
 	fmt.Fprintf(out, "  request hash  : %s\n", req.RequestHash())
 	fmt.Fprintf(out, "  roster pubkey : %s\n", req.RosterPubkey)
-	fmt.Fprintf(out, "  fips npub     : %s\n", req.FIPSPubkey)
+	fipsNpub, err := req.FIPSNpub()
+	if err != nil {
+		return fmt.Errorf("%w: the request this CLI built carries an unusable fips_pubkey: %v", ErrJoinPayloadInvalid, err)
+	}
+	fmt.Fprintf(out, "  fips npub     : %s\n", fipsNpub)
 	fmt.Fprintf(out, "  at            : %d\n", req.At)
 	fmt.Fprintf(out, "Exchange the fips npub with every validator; it is what they add to their ACL.\n")
 	return nil
@@ -230,7 +234,7 @@ func runJoinList(opts joinListOpts, out io.Writer, fetch joinPendingFetch) error
 		fmt.Fprintf(out, "request    %s\n", row.RequestID)
 		fmt.Fprintf(out, "signer     %s\n", row.Signer)
 		fmt.Fprintf(out, "roster     %s\n", row.RosterPubkey)
-		fmt.Fprintf(out, "fips_npub  %s\n", row.FIPSPubkey)
+		fmt.Fprintf(out, "fips_npub  %s\n", row.FIPSNpub)
 		fmt.Fprintf(out, "request_hash %s\n", row.RequestHash)
 		fmt.Fprintf(out, "at         %d\n", row.At)
 		total := len(row.Approvals) + len(row.Missing)

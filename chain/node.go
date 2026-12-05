@@ -630,7 +630,17 @@ func cmdNode(args []string) {
 	mux.HandleFunc("/status", func(w http.ResponseWriter, r *http.Request) {
 		bs := n.BlockStore()
 		h := bs.Height()
-		out := map[string]any{"name": validatorLabel(i), "index": i + 1, "height": h, "peers": n.Switch().Peers().Size(), "frostParticipant": fk.Participant, "groupKey": fk.GroupKey}
+		// THE CURRENT COHORT, resolved per request exactly as /frost/* resolves
+		// it. The share loaded at startup is only a log line: after a repoint it
+		// names a key this node no longer signs with, and /status is what the
+		// runbook tells operators to read.
+		cp := committedParams(app)
+		if cp.GroupKey == "" {
+			cp = gp
+		}
+		out := statusBody(cp, home, myPub, i, map[string]any{
+			"name": validatorLabel(i), "index": i + 1, "height": h, "peers": n.Switch().Peers().Size(),
+		})
 		// The publisher's transport state, so a dead relay is visible HERE
 		// instead of only as missing events on the relay.
 		if verdictPub != nil {
@@ -986,6 +996,43 @@ func committedParams(app *App) Params {
 	var p Params
 	app.Read(func(s *State) { p = s.Params })
 	return p
+}
+
+// statusIdentity resolves the identity /status reports: the cohort the chain is
+// CURRENTLY on, and this node's share for it. It is the same resolution the
+// /frost/* handlers use (Params.currentCohort -> loadShareForCohort), so a
+// repoint the signing path honours cannot leave /status reporting the key the
+// process loaded at startup. On failure it returns the refusal; the caller must
+// name it rather than fall back to a possibly stale value.
+func statusIdentity(params Params, home, myPub string, posIdx int) (Cohort, frostKeyFile, error) {
+	c, err := params.currentCohort()
+	if err != nil {
+		return Cohort{}, frostKeyFile{}, err
+	}
+	fk, _, err := loadShareForCohort(home, c, myPub, posIdx)
+	if err != nil {
+		return Cohort{}, frostKeyFile{}, err
+	}
+	return c, fk, nil
+}
+
+// statusBody is the /status payload: the node's transport fields plus the
+// identity it is actually signing with. A resolution failure is NAMED rather
+// than papered over with a startup value.
+func statusBody(params Params, home, myPub string, posIdx int, base map[string]any) map[string]any {
+	out := make(map[string]any, len(base)+4)
+	for k, v := range base {
+		out[k] = v
+	}
+	c, fk, err := statusIdentity(params, home, myPub, posIdx)
+	if err != nil {
+		out["identityError"] = err.Error()
+		return out
+	}
+	out["frostCohort"] = c.ID
+	out["frostParticipant"] = fk.Participant
+	out["groupKey"] = fk.GroupKey
+	return out
 }
 
 func writeJSON(w http.ResponseWriter, code int, v any) {

@@ -36,6 +36,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -330,12 +331,19 @@ func cmdDKG(args []string) {
 		}
 		theirReceipts = append(theirReceipts, r)
 	}
-	// AND DO NOT EXIT UNTIL THE PEER HAS OURS. The fetch above retries, so neither
-	// side can deadlock waiting for the other to go first; this wait is what stops
-	// the winner of the race from closing its listener while the peer is still
-	// trying to fetch. Both facts must hold before either side declares a verdict.
-	if !awaitReady("the peer fetched our receipt", *deadline, svc.ReceiptServed) {
-		log.Fatalf("dkg: we fetched the peer's receipt but it never fetched ours within %s — the exchange is one-sided, so the pair is NOT verified", *deadline)
+	// AND DO NOT EXIT UNTIL EVERY DECLARED PEER HAS OURS. The fetch above retries,
+	// so neither side can deadlock waiting for the other to go first; this wait is
+	// what stops the winner of the race from closing its listener while a peer is
+	// still trying to fetch. EVERY peer, not "a peer": at three participants the
+	// first finisher used to see the second finisher's fetch and exit while the
+	// third was still finalising, reporting a correct unanimous share as failed.
+	declared := make([]int, 0, len(peersByID))
+	for pid := range peersByID {
+		declared = append(declared, pid)
+	}
+	sort.Ints(declared)
+	if !awaitReady("every declared peer fetched our receipt", *deadline, func() bool { return svc.ReceiptServedBy(declared) }) {
+		log.Fatalf("dkg: we fetched every peer's receipt but peer(s) %v never fetched ours within %s — the exchange is one-sided, so the set is NOT verified", svc.ReceiptUnserved(declared), *deadline)
 	}
 
 	verdict, err := judgePair(receipt, theirReceipts)
@@ -357,7 +365,7 @@ func cmdDKG(args []string) {
 	fmt.Printf("  verdict     : %d receipt(s) verified and unanimous\n", len(verdict.Receipts))
 	fmt.Printf("  receipt     : %s\n", rb)
 	fmt.Println()
-	fmt.Println("The pair is VERIFIED: every receipt agrees on the group key, the spec hash")
+	fmt.Println("The set is VERIFIED: every receipt agrees on the group key, the spec hash")
 	fmt.Println("and the round-1 transcript. A disagreement would have failed the ceremony.")
 }
 

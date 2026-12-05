@@ -179,9 +179,14 @@ Two things cannot be recovered later:
   flag to name a different one: `BuildJoinRequestEvent` and `ParseJoinRequest` both refuse
   a mismatch by name (`join_request_key_mismatch`), because a request that names a key it
   did not sign would let any key open a round on behalf of any roster identity.
-- **`fips_pubkey` is the FIPS npub `fipsctl pub` prints**, from a **persistent** identity
-  (§1). If the identity is ephemeral, the npub changes on restart and every ACL entry
-  added in §5 silently stops matching.
+- **`fips_pubkey` is the FIPS key `fipsctl pub` prints, carried on the WIRE as 64
+  lowercase hex**, from a **persistent** identity (§1). The CLI takes and prints the
+  **npub** (`-fips-npub`), converts it at the boundary, and the pending view derives the
+  npub back from the hex for `fips-allow-peer`. The wire is hex because a bare bech32
+  reference in content is refused by any relay running
+  `RejectUnprefixedNostrReferences` — that blocked the join request entirely — and because a
+  64-hex key cannot be rendered as a mention. If the identity is ephemeral, the npub
+  changes on restart and every ACL entry added in §5 silently stops matching.
 
 **No roster check is applied to a request** — a stranger asking is the entire point. A
 request on its own admits nobody: it changes no `Params` and is never submitted to the
@@ -204,7 +209,7 @@ Each row names:
 
 - the **request id** and the **signer** (the event's own pubkey — `roster` is the identity
   the content claims; the two must be equal, and both are printed so a mismatch is visible);
-- the **roster pubkey** and the **FIPS npub**;
+- the **roster pubkey** and the **FIPS npub** (derived from the request's wire hex);
 - **who approved** and how many of the current roster (`approved 1/3 …`);
 - **who is missing** (`missing <pubkey> …`);
 - every **rejected** approval with its named reason (a mistyped request hash shows up here,
@@ -255,8 +260,8 @@ so the signature is over the **event id**, and the content names:
  "at": <unix seconds>}
 ```
 
-`request_hash` covers the schema, the joiner's roster pubkey, its FIPS npub and the request
-time. An approval made for one request therefore cannot be moved to another, and it cannot
+`request_hash` covers the schema, the joiner's roster pubkey, its FIPS key (hex on the
+wire) and the request time. An approval made for one request therefore cannot be moved to another, and it cannot
 be moved to a different payload. That is deliberate: an earlier defect in this programme
 verified approvals against a free-standing id, which let one genuine round authorise a
 cohort nobody had approved.
@@ -479,6 +484,12 @@ Check that you are done:
 arena joinlist -i 1        # the request is GONE
 curl -s http://<mesh address>:<httpPort>/state | jq '.params.validators'   # joiner present
 curl -s http://<mesh address>:<httpPort>/state | jq '.params.groupKey'    # the key MOVED
+# and the OPERATOR SURFACE agrees: /status reports the CURRENT cohort's identity,
+# resolved per request the same way the signing path resolves it.
+curl -s http://<mesh address>:<httpPort>/status | jq '{groupKey, frostCohort, frostParticipant}'
+# groupKey must equal the .params.groupKey above and frostCohort must be the NEW
+# cohort id. If it cannot be resolved, /status carries identityError and NO
+# groupKey — it never falls back to a startup key.
 ```
 
 On every validator: `fipsctl acl show | grep -F <joiner-npub>` still answers, and

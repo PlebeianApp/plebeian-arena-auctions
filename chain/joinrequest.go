@@ -85,10 +85,13 @@ var (
 	// lowercase hex Nostr pubkey. It is the identity the chain will look for in
 	// the new cohort's member list, so a malformed one strands the joiner.
 	ErrJoinBadRequestKey = errors.New("join_bad_roster_key")
-	// ErrJoinBadFIPSPubkey: the request's fips_pubkey is not a well-formed FIPS
-	// npub. Without a usable npub the mesh step cannot run at all -- it is what
-	// the operator hands to fips-allow-peer -- so this is refused rather than
-	// passed on for a human to mistype into a firewall rule.
+	// ErrJoinBadFIPSPubkey: the request's fips_pubkey is not a 64-character
+	// lowercase hex secp256k1 x-only key. The wire carries HEX, not the
+	// operator's bech32 npub, because a bare npub in content is a reference
+	// every relay running RejectUnprefixedNostrReferences refuses -- see the
+	// file comment above BuildJoinRequestEvent. Without a usable key the mesh
+	// step cannot run at all, so it is refused rather than passed on for a
+	// human to mistype into a firewall rule.
 	ErrJoinBadFIPSPubkey = errors.New("join_bad_fips_pubkey")
 	// ErrJoinApprovalRequestMismatch: the approval does not bind to this
 	// request -- a different request id, or the same id over different content.
@@ -127,8 +130,15 @@ const joinContentMaxBytes = 4 << 10
 
 // JoinRequestContent is the exact content JSON of a kind-1455 join request. It
 // carries the joiner's ROSTER identity (the pubkey the new cohort's member list
-// must contain) and its FIPS npub (what the operator adds to every validator's
-// peer ACL), and nothing else.
+// must contain) and its FIPS x-only key in HEX (what the operator adds to every
+// validator's peer ACL after deriving the npub), and nothing else.
+//
+// WHY HEX AND NOT THE npub THE OPERATOR TYPES. `fips_pubkey` is a key the
+// validators ACT ON (they add it to the mesh ACL), so it must not be mistakable
+// for a mention; and a bech32 string in content is exactly what a relay running
+// policies.RejectUnprefixedNostrReferences blocks. A 64-hex field removes both
+// problems at the root. The CLI converts the operator's npub at the boundary;
+// see fipsKeyHexFromNpub.
 type JoinRequestContent struct {
 	Schema       string `json:"schema"`
 	RosterPubkey string `json:"roster_pubkey"`
@@ -180,7 +190,8 @@ func (c JoinRequestContent) requestDigest() []byte {
 
 // JoinRequest is a parsed, signature-verified join request. ID is the request
 // id every approval names, and it is the event id -- one string, no second
-// identifier to get out of step.
+// identifier to get out of step. FIPSPubkey is the wire's 64 lowercase hex;
+// FIPSNpub derives the bech32 form the operator and fips-allow-peer consume.
 type JoinRequest struct {
 	ID string
 	// Signer is the event's own pubkey: the key that signed the request, and
@@ -192,6 +203,13 @@ type JoinRequest struct {
 	FIPSPubkey   string
 	At           int64
 	Event        Event
+}
+
+// FIPSNpub renders the request's hex key as the npub the operator adds to the
+// mesh ACL. This is the validators' conversion point: the pending view calls it
+// (PendingJoin.FIPSNpub), so the npub never has to be recomputed by hand.
+func (r *JoinRequest) FIPSNpub() (string, error) {
+	return fipsNpubFromKeyHex(r.FIPSPubkey)
 }
 
 // RequestHash is the hex of requestDigest: what an approval's request_hash must
@@ -208,7 +226,12 @@ func (r *JoinRequest) RequestHash() string {
 // joiner's OWN key. Every field is validated here as well as in the parser, so
 // a malformed request cannot be built at all: the failure belongs at the
 // joiner, not on the relay and not in four validators' logs.
-func BuildJoinRequestEvent(sk *btcec.PrivateKey, rosterPubkey, fipsPubkey string, at int64) (*Event, error) {
+//
+// fipsNpub is the OPERATOR's bech32 key; it is converted to 64 lowercase hex
+// before it reaches the content. That boundary is the whole fix for the relay
+// incompatibility (see JoinRequestContent): the operator keeps the UX, the
+// wire carries a value no reference policy can block.
+func BuildJoinRequestEvent(sk *btcec.PrivateKey, rosterPubkey, fipsNpub string, at int64) (*Event, error) {
 	if sk == nil {
 		return nil, fmt.Errorf("%w: no signing key", ErrJoinBadSchema)
 	}
@@ -216,6 +239,10 @@ func BuildJoinRequestEvent(sk *btcec.PrivateKey, rosterPubkey, fipsPubkey string
 	// the joiner's OWN key, so it cannot be built naming somebody else's.
 	if signer := NostrPubkeyHex(sk); rosterPubkey != signer {
 		return nil, fmt.Errorf("%w: roster_pubkey %q is not the signing key %q", ErrJoinRequestKeyMismatch, rosterPubkey, signer)
+	}
+	fipsPubkey, err := fipsKeyHexFromNpub(fipsNpub)
+	if err != nil {
+		return nil, err
 	}
 	if err := checkJoinRequestFields(rosterPubkey, fipsPubkey, at); err != nil {
 		return nil, err
@@ -279,7 +306,7 @@ func checkJoinRequestFields(rosterPubkey, fipsPubkey string, at int64) error {
 	if !lowerHex(rosterPubkey, 64) {
 		return fmt.Errorf("%w: roster_pubkey %q is not 64 lowercase hex", ErrJoinBadRequestKey, rosterPubkey)
 	}
-	if _, err := decodeFIPSPubkey(fipsPubkey); err != nil {
+	if _, err := decodeFIPSKeyHex(fipsPubkey); err != nil {
 		return err
 	}
 	if at <= 0 {
@@ -450,7 +477,13 @@ type PendingJoin struct {
 	// who asked, not only what the content claims.
 	Signer       string `json:"signer"`
 	RosterPubkey string `json:"rosterPubkey"`
-	FIPSPubkey   string `json:"fipsPubkey"`
+	// FIPSPubkey is the WIRE form: 64 lowercase hex, as the event carries it.
+	// The operator-facing npub is FIPSNpub below; the ACL step consumes that.
+	FIPSPubkey string `json:"fipsPubkey"`
+	// FIPSNpub is derived from FIPSPubkey by the same decoder the parser used,
+	// so fips-allow-peer can be handed a row without an operator re-encoding
+	// the key by hand (and mistyping it).
+	FIPSNpub string `json:"fipsNpub"`
 	// RequestHash is SHA-256 over the request's own content (requestDigest),
 	// and it is the value a kind-1456 approval must name. The operator CLI
 	// prints it so an approver can bind to the content instead of to an id
@@ -587,8 +620,14 @@ func pendingJoinRows(set joinEventSet, p Params) []PendingJoin {
 			// the pending list, and a member of any cohort is not pending.
 			continue
 		}
+		// The npub is a pure re-encoding of a key the parser already accepted
+		// as a curve point, so this cannot fail for a row that reached here;
+		// an empty value would mean the row was built by something other than
+		// ParseJoinRequest.
+		fipsNpub, _ := r.FIPSNpub()
 		row := PendingJoin{
-			RequestID: r.ID, Signer: r.Signer, RosterPubkey: r.RosterPubkey, FIPSPubkey: r.FIPSPubkey,
+			RequestID: r.ID, Signer: r.Signer, RosterPubkey: r.RosterPubkey,
+			FIPSPubkey: r.FIPSPubkey, FIPSNpub: fipsNpub,
 			RequestHash: r.RequestHash(),
 			At:          r.At,
 			Approvals:   []JoinApprovalRecord{}, Missing: []string{}, Rejected: []JoinApprovalRecord{},
@@ -857,6 +896,54 @@ func decodeFIPSPubkey(s string) ([]byte, error) {
 		return nil, fmt.Errorf("%w: %q is not a secp256k1 x-only point: %v", ErrJoinBadFIPSPubkey, s, err)
 	}
 	return raw, nil
+}
+
+// decodeFIPSKeyHex validates the WIRE form of the FIPS key: 64 lowercase hex
+// characters that decode to 32 bytes forming a secp256k1 x-only point.
+//
+// The point check is not redundant with the length check: FIPS identity keys are
+// secp256k1, and about half of all 32-byte strings are not an x-coordinate, so
+// a typo'd hex value can be well-formed and still unusable. Refusing it here
+// names the request rather than leaving fipsctl to refuse it at the ACL step.
+func decodeFIPSKeyHex(s string) ([]byte, error) {
+	if !lowerHex(s, 64) {
+		return nil, fmt.Errorf("%w: fips_pubkey %q is not 64 lowercase hex", ErrJoinBadFIPSPubkey, s)
+	}
+	raw, err := hex.DecodeString(s)
+	if err != nil || len(raw) != 32 {
+		return nil, fmt.Errorf("%w: fips_pubkey %q does not decode to 32 bytes: %v", ErrJoinBadFIPSPubkey, s, err)
+	}
+	if _, err := schnorr.ParsePubKey(raw); err != nil {
+		return nil, fmt.Errorf("%w: fips_pubkey %q is not a secp256k1 x-only point: %v", ErrJoinBadFIPSPubkey, s, err)
+	}
+	return raw, nil
+}
+
+// fipsKeyHexFromNpub is the OPERATOR BOUNDARY: it accepts the bech32 npub
+// `fipsctl pub` prints and yields the 64 lowercase hex the wire carries. The
+// CLI and the builder call it; the parser never does, because the wire must be
+// hex and accepting an npub there would reintroduce the relay-blockable form.
+func fipsKeyHexFromNpub(npub string) (string, error) {
+	raw, err := decodeFIPSPubkey(npub)
+	if err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(raw), nil
+}
+
+// fipsNpubFromKeyHex is the reverse: the validators' conversion from the wire
+// hex to the npub that /etc/fips/peers.allow and fips-allow-peer consume. It
+// validates the hex first, so a malformed stored row cannot produce an npub.
+func fipsNpubFromKeyHex(keyHex string) (string, error) {
+	raw, err := decodeFIPSKeyHex(keyHex)
+	if err != nil {
+		return "", err
+	}
+	npub, err := EncodeFIPSPubkey(raw)
+	if err != nil {
+		return "", fmt.Errorf("%w: %q: %v", ErrJoinBadFIPSPubkey, keyHex, err)
+	}
+	return npub, nil
 }
 
 // EncodeFIPSPubkey renders a 32-byte x-only key as an npub, the form

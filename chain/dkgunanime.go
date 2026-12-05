@@ -186,13 +186,40 @@ func judgePair(mine dkgReceipt, theirs []dkgReceipt) (dkgPairCheck, error) {
 	}, nil
 }
 
-// ReceiptServed reports whether a peer has fetched our receipt — the signal that
-// it has finalised and is listening. A readiness PREDICATE, so the exchange waits
-// for a fact rather than sleeping and hoping.
-func (s *dkgService) ReceiptServed() bool {
+// ReceiptServedBy reports whether EVERY declared peer has fetched our receipt.
+// It is the exchange's rendezvous: only when the whole declared set has fetched
+// is it safe for this side to close its listener, because each of them is then
+// finalised and still listening. "At least one" is NOT the same fact at three
+// or more participants, and treating it as one reports a correct share as a
+// failure on the participant that finishes first.
+//
+// A peer that never fetches must still fail the ceremony: an empty result for
+// the declared set, or any unserved id, returns false.
+func (s *dkgService) ReceiptServedBy(peers []int) bool {
+	if len(peers) == 0 {
+		// A ceremony always declares at least one peer (FROST refuses min=1, and
+		// a set of one has no counterpart to fetch). "Nothing to wait for" must
+		// not read as success.
+		return false
+	}
+	unserved := s.ReceiptUnserved(peers)
+	return len(unserved) == 0
+}
+
+// ReceiptUnserved returns the declared peers that have NOT fetched our receipt,
+// in ascending order, so the operator is told WHICH peer the exchange is
+// waiting on rather than only that it timed out.
+func (s *dkgService) ReceiptUnserved(peers []int) []int {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.served > 0
+	out := make([]int, 0, len(peers))
+	for _, id := range peers {
+		if !s.served[id] {
+			out = append(out, id)
+		}
+	}
+	sort.Ints(out)
+	return out
 }
 
 // fetchPeerReceipt fetches one peer's signed receipt and RE-VERIFIES it. It is not
