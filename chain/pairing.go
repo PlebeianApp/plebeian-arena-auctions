@@ -41,6 +41,7 @@ package main
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -350,17 +351,21 @@ func ParsePairRequest(ev *Event) (*PairRequest, error) {
 // ---------------------------------------------------------------------------
 // Accept.
 
-// PairAcceptContent is the exact content JSON of a kind-1459 accept. In Stage A
-// it carries the digest of the genesis the acceptor will serve; Stage B either
-// carries the genesis inline (under a documented cap) or serves it from the
-// mesh, and EITHER WAY the receiver verifies genesis_sha256 and refuses a
-// mismatch by name.
+// PairAcceptContent is the exact content JSON of a kind-1459 accept.  In
+// Stage A it carried only the digest of the genesis the acceptor will serve;
+// Stage B either carries the genesis inline (genesis_b64, when it fits
+// pairGenesisInlineMaxBytes) or serves it from the node at /pair/genesis.
+// EITHER WAY the receiver verifies genesis_sha256 and refuses a mismatch by
+// name -- the digest is covered by this event's signature.
 type PairAcceptContent struct {
 	Schema        string `json:"schema"`
 	RequestID     string `json:"request_id"`
 	RosterPubkey  string `json:"roster_pubkey"`
 	GenesisSHA256 string `json:"genesis_sha256"`
-	At            int64  `json:"at"`
+	// GenesisB64 is the joint genesis in base64.  Absent means "fetch it from
+	// the acceptor's node"; present means the bytes must hash to GenesisSHA256.
+	GenesisB64 string `json:"genesis_b64,omitempty"`
+	At         int64  `json:"at"`
 }
 
 // PairAccept is a parsed, signature-verified accept.
@@ -370,13 +375,34 @@ type PairAccept struct {
 	RequestID     string
 	RosterPubkey  string
 	GenesisSHA256 string
-	At            int64
-	Event         Event
+	// Genesis is the verified inline genesis, nil when the accept carries only
+	// the digest and the bytes must be fetched from the node.
+	Genesis []byte
+	At      int64
+	Event   Event
 }
 
 // BuildPairAcceptEvent builds and signs a kind-1459 accept under the ACCEPTOR's
 // own key.
 func BuildPairAcceptEvent(sk *btcec.PrivateKey, requestID, genesisSHA256 string, at int64) (*Event, error) {
+	return buildPairAcceptEvent(sk, requestID, genesisSHA256, nil, at)
+}
+
+// BuildPairAcceptEventWithGenesis builds and signs a kind-1459 accept that
+// carries the joint genesis inline.  The digest is computed from the bytes here,
+// so a caller cannot publish a digest that disagrees with what it sends.
+func BuildPairAcceptEventWithGenesis(sk *btcec.PrivateKey, requestID string, genesis []byte, at int64) (*Event, error) {
+	if len(genesis) == 0 {
+		return nil, fmt.Errorf("%w: inline genesis is empty", ErrPairGenesisUnreadable)
+	}
+	if len(genesis) > pairGenesisInlineMaxBytes {
+		return nil, fmt.Errorf("%w: genesis is %d bytes, over the %d-byte inline cap",
+			ErrPairGenesisUnreadable, len(genesis), pairGenesisInlineMaxBytes)
+	}
+	return buildPairAcceptEvent(sk, requestID, genesisSHA256Hex(genesis), genesis, at)
+}
+
+func buildPairAcceptEvent(sk *btcec.PrivateKey, requestID, genesisSHA256 string, genesis []byte, at int64) (*Event, error) {
 	if sk == nil {
 		return nil, fmt.Errorf("%w: no signing key", ErrPairBadSchema)
 	}
@@ -393,6 +419,9 @@ func BuildPairAcceptEvent(sk *btcec.PrivateKey, requestID, genesisSHA256 string,
 	c := PairAcceptContent{
 		Schema: PairAcceptSchema, RequestID: requestID, RosterPubkey: NostrPubkeyHex(sk),
 		GenesisSHA256: genesisSHA256, At: at,
+	}
+	if len(genesis) > 0 {
+		c.GenesisB64 = base64.StdEncoding.EncodeToString(genesis)
 	}
 	body, err := json.Marshal(c)
 	if err != nil {
@@ -440,9 +469,26 @@ func ParsePairAccept(ev *Event) (*PairAccept, error) {
 	if c.At <= 0 {
 		return nil, fmt.Errorf("%w: the accept names no time (at %d)", ErrPairBadSchema, c.At)
 	}
+	// THE INLINE GENESIS IS VERIFIED HERE, not by the command: a receiver that
+	// parses an accept has already checked that its bytes hash to the digest
+	// the accept signed.  A mismatch is refused by name, naming both digests.
+	var genesis []byte
+	if c.GenesisB64 != "" {
+		decoded, err := base64.StdEncoding.DecodeString(c.GenesisB64)
+		if err != nil {
+			return nil, fmt.Errorf("%w: genesis_b64 is not base64: %v", ErrPairGenesisUnreadable, err)
+		}
+		if len(decoded) > pairGenesisMaxBytes {
+			return nil, fmt.Errorf("%w: inline genesis is %d bytes, over the %d-byte cap", ErrPairGenesisUnreadable, len(decoded), pairGenesisMaxBytes)
+		}
+		if got := genesisSHA256Hex(decoded); got != c.GenesisSHA256 {
+			return nil, fmt.Errorf("%w: genesis hashes to %s, digest says %s", ErrPairGenesisHashMismatch, got, c.GenesisSHA256)
+		}
+		genesis = decoded
+	}
 	return &PairAccept{
 		ID: ev.ID, Signer: ev.Pubkey, RequestID: c.RequestID, RosterPubkey: c.RosterPubkey,
-		GenesisSHA256: c.GenesisSHA256, At: c.At, Event: *ev,
+		GenesisSHA256: c.GenesisSHA256, Genesis: genesis, At: c.At, Event: *ev,
 	}, nil
 }
 
@@ -519,7 +565,10 @@ type PendingPairAccept struct {
 	Signer        string `json:"signer"`
 	RosterPubkey  string `json:"rosterPubkey"`
 	GenesisSHA256 string `json:"genesisSha256"`
-	At            int64  `json:"at"`
+	// Genesis carries the inline joint genesis so the waiting joiner can verify
+	// it; nil means "fetch it from the acceptor's node at /pair/genesis".
+	Genesis []byte `json:"genesis,omitempty"`
+	At      int64  `json:"at"`
 }
 
 // PendingPairRequest is one request line under the announce it answers.
@@ -667,7 +716,7 @@ func pendingPairRows(set pairEventSet) []PendingPair {
 			for _, acc := range accepted {
 				requestRow.Accepts = append(requestRow.Accepts, PendingPairAccept{
 					AcceptID: acc.ID, Signer: acc.Signer, RosterPubkey: acc.RosterPubkey,
-					GenesisSHA256: acc.GenesisSHA256, At: acc.At,
+					GenesisSHA256: acc.GenesisSHA256, Genesis: acc.Genesis, At: acc.At,
 				})
 			}
 			row.Requests = append(row.Requests, requestRow)
@@ -694,7 +743,7 @@ func pendingPairRows(set pairEventSet) []PendingPair {
 		for _, acc := range accepted {
 			requestRow.Accepts = append(requestRow.Accepts, PendingPairAccept{
 				AcceptID: acc.ID, Signer: acc.Signer, RosterPubkey: acc.RosterPubkey,
-				GenesisSHA256: acc.GenesisSHA256, At: acc.At,
+				GenesisSHA256: acc.GenesisSHA256, Genesis: acc.Genesis, At: acc.At,
 			})
 		}
 		out = append(out, PendingPair{Requests: []PendingPairRequest{requestRow}})

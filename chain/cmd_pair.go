@@ -30,6 +30,8 @@ import (
 	"os"
 	"strings"
 	"time"
+
+	"github.com/cometbft/cometbft/types"
 )
 
 var (
@@ -89,11 +91,15 @@ type pairAnnounceOpts struct {
 	FIPSNpub         string
 	ConsensusPubkey  string
 	ConsensusKeyFile string
-	ValidatorName    string
-	Relay            string
-	NodeURL          string
-	At               int64
-	Watch            bool
+	// Home, when set, is this validator's home.  The consensus keypair is
+	// generated there LOCALLY if absent (only the public half is published),
+	// and an existing key is read, never rewritten.
+	Home          string
+	ValidatorName string
+	Relay         string
+	NodeURL       string
+	At            int64
+	Watch         bool
 }
 
 type pairRequestOpts struct {
@@ -101,7 +107,11 @@ type pairRequestOpts struct {
 	FIPSNpub         string
 	ConsensusPubkey  string
 	ConsensusKeyFile string
-	ValidatorName    string
+	// Home, when set, is the JOINER's home.  The consensus keypair is generated
+	// there locally and only its public half goes in the request; with Wait,
+	// the accepted genesis is verified into the same home.
+	Home          string
+	ValidatorName string
 	// RespondsTo is the announce id to answer. Empty means "the one announce
 	// in the node's pending view"; more than one is refused rather than
 	// guessed, so a validator never requests the wrong peer by accident.
@@ -109,6 +119,17 @@ type pairRequestOpts struct {
 	Relay      string
 	NodeURL    string
 	At         int64
+	// Wait makes the request, after publishing, poll the node's /pairs view
+	// until the announcer accepts, then verify and write the joint genesis into
+	// Home.  Without it the command is Stage A's publish-only request.
+	Wait         bool
+	WaitInterval time.Duration
+	WaitTimeout  time.Duration
+	// PeerURL is the ANNOUNCER's node, which serves /pair/genesis when the
+	// accept carries only a digest.  Empty means -url (one-host runs).
+	PeerURL string
+	// GenesisFetch reads /pair/genesis when the accept carries only a digest.
+	GenesisFetch pairGenesisFetch
 }
 
 type pairAcceptOpts struct {
@@ -116,12 +137,34 @@ type pairAcceptOpts struct {
 	RequestID     string
 	GenesisPath   string
 	GenesisSHA256 string
-	Relay         string
-	At            int64
+	// Home, when set with FormGenesis, is the INITIATOR's home: the joint
+	// genesis is formed there, the consensus keypair is generated there if
+	// absent, and the node serves it at /pair/genesis.
+	Home        string
+	FormGenesis bool
+	ChainID     string
+	NodeURL     string
+	Relay       string
+	At          int64
 }
 
 // ---------------------------------------------------------------------------
 // Commands.
+
+// resolvePairConsensusKey resolves the consensus PUBLIC key for a Stage B
+// command.  With -home the keypair is generated LOCALLY in that home (or its
+// existing public half is read); only the public half ever leaves.  Passing
+// both -home and an explicit key is refused: the genesis must name the key the
+// home will sign blocks with, and two sources could disagree.
+func resolvePairConsensusKey(explicit, keyFile, home string) (string, error) {
+	if home == "" {
+		return resolveConsensusPubkey(explicit, keyFile)
+	}
+	if explicit != "" || keyFile != "" {
+		return "", fmt.Errorf("%w: -home supplies the consensus key; do not also pass -consensus-pubkey/-consensus-key-file", ErrPairPayloadInvalid)
+	}
+	return ensurePairConsensusKey(home)
+}
 
 // runPairAnnounce publishes one kind-1457 announce under this machine's own
 // key, then (with -watch) polls the node's pending-pairs view so the operator
@@ -133,7 +176,12 @@ func runPairAnnounce(opts pairAnnounceOpts, out io.Writer, publish pairPublishFu
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPairKeyUnreadable, err)
 	}
-	consensus, err := resolveConsensusPubkey(opts.ConsensusPubkey, opts.ConsensusKeyFile)
+	if opts.Home != "" {
+		if err := ensurePairHomeIsFresh(opts.Home); err != nil {
+			return err
+		}
+	}
+	consensus, err := resolvePairConsensusKey(opts.ConsensusPubkey, opts.ConsensusKeyFile, opts.Home)
 	if err != nil {
 		return err
 	}
@@ -226,9 +274,19 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPairKeyUnreadable, err)
 	}
-	consensus, err := resolveConsensusPubkey(opts.ConsensusPubkey, opts.ConsensusKeyFile)
+	if opts.Home != "" {
+		// The joiner's home must be FRESH before a key is generated into it: a
+		// home that already holds a chain is refused by name, never overwritten.
+		if err := ensurePairHomeIsFresh(opts.Home); err != nil {
+			return err
+		}
+	}
+	consensus, err := resolvePairConsensusKey(opts.ConsensusPubkey, opts.ConsensusKeyFile, opts.Home)
 	if err != nil {
 		return err
+	}
+	if opts.Wait && opts.Home == "" {
+		return fmt.Errorf("%w: -wait needs -home (where the verified genesis and the joiner's key live)", ErrPairPayloadInvalid)
 	}
 	if fetch == nil {
 		fetch = httpPendingPairsFetch
@@ -268,6 +326,18 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 	fmt.Fprintf(out, "  roster pubkey  : %s\n", request.RosterPubkey)
 	fmt.Fprintf(out, "  consensus key  : %s\n", request.ConsensusPubkey)
 	fmt.Fprintf(out, "The announced validator runs `arena pair-accept -request %s`.\n", request.ID)
+	if !opts.Wait {
+		return nil
+	}
+	// STAGE B, JOINER SIDE.  Wait for the announcer's accept, verify the joint
+	// genesis against the digest that accept signed, and write it into this
+	// home beside the key this command generated locally.
+	fmt.Fprintf(out, "waiting for %s to accept %s...\n", announce.ValidatorName, request.ID)
+	if err := receivePairGenesis(opts.Home, opts.NodeURL, opts.PeerURL, request.ID, announce.RosterPubkey,
+		announce.ConsensusPubkey, opts.WaitInterval, opts.WaitTimeout, fetch, opts.GenesisFetch); err != nil {
+		return err
+	}
+	fmt.Fprintf(out, "joint genesis verified and written to %s\n", pairHomeGenesisPath(opts.Home))
 	return nil
 }
 
@@ -302,12 +372,14 @@ func chooseAnnounce(rows []PendingPair, respondTo string) (*PendingPair, error) 
 	return &candidates[0], nil
 }
 
-// runPairAccept accepts one request, naming the digest of the genesis the
-// acceptor will serve in Stage B. The genesis is read here ONLY to hash it: a
-// hand-declared digest that disagrees with the file is refused before anything
-// is signed, because Stage B's receiver verifies the genesis against exactly
-// this value.
-func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc) error {
+// runPairAccept accepts one request.  In Stage A it names the digest of a
+// genesis the operator already built.  With -form-genesis it is STAGE B: the
+// initiator reads the request from its node's pending view, takes the joiner's
+// PUBLIC consensus key from it, forms the joint genesis naming both parties
+// (power 10 each) at -home, writes it there and publishes the accept -- inline
+// when the bytes fit pairGenesisInlineMaxBytes, otherwise digest-only with the
+// bytes served by the node at /pair/genesis.
+func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc, fetch pairPendingFetch) error {
 	sk, err := loadJoinKey(opts.KeyPath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPairKeyUnreadable, err)
@@ -315,15 +387,83 @@ func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc) 
 	if !lowerHex(opts.RequestID, 64) {
 		return fmt.Errorf("%w: -request is required and must be a 64-hex request id", ErrPairPayloadInvalid)
 	}
-	digest, err := pairGenesisDigest(opts.GenesisPath, opts.GenesisSHA256)
-	if err != nil {
-		return err
-	}
 	at := opts.At
 	if at <= 0 {
 		at = time.Now().Unix()
 	}
-	ev, err := BuildPairAcceptEvent(sk, opts.RequestID, digest, at)
+
+	var (
+		digest    string
+		inline    []byte
+		genesisAt string
+	)
+	if opts.FormGenesis {
+		// NEVER OVERWRITE AN EXISTING CHAIN.  Checked before a key is generated
+		// or an event is built, so a refusal leaves the home untouched.
+		if opts.Home == "" {
+			return fmt.Errorf("%w: -form-genesis needs -home", ErrPairPayloadInvalid)
+		}
+		if err := ensurePairHomeIsFresh(opts.Home); err != nil {
+			return err
+		}
+		if opts.NodeURL == "" {
+			return fmt.Errorf("%w: -form-genesis needs -url (the node whose /pairs view holds the request)", ErrPairPendingUnavailable)
+		}
+		if fetch == nil {
+			fetch = httpPendingPairsFetch
+		}
+		rows, err := fetch(context.Background(), opts.NodeURL)
+		if err != nil {
+			return err
+		}
+		// THE REQUEST IS RESOLVED FROM THE NODE'S VERIFIED VIEW, and the
+		// acceptor must be the announcer it answers.  A request id copied out
+		// of a chat message is not authority.
+		row, req, err := choosePairRequest(rows, opts.RequestID, NostrPubkeyHex(sk))
+		if err != nil {
+			return err
+		}
+		ourConsensus, err := ensurePairConsensusKey(opts.Home)
+		if err != nil {
+			return err
+		}
+		var template *types.GenesisDoc
+		if opts.GenesisPath != "" {
+			template, err = types.GenesisDocFromFile(opts.GenesisPath)
+			if err != nil {
+				return fmt.Errorf("%w: %s: %v", ErrPairGenesisUnreadable, opts.GenesisPath, err)
+			}
+		}
+		gen, err := FormJointGenesis(template, []PairParty{
+			{ConsensusPubkey: ourConsensus, Name: row.ValidatorName},
+			// THE JOINER'S PUBLIC KEY, from the request the node verified.
+			{ConsensusPubkey: req.ConsensusPubkey, Name: req.ValidatorName},
+		}, opts.ChainID, at)
+		if err != nil {
+			return err
+		}
+		genesisAt = pairHomeGenesisPath(opts.Home)
+		raw, err := WriteJointGenesis(genesisAt, gen)
+		if err != nil {
+			return err
+		}
+		digest = genesisSHA256Hex(raw)
+		if len(raw) <= pairGenesisInlineMaxBytes {
+			inline = raw
+		}
+	} else {
+		digest, err = pairGenesisDigest(opts.GenesisPath, opts.GenesisSHA256)
+		if err != nil {
+			return err
+		}
+	}
+
+	var ev *Event
+	if inline != nil {
+		ev, err = BuildPairAcceptEventWithGenesis(sk, opts.RequestID, inline, at)
+	} else {
+		ev, err = BuildPairAcceptEvent(sk, opts.RequestID, digest, at)
+	}
 	if err != nil {
 		return err
 	}
@@ -335,6 +475,10 @@ func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc) 
 		return fmt.Errorf("%w: no relay publisher", ErrPairRelayPublishFailed)
 	}
 	if err := publish(context.Background(), opts.Relay, ev); err != nil {
+		if genesisAt != "" {
+			return fmt.Errorf("%w: %s: %v (the joint genesis is at %s; re-publish with -genesis-sha256 %s)",
+				ErrPairRelayPublishFailed, opts.Relay, err, genesisAt, digest)
+		}
 		return fmt.Errorf("%w: %s: %v", ErrPairRelayPublishFailed, opts.Relay, err)
 	}
 	fmt.Fprintf(out, "pair accept published to %s\n", opts.Relay)
@@ -342,6 +486,14 @@ func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc) 
 	fmt.Fprintf(out, "  request id     : %s\n", accept.RequestID)
 	fmt.Fprintf(out, "  roster pubkey  : %s\n", accept.RosterPubkey)
 	fmt.Fprintf(out, "  genesis sha256 : %s\n", accept.GenesisSHA256)
+	if genesisAt != "" {
+		transport := "mesh (/pair/genesis)"
+		if inline != nil {
+			transport = "inline in the accept"
+		}
+		fmt.Fprintf(out, "  genesis file   : %s\n", genesisAt)
+		fmt.Fprintf(out, "  genesis carried: %s\n", transport)
+	}
 	fmt.Fprintf(out, "The requesting validator verifies the genesis it receives against this digest.\n")
 	return nil
 }
@@ -433,7 +585,11 @@ func httpPendingPairsFetch(ctx context.Context, nodeURL string) ([]PendingPair, 
 		return nil, fmt.Errorf("%w: %s: %v", ErrPairPendingUnavailable, target, err)
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	// The pending-pairs view can carry an inline genesis per accept (bounded by
+	// pairGenesisInlineMaxBytes), so the read bound is the store's own worst
+	// case -- storeMaxEvents rows of pairContentMaxBytes -- with headroom, not
+	// the 1 MiB a digest-only Stage A view needed.
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
 		return nil, fmt.Errorf("%w: %s: %v", ErrPairPendingUnavailable, target, err)
 	}
@@ -457,6 +613,7 @@ func cmdPairAnnounce(args []string) {
 	consensus := fs.String("consensus-pubkey", "", "this validator's CometBFT consensus PUBLIC key, 64 hex")
 	consensusFile := fs.String("consensus-key-file", "", "read the consensus PUBLIC key from a priv_validator_key.json (the private half is never read)")
 	name := fs.String("name", "", "this validator's name (a label, at most 64 printable bytes)")
+	home := fs.String("home", "", "this validator's home: generate/read its consensus keypair there (the private half never leaves)")
 	relay := fs.String("relay", defaultPairRelay, "relay to publish the announce to")
 	idx := fs.Int("i", 1, "validator number whose mesh listener to read while watching")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the validator's mesh listener is reached at")
@@ -473,7 +630,7 @@ func cmdPairAnnounce(args []string) {
 	}
 	err := runPairAnnounce(pairAnnounceOpts{
 		KeyPath: *key, FIPSNpub: *fipsNpub, ConsensusPubkey: *consensus,
-		ConsensusKeyFile: *consensusFile, ValidatorName: *name,
+		ConsensusKeyFile: *consensusFile, Home: *home, ValidatorName: *name,
 		Relay: *relay, NodeURL: target, At: *at, Watch: *watch,
 	}, os.Stdout, publishJoinEvent, httpPendingPairsFetch)
 	if err != nil {
@@ -488,12 +645,17 @@ func cmdPairRequest(args []string) {
 	consensus := fs.String("consensus-pubkey", "", "this validator's CometBFT consensus PUBLIC key, 64 hex")
 	consensusFile := fs.String("consensus-key-file", "", "read the consensus PUBLIC key from a priv_validator_key.json (the private half is never read)")
 	name := fs.String("name", "", "this validator's name (a label, at most 64 printable bytes)")
+	home := fs.String("home", "", "this validator's home: the consensus keypair is generated there LOCALLY, and -wait writes the verified genesis there")
 	respondTo := fs.String("respond-to", "", "the announce id to answer (default: the only pending announce)")
 	relay := fs.String("relay", defaultPairRelay, "relay to publish the request to")
 	idx := fs.Int("i", 1, "validator number whose mesh listener to read the pending announce from")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the validator's mesh listener is reached at")
 	nodeURL := fs.String("url", "", "read this node URL instead of -i/-mesh-host")
 	at := fs.Int64("at", 0, "unix seconds for the event (default: now)")
+	wait := fs.Bool("wait", false, "after publishing, wait for the announcer's accept and write the verified joint genesis into -home")
+	waitInterval := fs.Duration("wait-interval", pairWatchInterval, "how often -wait reads the node's /pairs view")
+	waitTimeout := fs.Duration("wait-timeout", 0, "give up waiting after this long (0 = wait until interrupted)")
+	genesisURL := fs.String("genesis-url", "", "the ANNOUNCER's node URL, which serves /pair/genesis when the genesis is too large to inline (default: -url)")
 	fs.Parse(args)
 	if *key == "" || *fipsNpub == "" || *name == "" {
 		pairFatal("pair-request", fmt.Errorf("%w: -key, -fips-npub and -name are required", ErrPairKeyUnreadable))
@@ -504,8 +666,10 @@ func cmdPairRequest(args []string) {
 	}
 	err := runPairRequest(pairRequestOpts{
 		KeyPath: *key, FIPSNpub: *fipsNpub, ConsensusPubkey: *consensus,
-		ConsensusKeyFile: *consensusFile, ValidatorName: *name,
+		ConsensusKeyFile: *consensusFile, Home: *home, ValidatorName: *name,
 		RespondsTo: *respondTo, Relay: *relay, NodeURL: target, At: *at,
+		Wait: *wait, WaitInterval: *waitInterval, WaitTimeout: *waitTimeout,
+		PeerURL: *genesisURL,
 	}, os.Stdout, publishJoinEvent, httpPendingPairsFetch)
 	if err != nil {
 		pairFatal("pair-request", err)
@@ -518,16 +682,27 @@ func cmdPairAccept(args []string) {
 	request := fs.String("request", "", "the pair request id to accept (from arena pair-announce -watch or /pairs)")
 	genesis := fs.String("genesis", "", "the joint genesis file; the accept names its SHA-256")
 	genesisHash := fs.String("genesis-sha256", "", "the genesis digest, if the file is not to hand (64 lowercase hex)")
+	home := fs.String("home", "", "with -form-genesis: the INITIATOR's home; the joint genesis is formed there and its keypair generated there")
+	formGenesis := fs.Bool("form-genesis", false, "STAGE B: form the joint genesis naming this validator and the requester as CometBFT validators")
+	chainID := fs.String("chain-id", pairChainID, "chain id for a genesis formed without -genesis (a template carries its own)")
+	idx := fs.Int("i", 1, "validator number whose mesh listener holds the request")
+	meshHost := fs.String("mesh-host", "127.0.0.1", "address the validator's mesh listener is reached at")
+	nodeURL := fs.String("url", "", "read this node URL instead of -i/-mesh-host")
 	relay := fs.String("relay", defaultPairRelay, "relay to publish the accept to")
 	at := fs.Int64("at", 0, "unix seconds for the event (default: now)")
 	fs.Parse(args)
 	if *key == "" || *request == "" {
 		pairFatal("pair-accept", fmt.Errorf("%w: -key and -request are required", ErrPairKeyUnreadable))
 	}
+	target := *nodeURL
+	if target == "" {
+		target = meshURLFor(*meshHost, *idx)
+	}
 	err := runPairAccept(pairAcceptOpts{
 		KeyPath: *key, RequestID: *request, GenesisPath: *genesis,
-		GenesisSHA256: *genesisHash, Relay: *relay, At: *at,
-	}, os.Stdout, publishJoinEvent)
+		GenesisSHA256: *genesisHash, Home: *home, FormGenesis: *formGenesis,
+		ChainID: *chainID, NodeURL: target, Relay: *relay, At: *at,
+	}, os.Stdout, publishJoinEvent, httpPendingPairsFetch)
 	if err != nil {
 		pairFatal("pair-accept", err)
 	}
