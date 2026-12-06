@@ -448,7 +448,7 @@ func TestItem6ThreePeerListRoundTripsThroughWriterAndReader(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if got := nodeConfig(home, 0, string(raw)).P2P.PersistentPeers; got != written {
+		if got := nodeConfig(home, 0, string(raw), "127.0.0.1:26656", "127.0.0.1:26657").P2P.PersistentPeers; got != written {
 			t.Fatalf("nodeConfig dropped or altered the peer list: %q", got)
 		}
 	}

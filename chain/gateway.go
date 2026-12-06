@@ -338,9 +338,11 @@ func validatorURL(meshHost string, i int) string {
 }
 
 // validateBindAddr rejects a listen address whose host is unspecified or
-// broadcast.  An arena node's HTTP surface is mesh-only (handover §6.1/§6.2), so
-// binding 0.0.0.0 (every interface, v4) or :: (every interface, v6) would expose
-// the internal routes to anyone.  The address must name a host and a port.
+// broadcast.  Arena's internal listeners (the mesh HTTP surface and, since
+// STAGE C, CometBFT's RPC) must name one interface: binding 0.0.0.0 (every
+// interface, v4) or :: (every interface, v6) would expose routes that are
+// meant to be reached only over the mesh/ACL.  The address must name a host
+// and a port.
 func validateBindAddr(addr string) error {
 	host, err := hostOfAddr(addr)
 	if err != nil {
@@ -348,7 +350,7 @@ func validateBindAddr(addr string) error {
 	}
 	switch host {
 	case "", "0.0.0.0", "::", "0:0:0:0:0:0:0:0":
-		return fmt.Errorf("bind address %q is unspecified: the mesh listener must name one interface (the FIPS address on a deployed node, or 127.0.0.1 for a single host)", addr)
+		return fmt.Errorf("bind address %q is unspecified: the listener must name one interface (its private/FIPS address on a deployed node, or 127.0.0.1 on a single host)", addr)
 	}
 	return nil
 }

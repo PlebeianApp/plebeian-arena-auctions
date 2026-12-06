@@ -75,12 +75,12 @@ DEMO_CONTROLS=1 ./scripts.sh start && ./scripts.sh test
 
 ## Limits (MVP)
 
-- Fake sats, internally reviewed only ([audit](docs/SECURITY_AUDIT_2026-11-10.md)), one operator runs all four validators on localhost.
+- Fake sats, internally reviewed only ([audit](docs/SECURITY_AUDIT_2026-11-10.md)); **by default** one operator runs all four validators on localhost. `arena node -p2p-listen <host|host:port> -rpc-listen <host|host:port>` moves the CometBFT listeners and `arena init -p2p-hosts h1,h2,...` writes each `peers.txt` with the validator's real host, so consensus traffic can cross machines (see [`docs/FIPS.md`](docs/FIPS.md)).
 - All four FROST shares sit on one host, so that operator (with a colluding bidder, for that bidder's escrow) could move funds; real security needs the validators on separate machines run by different people.
-- CometBFT p2p is not yet on the FIPS mesh; the per-node FIPS configuration the deployment needs is in [`docs/FIPS.md`](docs/FIPS.md).
+- CometBFT p2p is not yet on the FIPS mesh: `-p2p-listen` binds a host address, it does not route p2p over FIPS. The per-node FIPS configuration the deployment needs is in [`docs/FIPS.md`](docs/FIPS.md).
 - The demo characters use per-browser generated Nostr keys; logged-in users sign with their own. Chat (kind 1442) is not part of the arena's chain: the arena publishes nothing on it.
 - Bids respond on tap (v0.3.4, [ADR 0006](docs/adr/0006-instant-bid-feedback.md)): the page shows your bid as sending at once, then sent, then on chain about a second later.
-- App state is in memory, saved to disk every 1,000 blocks and on clean shutdown (v0.3.3, [ADR 0003](docs/adr/0003-block-growth-snapshots-pruning.md) §2); a restart replays only the blocks after the newest snapshot. State sync for new validators and state trimming (ADR 0003 §3, §5) are still proposed.
+- App state is in memory, saved to disk every 1,000 blocks and on clean shutdown (v0.3.3, [ADR 0003](docs/adr/0003-block-growth-snapshots-pruning.md) §2); a restart replays only the blocks after the newest snapshot. State sync for new validators and state trimming (ADR 0003 §3, §5) are still proposed: **a validator joining a chain that is already running cannot bootstrap app state or blocks and therefore cannot sync**, even with the configurable p2p/RPC binds above.
 
 ## Torii node install
 

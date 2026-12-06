@@ -43,16 +43,19 @@ func httpPort(i int) int { return 7101 + i }
 
 func homeOf(root string, i int) string { return filepath.Join(root, fmt.Sprintf("v%d", i+1)) }
 
-func nodeConfig(home string, i int, peers string) *cfg.Config {
+// nodeConfig builds the CometBFT config. p2pListen/rpcListen are resolved
+// host:port strings (listenaddr.go); the caller passes the defaults when it has
+// no flag, so a single-host run is byte-for-byte the old loopback config.
+func nodeConfig(home string, i int, peers, p2pListen, rpcListen string) *cfg.Config {
 	c := cfg.DefaultConfig()
 	c.SetRoot(home)
 	c.Moniker = validatorLabel(i)
-	c.P2P.ListenAddress = fmt.Sprintf("tcp://127.0.0.1:%d", p2pPort(i))
+	c.P2P.ListenAddress = "tcp://" + p2pListen
 	c.P2P.PersistentPeers = peers
 	c.P2P.AddrBookStrict = false
 	c.P2P.AllowDuplicateIP = true
 	c.P2P.PexReactor = false
-	c.RPC.ListenAddress = fmt.Sprintf("tcp://127.0.0.1:%d", rpcPort(i))
+	c.RPC.ListenAddress = "tcp://" + rpcListen
 	// v0.4.0 (ADR 0003 §1): blocks only when there is something to commit,
 	// plus a heartbeat every minute. Bids no longer wait for a 1 s slot,
 	// and the auction closes are driven by the validators' close txs.
@@ -147,6 +150,10 @@ func cmdInit(args []string) {
 	// is settlement_safety (+ bid_to_consensus_latency) now. The flag is still
 	// accepted so existing invocations do not break, but it drives nothing.
 	_ = fs.Int64("lock-margin", 86400, "retired: settlement_safety drives the lock now")
+	// -p2p-hosts is the cross-machine half of cmdInit: peers.txt hard-coded
+	// 127.0.0.1, so a validator on another machine could never be dialled.
+	// Positional, one HOST per validator (the port stays p2pPort(i)).
+	p2pHosts := fs.String("p2p-hosts", "", "comma-separated p2p hosts, positional: slot i is validator i+1 (default 127.0.0.1 for every validator); peers.txt is written with these hosts")
 	ifNeeded := fs.Bool("if-needed", false, "keep an existing chain whose format marker matches; otherwise wipe and re-initialise")
 	fs.Parse(args)
 	if *ifNeeded {
@@ -165,6 +172,12 @@ func cmdInit(args []string) {
 	}
 	if *nThresh < 2 || *nThresh > *nVals {
 		log.Fatalf("arena init: -threshold must be between 2 and -validators (%d), got %d", *nVals, *nThresh)
+	}
+	// A malformed -p2p-hosts must be refused BEFORE the root is wiped: a typo
+	// that only surfaced after RemoveAll would destroy a chain to report it.
+	hostList, err := parseP2PHosts(*p2pHosts, *nVals)
+	if err != nil {
+		log.Fatalf("arena init: %v", err)
 	}
 
 	// A mint is trusted only if it advertises NUT-10 (P2PK) and NUT-11
@@ -212,7 +225,7 @@ func cmdInit(args []string) {
 	var nodeIDs []string
 	for i := 0; i < *nVals; i++ {
 		home := homeOf(*root, i)
-		c := nodeConfig(home, i, "")
+		c := nodeConfig(home, i, "", net.JoinHostPort(defaultBindHost, strconv.Itoa(p2pPort(i))), net.JoinHostPort(defaultBindHost, strconv.Itoa(rpcPort(i))))
 		cfg.EnsureRoot(home)
 		os.MkdirAll(filepath.Join(home, "data"), 0o700)
 		pv, err := privval.GenFilePV(c.PrivValidatorKeyFile(), c.PrivValidatorStateFile(), func() (crypto.PrivKey, error) { return ed25519.GenPrivKey(), nil })
@@ -330,12 +343,8 @@ func cmdInit(args []string) {
 	for i := 0; i < *nVals; i++ {
 		home := homeOf(*root, i)
 		check(gen.SaveAs(filepath.Join(home, "config", "genesis.json")))
-		var peers []string
-		for j := 0; j < *nVals; j++ {
-			if j != i {
-				peers = append(peers, fmt.Sprintf("%s@127.0.0.1:%d", nodeIDs[j], p2pPort(j)))
-			}
-		}
+		// The peer list uses the hosts the operator named, not 127.0.0.1.
+		peers := persistentPeerEntries(nodeIDs, hostList, i)
 		check(os.WriteFile(filepath.Join(home, "peers.txt"), []byte(formatPersistentPeers(peers)), 0o600))
 	}
 	check(os.WriteFile(filepath.Join(*root, "FORMAT"), []byte(chainFormat+"\n"), 0o600))
@@ -405,11 +414,27 @@ func cmdNode(args []string) {
 	commitMax := fs.Duration("commit-max-interval", StateCommitMaxInterval, "maximum wall-clock gap between state commitments")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the mesh HTTP listener (the internal /state, /bid, /height, /due, /status and /frost endpoints) binds to; on a deployed node this is the node's FIPS address, on a single host it stays loopback")
 	meshPeers := fs.String("mesh-peers", defaultMeshPeers(), "comma-separated mesh listeners of the validator SET: <roster pubkey>@<host:port> (addressed BY IDENTITY) or a bare <host:port> (POSITIONAL: slot i is participant i+1). Any NUMBER of entries: a cohort larger than four is addressable. Default 127.0.0.1:<httpPort(j)> for a single-host run; a member with no address is refused by name")
+	// The CometBFT listeners were hard-coded to loopback with no flag at all
+	// (node.go:50,55 / 398-408 at 475e2cc). Host-only values keep the
+	// validator's own port, so the defaults reproduce the old run exactly.
+	p2pListen := fs.String("p2p-listen", defaultBindHost, "CometBFT p2p listen address: host or host:port; default 127.0.0.1 with the validator's own port (26656+10i). Use 0.0.0.0:PORT or a named interface for a cross-machine validator")
+	rpcListen := fs.String("rpc-listen", defaultBindHost, "CometBFT RPC listen address: host or host:port; default 127.0.0.1 with the validator's own port (26657+10i). Name one interface (no wildcard) so CometBFT's HTTP surface is not exposed")
+	rpcPeers := fs.String("rpc-peers", "", "comma-separated RPC endpoints of the validator SET, positional: slot i is validator i+1, e.g. http://10.0.0.2:26657,http://10.0.0.3:26667; default derives one 127.0.0.1 endpoint per validator in the committed set")
 	fs.Parse(args)
 	if *every < 0 || *retain < 0 {
 		log.Fatal("-snapshot-every and -retain-blocks must be >= 0")
 	}
 	i := *idx - 1
+	// Resolve the CometBFT binds BEFORE anything is opened: a malformed bind is
+	// refused by name here, not as a CometBFT dial error later.
+	p2pAddr, err := resolveListenAddr("p2p-listen", *p2pListen, p2pPort(i), true)
+	if err != nil {
+		log.Fatalf("node: %v", err)
+	}
+	rpcAddr, err := resolveListenAddr("rpc-listen", *rpcListen, rpcPort(i), false)
+	if err != nil {
+		log.Fatalf("node: %v", err)
+	}
 	meshPeerList, err := parseMeshPeers(*meshPeers)
 	if err != nil {
 		log.Fatalf("node: %v", err)
@@ -428,7 +453,7 @@ func cmdNode(args []string) {
 	home := homeOf(*root, i)
 	peerList, err := os.ReadFile(filepath.Join(home, "peers.txt"))
 	check(err)
-	c := nodeConfig(home, i, string(peerList))
+	c := nodeConfig(home, i, string(peerList), p2pAddr, rpcAddr)
 	pv := privval.LoadFilePV(c.PrivValidatorKeyFile(), c.PrivValidatorStateFile())
 	nk, err := p2p.LoadOrGenNodeKey(c.NodeKeyFile())
 	check(err)
@@ -482,6 +507,14 @@ func cmdNode(args []string) {
 	if cp.GroupKey == "" {
 		cp = gp
 	}
+	// The relay-ingest fan-out is the CHAIN'S validator set, not the four
+	// loopback endpoints that were hard-coded here (node.go:713-716 at
+	// 475e2cc). -rpc-peers names the endpoints on separate machines; with no
+	// flag the set's own size drives the loopback list.
+	rpcURLs, err := validatorRPCEndpoints(*rpcPeers, cp)
+	if err != nil {
+		log.Fatalf("node: %v", err)
+	}
 	curCohort, cerr := cp.currentCohort()
 	if cerr != nil {
 		log.Fatalf("%s: cannot resolve the chain's current cohort: %v", validatorLabel(i), cerr)
@@ -526,9 +559,9 @@ func cmdNode(args []string) {
 		node.DefaultGenesisDocProviderFunc(c), nodeDBProvider(blockStoreDB), node.DefaultMetricsProvider(c.Instrumentation), logger)
 	check(err)
 	check(n.Start())
-	log.Printf("%s up: p2p %d rpc %d http %s", validatorLabel(i), p2pPort(i), rpcPort(i), meshAddr)
+	log.Printf("%s up: p2p %s rpc %s http %s", validatorLabel(i), p2pAddr, rpcAddr, meshAddr)
 	stopCloser := make(chan struct{})
-	go runCloser(app, fmt.Sprintf("http://127.0.0.1:%d", rpcPort(i)), stopCloser)
+	go runCloser(app, "http://"+rpcAddr, stopCloser)
 
 	// Verdict publish path (the write half of the Nostr transport).  Dormant
 	// unless at least one -relay is configured: with no relay a validator
@@ -717,10 +750,10 @@ func cmdNode(args []string) {
 	// node leads, and the tx reaches the current proposer's own mempool (see
 	// RPCSubmitter for the latency bound).  The cursor file lets a restart
 	// resume from the last event it processed instead of re-reading the relay.
-	rpcURLs := make([]string, 0, 4)
-	for j := range 4 {
-		rpcURLs = append(rpcURLs, fmt.Sprintf("http://127.0.0.1:%d", rpcPort(j)))
-	}
+	// rpcURLs is derived above from the validator set (validatorRPCEndpoints) —
+	// ONE endpoint per committed validator, not the old hard-coded four loopback
+	// endpoints. The store cursor is separate from the auction cursor: the pairing
+	// and join store kinds must not share the auction cursor's position.
 	stopIngest, ingestObservers, err := startRelayIngest(context.Background(), relays, rpcURLs,
 		filepath.Join(home, "data", "relay-cursor.json"),
 		filepath.Join(home, "data", "relay-store-cursor.json"), log.Default())
