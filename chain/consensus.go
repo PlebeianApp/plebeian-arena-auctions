@@ -48,17 +48,17 @@ package main
 //	   share written by `arena dkg` after a process started is used with no
 //	   restart (frost.go loadShareForCohort; node.go:935 /frost/commit and
 //	   node.go:1025 /frost/sign re-load per request).
-//	❌ the CLI SUPERVISOR: `arena gateway` sizes its process table AT PROCESS
-//	   START (main.go:70-71 `procs [4]`, main.go:250 `for i := range 4`), and
-//	   nothing in it reads committed state (`grep committedParams main.go` is
-//	   empty). A gateway that was already running therefore does NOT start a
-//	   validator added afterwards, and on this base it also starts four slots
-//	   regardless of the committed set. Making a single-host dev deployment
-//	   widen by itself needs Stage G's derived-size table PLUS a loop that
-//	   polls the committed Params (e.g. the local node's /state) and
-//	   starts/stops slots to match. On a deployed per-host model each host's
-//	   supervisor starts only its own validator, so a joiner's own host starts
-//	   it and the founders' hosts need no widening at all.
+//	✅ the CLI SUPERVISOR: `arena gateway` sizes its process table from the
+//	   committed set at startup (gatewayValidatorSet), then polls the running
+//	   validators' /state once a second and starts/stops ONLY the delta
+//	   (main.go: watchCommitted/reconcile). A validator admitted by a fact is
+//	   therefore running shortly after the fact commits, with no restart of the
+//	   gateway, and is built by the SAME argv builder as one started at boot.
+//	   The poll treats a failed read as no information -- it never stops a
+//	   healthy validator -- and it does not undo a deliberate demo-control
+//	   stop. On a deployed per-host model each host's supervisor starts only
+//	   its own validator, so a joiner's own host starts it and the founders'
+//	   hosts need no widening at all.
 
 import (
 	"encoding/hex"

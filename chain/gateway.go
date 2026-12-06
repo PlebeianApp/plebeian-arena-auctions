@@ -71,14 +71,64 @@ func (d gatewayDeps) validatorCount() int {
 // the chain it supervises. A genesis that predates the roster carries no size
 // and keeps the legacy four-validator default.
 func gatewayValidatorCount(root string) (int, error) {
+	n, _, err := gatewayValidatorSet(root)
+	return n, err
+}
+
+// gatewayValidatorSet is gatewayValidatorCount plus each member's stable
+// identity. The live widening loop needs the identities only to tell an
+// APPEND (the third member starts in a new slot) from a RE-INDEX (an existing
+// slot's roster member changed), so it can stop exactly the slot that moved.
+func gatewayValidatorSet(root string) (int, []string, error) {
 	p, err := genesisParams(filepath.Join(homeOf(root, 0), "config", "genesis.json"))
 	if err != nil {
-		return 0, fmt.Errorf("cannot read the committed validator set: %v", err)
+		return 0, nil, fmt.Errorf("cannot read the committed validator set: %v", err)
 	}
 	if n := len(p.Validators); n > 0 {
-		return n, nil
+		ids := make([]string, n)
+		for i, v := range p.Validators {
+			ids[i] = validatorIdentity(v)
+		}
+		return n, ids, nil
 	}
-	return defaultValidatorCount, nil
+	return defaultValidatorCount, nil, nil
+}
+
+// committedParamsFromLive reads the committed Params from the first reachable
+// endpoint, each of which is a running validator's mesh /state. A dead or
+// unreadable validator is skipped for the next one: one slow node must not
+// blind the supervisor to the committed set.
+func committedParamsFromLive(urls []string, timeout time.Duration) (Params, error) {
+	cl := &http.Client{Timeout: timeout}
+	var firstErr error
+	for _, url := range urls {
+		resp, err := cl.Get(url)
+		if err != nil {
+			if firstErr == nil {
+				firstErr = err
+			}
+			continue
+		}
+		var out struct {
+			Params Params `json:"params"`
+		}
+		err = json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&out)
+		status := resp.Status
+		resp.Body.Close()
+		if err == nil && resp.StatusCode == http.StatusOK {
+			return out.Params, nil
+		}
+		if err == nil {
+			err = fmt.Errorf("GET %s: %s", url, status)
+		}
+		if firstErr == nil {
+			firstErr = err
+		}
+	}
+	if firstErr != nil {
+		return Params{}, fmt.Errorf("cannot read the committed validator set: %v", firstErr)
+	}
+	return Params{}, fmt.Errorf("cannot read the committed validator set: no validator reachable")
 }
 
 // gatewayMux builds the gateway's HTTP handler.  See the file comment for what
@@ -291,7 +341,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 		}
 		switch action {
 		case "stop":
-			d.sup.stop(n - 1)
+			d.sup.stopHeld(n - 1)
 		case "start":
 			if err := d.sup.start(n - 1); err != nil {
 				writeJSON(w, 500, map[string]string{"error": err.Error()})

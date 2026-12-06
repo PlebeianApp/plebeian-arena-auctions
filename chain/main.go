@@ -74,6 +74,16 @@ type supervisor struct {
 	n     int
 	procs []*exec.Cmd
 	want  []bool
+	// ids is the stable identity (verdict pubkey) of each slot's roster member,
+	// so a live poll can tell an appended member (start slot N) from a re-index
+	// (a slot's member changed and must be restarted under the new identity).
+	// It is guarded by mu.
+	ids []string
+	// held marks a slot the OPERATOR stopped through the -demo-controls route. The
+	// live widening loop must not undo a deliberate stop, so it leaves a held
+	// slot alone until an explicit start clears the mark; a slot that merely
+	// crashed (never stopped) is not held and is restarted. Guarded by mu.
+	held []bool
 	// relays and commitMax are the gateway's per-node flags, kept so a validator
 	// restarted through the demo control comes back with the SAME command line
 	// (see nodeArgs).
@@ -101,6 +111,13 @@ const defaultValidatorCount = 4
 // count is how many validators this supervisor runs: the committed set's
 // width when one was supplied, the legacy four otherwise.
 func (s *supervisor) count() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.countLocked()
+}
+
+// countLocked is count for callers that already hold s.mu (startWith/ensure).
+func (s *supervisor) countLocked() int {
 	if s.n > 0 {
 		return s.n
 	}
@@ -108,14 +125,23 @@ func (s *supervisor) count() int {
 }
 
 // ensure sizes the process table to the set. It is called under s.mu by
-// startWith; a supervisor built by a test (which never starts a process) may
-// leave procs nil, and running/stop treat a nil table as "no such slot" rather
-// than indexing it.
+// startWith and reconcile; a supervisor built by a test (which never starts a
+// process) may leave procs nil, and running/stop treat a nil table as "no such
+// slot" rather than indexing it.
 func (s *supervisor) ensure() {
 	if s.procs == nil {
-		n := s.count()
+		n := s.countLocked()
 		s.procs = make([]*exec.Cmd, n)
 		s.want = make([]bool, n)
+		s.held = make([]bool, n)
+	}
+	// A supervisor built with a table but no intent/held vectors (a test) must
+	// not index past them when it starts a slot.
+	if len(s.want) != len(s.procs) {
+		s.want = make([]bool, len(s.procs))
+	}
+	if len(s.held) != len(s.procs) {
+		s.held = make([]bool, len(s.procs))
 	}
 }
 
@@ -181,11 +207,14 @@ func (s *supervisor) startWith(i int, args []string) error {
 		return err
 	}
 	s.procs[i], s.want[i] = cmd, true
+	s.held[i] = false
 	go func() {
 		cmd.Wait()
 		lf.Close()
 		s.mu.Lock()
-		if s.procs[i] == cmd {
+		// The slot may have been truncated by a live widening while this
+		// process was exiting; indexing past the table would panic.
+		if i < len(s.procs) && s.procs[i] == cmd {
 			s.procs[i] = nil
 		}
 		s.mu.Unlock()
@@ -193,7 +222,15 @@ func (s *supervisor) startWith(i int, args []string) error {
 	return nil
 }
 
-func (s *supervisor) stop(i int) {
+func (s *supervisor) stop(i int) { s.stopWith(i, false) }
+
+// stopHeld is stop for the -demo-controls route: it remembers that the
+// OPERATOR stopped this slot, so the live widening loop does not undo it. The
+// plain stop is used by reconcile (a re-indexed slot must come back) and by
+// shutdown, neither of which is operator intent.
+func (s *supervisor) stopHeld(i int) { s.stopWith(i, true) }
+
+func (s *supervisor) stopWith(i int, byOperator bool) {
 	s.mu.Lock()
 	if i < 0 || i >= len(s.procs) {
 		s.mu.Unlock()
@@ -201,6 +238,9 @@ func (s *supervisor) stop(i int) {
 	}
 	cmd := s.procs[i]
 	s.want[i] = false
+	if byOperator {
+		s.held[i] = true
+	}
 	s.mu.Unlock()
 	if cmd == nil {
 		return
@@ -223,6 +263,13 @@ func (s *supervisor) stop(i int) {
 	case <-done:
 	case <-time.After(8 * time.Second):
 		cmd.Process.Kill()
+		// Wait for the reaper goroutine to clear the slot: a following live
+		// widening may truncate the table, and dropping a slot whose process
+		// is still exiting would orphan it.
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+		}
 	}
 }
 
@@ -233,6 +280,175 @@ func (s *supervisor) running(i int) bool {
 		return false
 	}
 	return s.procs[i] != nil
+}
+
+const (
+	// livePollInterval is how often a RUNNING gateway re-reads the committed
+	// validator set. One second is far below the block time, so a member
+	// admitted by a committed fact is running shortly afterwards.
+	livePollInterval = time.Second
+	// livePollTimeout bounds one committed-state read: a hung node must not
+	// stall the poll that keeps every other validator healthy.
+	livePollTimeout = 2 * time.Second
+)
+
+// validatorIdentity is the stable identity of a roster seat: its verdict
+// pubkey. Two polls that name the same member at the same index compare equal,
+// so a live widening can tell an append from a re-index.
+func validatorIdentity(v ValidatorKey) string {
+	if v.Pubkey != "" {
+		return strings.ToLower(strings.TrimSpace(v.Pubkey))
+	}
+	return strings.ToLower(strings.TrimSpace(v.ConsensusPubkey))
+}
+
+// committedParams reads the committed Params from the first reachable RUNNING
+// validator's /state. It is the live counterpart of gatewayValidatorCount,
+// which reads genesis.json once before any process starts.
+func (s *supervisor) committedParams() (Params, error) {
+	n := s.count()
+	urls := make([]string, 0, n)
+	for i := 0; i < n; i++ {
+		if s.running(i) {
+			urls = append(urls, validatorURL(s.meshHost, i)+"/state")
+		}
+	}
+	if len(urls) == 0 {
+		return Params{}, fmt.Errorf("no validator running")
+	}
+	return committedParamsFromLive(urls, livePollTimeout)
+}
+
+// widenOnce applies one poll: read the committed Params and reconcile the
+// process table. A read failure is returned untouched, so the caller can keep
+// every healthy validator running.
+func (s *supervisor) widenOnce(read func() (Params, error)) (started, stopped []int, err error) {
+	p, err := read()
+	if err != nil {
+		return nil, nil, err
+	}
+	if len(p.Validators) == 0 {
+		// A legacy chain has no committed roster to derive a width from: keep
+		// the startup table rather than shrink to zero.
+		return nil, nil, nil
+	}
+	ids := make([]string, len(p.Validators))
+	for i, v := range p.Validators {
+		ids[i] = validatorIdentity(v)
+	}
+	started, stopped = s.reconcile(ids)
+	return started, stopped, nil
+}
+
+// watchCommitted polls the committed Params until done is closed and applies
+// each poll's delta. It is what makes a RUNNING gateway pick up a validator
+// admitted after it started: the startup table is the baseline, and every poll
+// only ADDS or REMOVES the members the committed roster changed.
+func (s *supervisor) watchCommitted(interval time.Duration, done <-chan struct{}) {
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-done:
+			return
+		case <-ticker.C:
+			started, stopped, err := s.widenOnce(s.committedParams)
+			if err != nil {
+				// A failed poll is not evidence the set shrank: keep every
+				// healthy validator running and retry on the next tick.
+				log.Printf("gateway: cannot read the committed validator set (keeping %d validators running): %v", s.count(), err)
+				continue
+			}
+			for _, i := range stopped {
+				log.Printf("gateway: validator %d stopped: the committed roster no longer names it", i+1)
+			}
+			for _, i := range started {
+				log.Printf("gateway: validator %d started: the committed roster now has %d validators", i+1, s.count())
+			}
+		}
+	}
+}
+
+// reconcile applies one poll's roster to the process table: it starts slots the
+// roster names that are not running, stops slots the roster no longer names (or
+// names with a different identity), and leaves every other process untouched.
+//
+// The set is positional (-i is a roster index), so a slot whose identity moved
+// is restarted under the new identity: an addition appends, but a removal in
+// the middle re-indexes the seats after it.
+func (s *supervisor) reconcile(ids []string) (started, stopped []int) {
+	s.mu.Lock()
+	s.ensure()
+	oldN := len(s.procs)
+	oldIDs := append([]string(nil), s.ids...)
+
+	var toStop []int
+	for i := 0; i < oldN; i++ {
+		if i >= len(ids) {
+			if s.procs[i] != nil {
+				toStop = append(toStop, i)
+			}
+			continue
+		}
+		// An empty identity is a legacy roster member that never bound a
+		// consensus key; it cannot be compared, so leave it alone.
+		if i < len(oldIDs) && oldIDs[i] != "" && ids[i] != "" && oldIDs[i] != ids[i] && s.procs[i] != nil {
+			toStop = append(toStop, i)
+		}
+	}
+	s.mu.Unlock()
+
+	for _, i := range toStop {
+		s.stop(i)
+		if s.running(i) {
+			// A process that will not die stays in the table; do not drop its
+			// slot and orphan it. The next poll retries.
+			log.Printf("gateway: validator %d did not stop; keeping the %d-validator table", i+1, oldN)
+			return started, stopped
+		}
+		stopped = append(stopped, i)
+	}
+
+	s.mu.Lock()
+	// Truncate only slots that are dead. count and len(procs) stay equal, so
+	// stopSupervisor cannot miss a slot at shutdown.
+	for len(s.procs) > len(ids) && s.procs[len(s.procs)-1] == nil {
+		s.procs = s.procs[:len(s.procs)-1]
+		s.want = s.want[:len(s.want)-1]
+		s.held = s.held[:len(s.held)-1]
+	}
+	if len(s.procs) > len(ids) {
+		// A slot that refused to die is still in the table; keep the old width
+		// and retry on the next poll rather than orphan it.
+		s.mu.Unlock()
+		return started, stopped
+	}
+	if len(s.procs) < len(ids) {
+		s.procs = append(s.procs, make([]*exec.Cmd, len(ids)-len(s.procs))...)
+		s.want = append(s.want, make([]bool, len(ids)-len(s.want))...)
+		s.held = append(s.held, make([]bool, len(ids)-len(s.held))...)
+	}
+	s.n = len(ids)
+	s.ids = append([]string(nil), ids...)
+	held := append([]bool(nil), s.held...)
+	s.mu.Unlock()
+
+	for i := 0; i < len(ids); i++ {
+		if held[i] {
+			// The operator stopped this validator from the demo route; the
+			// committed roster does not overrule a deliberate stop.
+			continue
+		}
+		if s.running(i) {
+			continue
+		}
+		if err := s.start(i); err != nil {
+			log.Printf("gateway: validator %d failed to start: %v", i+1, err)
+			continue
+		}
+		started = append(started, i)
+	}
+	return started, stopped
 }
 
 var client = &http.Client{Timeout: 4 * time.Second}
@@ -293,14 +509,22 @@ func cmdGateway(args []string) {
 	// genesis app_state. It is not a flag: a flag could disagree with the chain
 	// being supervised, and every other fan-out on the node is derived from
 	// committed state. A legacy genesis with no roster keeps four.
-	nVals, err := gatewayValidatorCount(*root)
+	nVals, ids, err := gatewayValidatorSet(*root)
 	if err != nil {
 		log.Fatalf("gateway: %v", err)
 	}
-	sup := &supervisor{root: *root, bin: bin, logs: filepath.Dir(*root), n: nVals, relays: relays, commitMax: *commitMaxInterval, meshHost: *meshHost, meshPeers: *meshPeers}
+	sup := &supervisor{root: *root, bin: bin, logs: filepath.Dir(*root), n: nVals, ids: ids, relays: relays, commitMax: *commitMaxInterval, meshHost: *meshHost, meshPeers: *meshPeers}
 	for i := 0; i < sup.count(); i++ {
 		check(sup.start(i))
 	}
+
+	// LIVE WIDENING: the table above is the STARTUP baseline. From here on a
+	// poll of the validators' committed Params starts a validator admitted by a
+	// membership fact (and stops one the roster drops) with no restart of the
+	// gateway. A failed poll only logs: it never stops a healthy validator.
+	pollDone := make(chan struct{})
+	defer close(pollDone)
+	go sup.watchCommitted(livePollInterval, pollDone)
 
 	// A deployed role: supervise the validators and stop them on SIGTERM/SIGINT.
 	// There is no HTTP server and no route to register.
