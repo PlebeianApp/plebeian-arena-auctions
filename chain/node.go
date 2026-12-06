@@ -223,6 +223,11 @@ func cmdInit(args []string) {
 	os.RemoveAll(*root)
 	var vals []types.GenesisValidator
 	var nodeIDs []string
+	// STAGE F: the same ed25519 public key goes into the genesis validator set
+	// AND into the app_state roster (ValidatorKey.ConsensusPubkey). The two
+	// surfaces are written from one source here, which is what lets InitChain
+	// verify them against each other instead of guessing a mapping.
+	var consensusKeys []string
 	for i := 0; i < *nVals; i++ {
 		home := homeOf(*root, i)
 		c := nodeConfig(home, i, "", net.JoinHostPort(defaultBindHost, strconv.Itoa(p2pPort(i))), net.JoinHostPort(defaultBindHost, strconv.Itoa(rpcPort(i))))
@@ -235,7 +240,8 @@ func cmdInit(args []string) {
 		check(err)
 		nodeIDs = append(nodeIDs, string(nk.ID()))
 		pub, _ := pv.GetPubKey()
-		vals = append(vals, types.GenesisValidator{Address: pub.Address(), PubKey: pub, Power: 10, Name: validatorLabel(i)})
+		consensusKeys = append(consensusKeys, hex.EncodeToString(pub.Bytes()))
+		vals = append(vals, types.GenesisValidator{Address: pub.Address(), PubKey: pub, Power: consensusPower, Name: validatorLabel(i)})
 	}
 	// FROST key ceremony: N shares of one escrow key, M needed to sign. Each share
 	// is written only to its own validator's home. (On a single host the operator
@@ -301,7 +307,7 @@ func cmdInit(args []string) {
 		check(err)
 		kb, _ := json.MarshalIndent(verdictKeyFile{Pubkey: NostrPubkeyHex(sk), Secret: hex.EncodeToString(sk.Serialize())}, "", " ")
 		check(os.WriteFile(filepath.Join(homeOf(*root, i), "config", "verdict_key.json"), kb, 0o600))
-		roster = append(roster, ValidatorKey{Pubkey: NostrPubkeyHex(sk), Name: validatorLabel(i), Index: i + 1})
+		roster = append(roster, ValidatorKey{Pubkey: NostrPubkeyHex(sk), Name: validatorLabel(i), Index: i + 1, ConsensusPubkey: consensusKeys[i]})
 	}
 	params := Params{MintURL: *mint, KeysetID: kid, Keys: keys.Keysets[0].Keys, InputFeePpk: keys.Keysets[0].InputFeePpk, GroupKey: groupKey, FrostPublic: pkp, ValidatorNames: validatorNames(*nVals),
 		// Spec §10: MinWindowSec 60, MaxWindowSec 900, settlement_safety 900,
@@ -519,14 +525,27 @@ func cmdNode(args []string) {
 	if cerr != nil {
 		log.Fatalf("%s: cannot resolve the chain's current cohort: %v", validatorLabel(i), cerr)
 	}
-	fk, keyPath, err := loadShareForCohort(home, curCohort, myPub, i)
+	fk, keyPath, required, err := startupShare(home, curCohort, myPub, i)
 	if err != nil {
 		log.Fatalf("%s: %v", validatorLabel(i), err)
 	}
-	// Say WHERE the key came from and which cohort it belongs to, so "which key
-	// is this node actually signing with" is answerable from the startup log
-	// alone rather than by reading the filesystem and guessing.
-	log.Printf("%s: FROST share %s (cohort %s, participant %d, group %s)", validatorLabel(i), keyPath, curCohort.ID, fk.Participant, shortHex(fk.GroupKey))
+	if required {
+		// Say WHERE the key came from and which cohort it belongs to, so "which
+		// key is this node actually signing with" is answerable from the startup
+		// log alone rather than by reading the filesystem and guessing.
+		log.Printf("%s: FROST share %s (cohort %s, participant %d, group %s)", validatorLabel(i), keyPath, curCohort.ID, fk.Participant, shortHex(fk.GroupKey))
+	} else {
+		// STAGE F: a validator admitted to a LATER cohort has no share in the
+		// cohort the chain is on at its first start -- and must not have one:
+		// the shares of cohort-1 belong to its members. Refusing to start until
+		// the fact commits would make a live addition impossible, because the
+		// node that must receive blocks (and replay the fact) could not run.
+		// Every /frost/* handler re-loads the share for the cohort it is asked
+		// about (loadShareForCohort), so this node signs the moment its own
+		// cohort exists in committed state -- no restart.
+		log.Printf("%s: not a member of cohort %s (group %s): starting as a full node; it will sign for the cohort that names it, which the /frost handlers load per request",
+			validatorLabel(i), curCohort.ID, shortHex(curCohort.GroupKey))
+	}
 	logger := cmtlog.NewFilter(cmtlog.NewTMLogger(cmtlog.NewSyncWriter(os.Stdout)), cmtlog.AllowError())
 	// THE ANCHOR SEAM IS WIRED HERE -- BEFORE node.NewNode, and UNCONDITIONALLY.
 	// Both halves of that sentence are load-bearing:

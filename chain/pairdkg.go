@@ -164,11 +164,18 @@ func runDKGSide(r dkgRun) (dkgRunResult, error) {
 		dest = filepath.Join(r.Home, "config", "cohorts", r.Cohort, "frost_key.json")
 	}
 	wf := struct {
-		Cohort    string          `json:"cohort"`
-		GroupKey  string          `json:"group_key"`
-		KeyPkg    json.RawMessage `json:"key_package"`
-		PublicPkg json.RawMessage `json:"public_key_package"`
-	}{Cohort: r.Cohort, GroupKey: f.GroupKey, KeyPkg: f.KeyPackage, PublicPkg: f.PublicKeyP}
+		Cohort string `json:"cohort"`
+		// Participant is the FROST participant index this share belongs to. It
+		// is written here so the NODE can refuse a share that was placed in the
+		// wrong home (frost.go scanCohortShares checks it against the index
+		// derived from the committed roster). It is a label, not the identity:
+		// the roster is what chooses, and an older file that carries no label
+		// (0) is still accepted.
+		Participant int             `json:"participant"`
+		GroupKey    string          `json:"group_key"`
+		KeyPkg      json.RawMessage `json:"key_package"`
+		PublicPkg   json.RawMessage `json:"public_key_package"`
+	}{Cohort: r.Cohort, Participant: r.ID, GroupKey: f.GroupKey, KeyPkg: f.KeyPackage, PublicPkg: f.PublicKeyP}
 	blob, err := json.Marshal(wf)
 	if err != nil {
 		return dkgRunResult{}, fmt.Errorf("dkg: cannot encode this participant's key record: %v", err)

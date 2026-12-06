@@ -143,6 +143,23 @@ type ValidatorKey struct {
 	Pubkey string `json:"pubkey"` // x-only Nostr pubkey (64 lowercase hex)
 	Name   string `json:"name"`
 	Index  int    `json:"index"` // 1..N
+	// ConsensusPubkey is the ed25519 PUBLIC key of the CometBFT validator that
+	// this roster member IS -- 64 lowercase hex, the same value the pairing
+	// wire calls consensus_pubkey (pairing.go, PairAnnounceContent) and the
+	// same one the node's config/priv_validator_key.json holds. Without it the
+	// app knows who may SIGN a verdict but not who may PRODUCE A BLOCK, and a
+	// member admitted to the FROST roster would be a co-signer and nothing
+	// else -- the shape the owner's ruling forbids.
+	//
+	// It is COMMITTED (inside Params, hence inside the app hash), so the
+	// consensus set FinalizeBlock derives is a pure function of committed
+	// state on every node. Empty on a genesis written before this field
+	// existed; InitChain then has nothing to bind and says so.
+	//
+	// omitempty and appended LAST are load-bearing, for the reason Cohorts
+	// states in app.go: a Params that never carried the field must re-encode
+	// byte-identically, or snapshot.go's re-encode check would refuse it.
+	ConsensusPubkey string `json:"consensusPubkey,omitempty"`
 }
 
 // Roster returns the validator pubkeys as a set, for the client-side check.

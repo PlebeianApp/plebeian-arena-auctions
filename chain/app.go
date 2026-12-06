@@ -661,6 +661,21 @@ func (a *App) InitChain(_ context.Context, req *abci.InitChainRequest) (*abci.In
 	if err := json.Unmarshal(req.AppStateBytes, &a.st.Params); err != nil {
 		return nil, fmt.Errorf("bad app_state: %w", err)
 	}
+	// STAGE F: the app's roster and the genesis validator set are the same
+	// identities, and this is the only place genesis can say so. A mismatch is
+	// refused BEFORE the state is published: running two disagreeing surfaces
+	// is precisely the defect the ruling names.
+	//
+	// The response carries NO validator list. The genesis set is the one every
+	// peer started from, and CometBFT treats a non-empty InitChainResponse
+	// .Validators as a REPLACEMENT for it -- so returning the same list would
+	// add a second, redundant authority over the opening set, and returning a
+	// different one would silently contradict the file the peers agree on.
+	// Recording and checking is the app's job here; changing the set is
+	// FinalizeBlock's.
+	if err := checkGenesisConsensus(a.st.Params.Validators, req.Validators); err != nil {
+		return nil, err
+	}
 	a.committed = a.st.canonical()
 	return &abci.InitChainResponse{}, nil
 }
@@ -1616,6 +1631,14 @@ func (a *App) FinalizeBlock(_ context.Context, req *abci.FinalizeBlockRequest) (
 	now := req.Time.Unix()
 	s.Height, s.Time = req.Height, now
 	s.closeDue(now, req.Height)
+	// STAGE F: the consensus set BEFORE this block, derived from committed
+	// state. The delta emitted at the end is `after - before`; nothing is
+	// remembered between blocks, so a node replaying from genesis (the joining
+	// node) derives exactly what the live nodes did.
+	beforeConsensus, err := consensusSetFromRoster(s.Params.Validators)
+	if err != nil {
+		return nil, fmt.Errorf("consensus set before block %d: %w", req.Height, err)
+	}
 	res := make([]*abci.ExecTxResult, len(req.Txs))
 	lines := make([]ledgerLine, 0, len(req.Txs))
 	for i, tx := range req.Txs {
@@ -1671,12 +1694,21 @@ func (a *App) FinalizeBlock(_ context.Context, req *abci.FinalizeBlockRequest) (
 		lines = append(lines, ledgerLine{Height: req.Height, Time: now, Kind: ev.Kind, Event: ev.ID, Result: "ok", Tx: json.RawMessage(tx)})
 	}
 	a.pendLines = lines
+	// STAGE F: the consensus set AFTER this block, derived from the same
+	// committed state, and the exact delta CometBFT must apply. An empty delta
+	// is the normal case: a validator set changes only on the block that
+	// commits a membership fact (applyMembership is the sole writer of
+	// Params.Validators outside InitChain).
+	afterConsensus, err := consensusSetFromRoster(s.Params.Validators)
+	if err != nil {
+		return nil, fmt.Errorf("consensus set after block %d: %w", req.Height, err)
+	}
 	// One serialisation per block: the app hash is the SHA-256 of the same
 	// canonical JSON that Commit publishes (identical to s.hash()).
 	b := s.canonical()
 	h := sha256.Sum256(b)
 	a.appHash, a.pending = h[:], b
-	return &abci.FinalizeBlockResponse{TxResults: res, AppHash: a.appHash}, nil
+	return &abci.FinalizeBlockResponse{TxResults: res, AppHash: a.appHash, ValidatorUpdates: consensusUpdates(beforeConsensus, afterConsensus)}, nil
 }
 
 func (a *App) Commit(context.Context, *abci.CommitRequest) (*abci.CommitResponse, error) {

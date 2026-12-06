@@ -237,6 +237,35 @@ func loadShareForCohort(home string, c Cohort, myPub string, posIdx int) (frostK
 	return loadShareForGroup(home, c.GroupKey, c.Members, myPub, posIdx)
 }
 
+// startupShare decides what a node needs BEFORE it has committed anything.
+//
+// A node that IS a member of the cohort the chain is on must hold its share, or
+// it cannot sign and the failure belongs at startup where an operator sees it.
+//
+// A node that is NOT a member must not be refused: a validator admitted to a
+// LATER cohort holds shares for that cohort only (its share of the new group,
+// written by `arena dkg` under config/cohorts/<cohort>/), and the shares of the
+// cohort it is joining never belonged to it. Fatalling here made a live
+// addition impossible -- the joining node could not start, so it could not
+// block-sync and could not replay the very fact that admits it. required=false
+// says "start as a full node"; the /frost/* handlers resolve a share per cohort
+// per request, so the node signs as soon as its cohort is committed, with no
+// restart.
+func startupShare(home string, c Cohort, myPub string, posIdx int) (fk frostKeyFile, src string, required bool, err error) {
+	member := false
+	for _, m := range c.Members {
+		if strings.EqualFold(m.Pubkey, myPub) {
+			member = true
+			break
+		}
+	}
+	if !member {
+		return frostKeyFile{}, "", false, nil
+	}
+	fk, src, err = loadShareForCohort(home, c, myPub, posIdx)
+	return fk, src, true, err
+}
+
 // loadShareForGroup selects this node's FROST share for a given group key and
 // roster.
 //
@@ -336,6 +365,7 @@ func scanCohortShares(dir, groupKey string, roster []ValidatorKey, myPub string)
 	idx, inRoster := validatorIndexIn(roster, myPub)
 
 	var seen []string
+	var misaddressed error
 	for _, e := range entries {
 		if !e.IsDir() {
 			continue
@@ -356,8 +386,21 @@ func scanCohortShares(dir, groupKey string, roster []ValidatorKey, myPub string)
 		if !inRoster {
 			return frostKeyFile{}, "", true, fmt.Errorf("cohort %q is the chain's cohort, but this node's identity %s is not in the committed roster — it cannot sign for a set it is not a member of", e.Name(), shortHex(myPub))
 		}
+		// The share must be FOR this node. The choice is still the roster's
+		// derived index; the file's label is only a cross-check, and a file
+		// with no label (written by an older `arena dkg`) is accepted as before.
+		// Without this a share placed in the wrong home is loaded silently and
+		// the node signs with another participant's secret -- every partial
+		// signature invalid, and the failure looks like a signing fault.
+		if fk.Participant != 0 && fk.Participant != idx {
+			misaddressed = fmt.Errorf("%s belongs to participant %d, but this node is participant %d in the roster", path, fk.Participant, idx)
+			continue
+		}
 		fk.Participant = idx
 		return fk, path, true, nil
+	}
+	if misaddressed != nil {
+		return frostKeyFile{}, "", true, misaddressed
 	}
 
 	if len(seen) == 0 {

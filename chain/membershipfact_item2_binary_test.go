@@ -109,6 +109,11 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 		t.Fatal("no private key for the first roster member")
 	}
 	joinerSk, joiner := newNostrKey(t)
+	// STAGE F: the joiner must arrive with its ed25519 consensus key, because
+	// on this chain the roster binds one for every member and a member without
+	// one would sign but never produce a block. The two existing members keep
+	// the keys `arena init` wrote into their roster entries.
+	joinerConsensus := stageFConsensusKey(t)
 	request := strings.Repeat("5a", 32)
 
 	// The fact: a second cohort of three members (both current validators plus
@@ -140,9 +145,9 @@ func TestItem2BinaryFactCommitsOverLoopbackRPC(t *testing.T) {
 		return out
 	}
 	members := []ValidatorKey{
-		{Pubkey: chain.Validators[0].Pubkey, Name: "v1", Index: 1},
-		{Pubkey: chain.Validators[1].Pubkey, Name: "v2", Index: 2},
-		{Pubkey: joiner, Name: "v3", Index: 3},
+		chain.Validators[0],
+		chain.Validators[1],
+		{Pubkey: joiner, Name: "v3", Index: 3, ConsensusPubkey: joinerConsensus},
 	}
 
 	// THE APPROVAL ROUND RUNS BEFORE ANY ANCHOR IS CHOSEN (spec §7.5). The

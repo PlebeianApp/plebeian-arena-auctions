@@ -58,8 +58,11 @@ const (
 	// base64-encoded accept content under pairContentMaxBytes.  A larger
 	// genesis is served from the node instead (see pairGenesisHandler).
 	pairGenesisInlineMaxBytes = 2 << 10
-	// pairValidatorPower is the power both parties get in the joint genesis.
-	pairValidatorPower = 10
+	// pairValidatorPower is the power both parties get in the joint genesis. It
+	// is the ONE shared value (consensus.go), not a second literal: a genesis
+	// validator and a joiner must carry identical power, and two constants that
+	// happen to agree today are the drift the equality rule forbids.
+	pairValidatorPower = consensusPower
 	// pairChainID is the chain id of a genesis formed without a template.  A
 	// template (-genesis) carries its own chain id.
 	pairChainID = "arena-auctions-fake-sats"

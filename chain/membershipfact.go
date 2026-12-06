@@ -50,6 +50,7 @@ import (
 	"fmt"
 	"sort"
 	"strconv"
+	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
 )
@@ -393,9 +394,24 @@ func (c *MembershipFactContent) checkMembers() error {
 	}
 	seenPub := make(map[string]bool, len(c.Members))
 	seenIndex := make(map[int]bool, len(c.Members))
+	seenConsensus := make(map[string]bool, len(c.Members))
 	for i, m := range c.Members {
 		if !lowerHex(m.Pubkey, 64) {
 			return fmt.Errorf("%w: member %d pubkey %q is not 64 lowercase hex", ErrMembershipBadMember, i, m.Pubkey)
+		}
+		// STAGE F: the consensus key travels in the member list because it is
+		// the roster's statement of WHO produces this seat's blocks. It is
+		// inside the admission digest (membershipAdmission embeds
+		// []ValidatorKey), so every pre-change validator signs it.
+		if m.ConsensusPubkey != "" {
+			key := strings.ToLower(strings.TrimSpace(m.ConsensusPubkey))
+			if !lowerHex(key, 64) {
+				return fmt.Errorf("%w: member %d consensusPubkey %q is not 64 lowercase hex", ErrMembershipBadMember, i, m.ConsensusPubkey)
+			}
+			if seenConsensus[key] {
+				return fmt.Errorf("%w: consensus key %s is named by more than one member", ErrMembershipBadMember, shortHex(key))
+			}
+			seenConsensus[key] = true
 		}
 		if m.Index < 1 || m.Index > c.Max {
 			return fmt.Errorf("%w: member %s index %d is outside 1..%d", ErrMembershipBadMember, m.Pubkey, m.Index, c.Max)
@@ -594,6 +610,14 @@ func (s *State) checkMembershipAgainstState(c *MembershipFactContent, env member
 	}
 	if groupKeyX(p.GroupKey) == x {
 		return fmt.Errorf("%w: %s is the chain's current (pre-change) key", ErrMembershipKeyCollision, x)
+	}
+	// STAGE F: the consensus half. An addition must leave the roster and the
+	// CometBFT validator set equal, so every new member has to name its
+	// block-producing key once the chain binds them, and no existing member's
+	// key may move. Evaluated HERE, before anything mutates, so a refusal
+	// leaves Params byte-identical.
+	if err := checkConsensusBinding(c, p.Validators); err != nil {
+		return err
 	}
 	return checkMembershipAnchor(c, env)
 }

@@ -186,6 +186,13 @@ func buildPairParams(in pairParamsIn) (Params, error) {
 		if !lowerHex(p.RosterPubkey, 64) {
 			return Params{}, fmt.Errorf("%w: roster pubkey %q of party %d is not 64 lowercase hex", ErrPairParamsMissing, p.RosterPubkey, i)
 		}
+		// STAGE F: the party's consensus_pubkey is the key its CometBFT
+		// validator entry is keyed on; it is on the pairing wire already
+		// (PairAnnounceContent.ConsensusPubkey), so the app_state roster names
+		// it instead of the app having to invent a mapping later.
+		if !lowerHex(p.ConsensusPubkey, 64) {
+			return Params{}, fmt.Errorf("%w: consensus pubkey %q of party %d is not 64 lowercase hex", ErrPairParamsMissing, p.ConsensusPubkey, i)
+		}
 		if seen[p.RosterPubkey] {
 			return Params{}, fmt.Errorf("%w: the two parties name the same roster key %s", ErrPairParamsMissing, p.RosterPubkey)
 		}
@@ -193,7 +200,7 @@ func buildPairParams(in pairParamsIn) (Params, error) {
 		if err := checkPairValidatorName(p.Name); err != nil {
 			return Params{}, err
 		}
-		roster = append(roster, ValidatorKey{Pubkey: p.RosterPubkey, Name: p.Name, Index: i + 1})
+		roster = append(roster, ValidatorKey{Pubkey: p.RosterPubkey, Name: p.Name, Index: i + 1, ConsensusPubkey: p.ConsensusPubkey})
 		names = append(names, p.Name)
 	}
 	params := Params{
