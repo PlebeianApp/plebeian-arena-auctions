@@ -46,7 +46,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -115,6 +117,21 @@ var (
 	// hex. Stage B verifies the received genesis against it, so an unusable
 	// value would make the genesis unverifiable.
 	ErrPairInvalidGenesisHash = errors.New("pair_invalid_genesis_sha256")
+	// ErrPairBadNodeID: node_id is not a CometBFT node id (40 lowercase hex).
+	// peers.txt is `id@host:port`; a malformed id would be written and then
+	// silently dropped by CometBFT's parser, leaving a single-node network.
+	ErrPairBadNodeID = errors.New("pair_bad_node_id")
+	// ErrPairBadP2PAddr: p2p_addr is not host:port. It is the address the peer's
+	// CometBFT listener is dialled at, so a portless value is unusable.
+	ErrPairBadP2PAddr = errors.New("pair_bad_p2p_addr")
+	// ErrPairBadDKGAddr: dkg_addr is not host:port, yet it names where the peer's
+	// ceremony listener is reached.
+	ErrPairBadDKGAddr = errors.New("pair_bad_dkg_addr")
+	// ErrPairBootFieldsMissing: a genesis that is meant to be BOOTED was asked
+	// for from a request/announce that names no CometBFT node id. The genesis
+	// would be formed and then the peer could never be dialled -- one machine
+	// alone, producing no blocks. Refused BEFORE the genesis is written.
+	ErrPairBootFieldsMissing = errors.New("pair_boot_fields_missing")
 )
 
 // pairContentMaxBytes bounds a pairing event's content, copied from Item 5's
@@ -130,6 +147,26 @@ const pairValidatorNameMax = 64
 // ---------------------------------------------------------------------------
 // Announce.
 
+// PairBoot is the public boot information a pair must exchange for CometBFT to
+// form ONE network: the machine's node id (the id peers.txt names it by), the
+// address its p2p listener is dialled at, and the address its DKG listener is
+// reached at. Every field is PUBLIC.
+//
+// WHY IT IS ON THE WIRE AT ALL. Stage B carried roster_pubkey, fips_pubkey and
+// consensus_pubkey, which are enough to write a genesis and not enough to START
+// a node: peers.txt is CometBFT's `id@host:port`, and neither the id nor the
+// address could be derived from a consensus key. Without it two validators each
+// boot a network of one and never produce a block.
+//
+// 🔐 It can carry no secret: the CometBFT node key and the FROST share are
+// generated LOCALLY from the home (ensurePairNodeKey, runDKGSide), and only the
+// public id/address leaves. A PairBoot has no private field.
+type PairBoot struct {
+	NodeID  string
+	P2PAddr string
+	DKGAddr string
+}
+
 // PairAnnounceContent is the exact content JSON of a kind-1457 announce.
 //
 // fips_pubkey and consensus_pubkey are PUBLIC keys in hex: the joiner
@@ -142,7 +179,13 @@ type PairAnnounceContent struct {
 	FIPSPubkey      string `json:"fips_pubkey"`
 	ConsensusPubkey string `json:"consensus_pubkey"`
 	ValidatorName   string `json:"validator_name"`
-	At              int64  `json:"at"`
+	// NodeID, P2PAddr and DKGAddr are STAGE E's boot information (PairBoot).
+	// They are optional on the wire so a Stage A announce still parses, but a
+	// genesis meant to be booted REFUSES a request that carries none of them.
+	NodeID  string `json:"node_id,omitempty"`
+	P2PAddr string `json:"p2p_addr,omitempty"`
+	DKGAddr string `json:"dkg_addr,omitempty"`
+	At      int64  `json:"at"`
 }
 
 // PairAnnounce is a parsed, signature-verified announce. Signer is the event's
@@ -156,8 +199,16 @@ type PairAnnounce struct {
 	FIPSPubkey      string
 	ConsensusPubkey string
 	ValidatorName   string
+	NodeID          string
+	P2PAddr         string
+	DKGAddr         string
 	At              int64
 	Event           Event
+}
+
+// Boot renders the announce's boot information.
+func (a *PairAnnounce) Boot() PairBoot {
+	return PairBoot{NodeID: a.NodeID, P2PAddr: a.P2PAddr, DKGAddr: a.DKGAddr}
 }
 
 // FIPSNpub renders the wire hex as the npub an operator adds to a mesh ACL.
@@ -174,6 +225,13 @@ func (a *PairAnnounce) FIPSNpub() (string, error) {
 // before it reaches the content, for the same relay-policy reason as
 // BuildJoinRequestEvent (a bare npub in content is blockable).
 func BuildPairAnnounceEvent(sk *btcec.PrivateKey, fipsNpub, consensusPubkey, validatorName string, at int64) (*Event, error) {
+	return BuildPairAnnounceEventWithBoot(sk, fipsNpub, consensusPubkey, validatorName, PairBoot{}, at)
+}
+
+// BuildPairAnnounceEventWithBoot is Stage A's announce plus STAGE E's boot
+// information. The node id and addresses are PUBLIC; the signing key is the
+// only key this function touches.
+func BuildPairAnnounceEventWithBoot(sk *btcec.PrivateKey, fipsNpub, consensusPubkey, validatorName string, boot PairBoot, at int64) (*Event, error) {
 	if sk == nil {
 		return nil, fmt.Errorf("%w: no signing key", ErrPairBadSchema)
 	}
@@ -185,9 +243,13 @@ func BuildPairAnnounceEvent(sk *btcec.PrivateKey, fipsNpub, consensusPubkey, val
 	if err := checkPairFieldSet(rosterPubkey, fipsPubkey, consensusPubkey, validatorName, at); err != nil {
 		return nil, err
 	}
+	if err := checkPairBoot(boot); err != nil {
+		return nil, err
+	}
 	c := PairAnnounceContent{
 		Schema: PairAnnounceSchema, RosterPubkey: rosterPubkey, FIPSPubkey: fipsPubkey,
-		ConsensusPubkey: consensusPubkey, ValidatorName: validatorName, At: at,
+		ConsensusPubkey: consensusPubkey, ValidatorName: validatorName,
+		NodeID: boot.NodeID, P2PAddr: boot.P2PAddr, DKGAddr: boot.DKGAddr, At: at,
 	}
 	body, err := json.Marshal(c)
 	if err != nil {
@@ -236,10 +298,58 @@ func ParsePairAnnounce(ev *Event) (*PairAnnounce, error) {
 	if err := checkPairFieldSet(c.RosterPubkey, c.FIPSPubkey, c.ConsensusPubkey, c.ValidatorName, c.At); err != nil {
 		return nil, err
 	}
+	if err := checkPairBoot(PairBoot{NodeID: c.NodeID, P2PAddr: c.P2PAddr, DKGAddr: c.DKGAddr}); err != nil {
+		return nil, err
+	}
 	return &PairAnnounce{
 		ID: ev.ID, Signer: ev.Pubkey, RosterPubkey: c.RosterPubkey, FIPSPubkey: c.FIPSPubkey,
-		ConsensusPubkey: c.ConsensusPubkey, ValidatorName: c.ValidatorName, At: c.At, Event: *ev,
+		ConsensusPubkey: c.ConsensusPubkey, ValidatorName: c.ValidatorName,
+		NodeID: c.NodeID, P2PAddr: c.P2PAddr, DKGAddr: c.DKGAddr, At: c.At, Event: *ev,
 	}, nil
+}
+
+// checkPairBoot validates the Stage E boot fields. An announce/request may omit
+// all of them (Stage A still parses), but a value that IS present must be
+// usable: a malformed node id or a portless address would be written into
+// peers.txt and then silently dropped by CometBFT, which is a single-node
+// network that looks like a pairing that worked.
+func checkPairBoot(b PairBoot) error {
+	if b.NodeID == "" && b.P2PAddr == "" {
+		return nil // Stage A shape: no boot information
+	}
+	if !lowerHex(b.NodeID, 40) {
+		return fmt.Errorf("%w: node_id %q is not a CometBFT node id (40 lowercase hex)", ErrPairBadNodeID, b.NodeID)
+	}
+	if err := checkPairHostPort(b.P2PAddr); err != nil {
+		return fmt.Errorf("%w: p2p_addr %q: %v", ErrPairBadP2PAddr, b.P2PAddr, err)
+	}
+	if b.DKGAddr != "" {
+		if err := checkPairHostPort(b.DKGAddr); err != nil {
+			return fmt.Errorf("%w: dkg_addr %q: %v", ErrPairBadDKGAddr, b.DKGAddr, err)
+		}
+	}
+	return nil
+}
+
+// checkPairHostPort demands host:port with a numeric port. A host-only value is
+// refused rather than defaulted: the peer's port is a fact about ITS listener,
+// and inventing one here would dial a port nobody chose.
+func checkPairHostPort(addr string) error {
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return errors.New("not host:port")
+	}
+	if host == "" {
+		return errors.New("names no host")
+	}
+	if !allDigits(port) {
+		return errors.New("port must be digits only")
+	}
+	n, err := strconv.Atoi(port)
+	if err != nil || n < 1 || n > 65535 {
+		return errors.New("port is not a number between 1 and 65535")
+	}
+	return nil
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +366,11 @@ type PairRequestContent struct {
 	FIPSPubkey      string `json:"fips_pubkey"`
 	ConsensusPubkey string `json:"consensus_pubkey"`
 	ValidatorName   string `json:"validator_name"`
-	At              int64  `json:"at"`
+	// STAGE E boot information (PairBoot), public and optional for Stage A.
+	NodeID  string `json:"node_id,omitempty"`
+	P2PAddr string `json:"p2p_addr,omitempty"`
+	DKGAddr string `json:"dkg_addr,omitempty"`
+	At      int64  `json:"at"`
 }
 
 // PairRequest is a parsed, signature-verified request.
@@ -268,8 +382,16 @@ type PairRequest struct {
 	FIPSPubkey      string
 	ConsensusPubkey string
 	ValidatorName   string
+	NodeID          string
+	P2PAddr         string
+	DKGAddr         string
 	At              int64
 	Event           Event
+}
+
+// Boot renders the request's boot information.
+func (r *PairRequest) Boot() PairBoot {
+	return PairBoot{NodeID: r.NodeID, P2PAddr: r.P2PAddr, DKGAddr: r.DKGAddr}
 }
 
 // FIPSNpub renders the wire hex as the npub an operator adds to a mesh ACL.
@@ -280,6 +402,12 @@ func (r *PairRequest) FIPSNpub() (string, error) {
 // BuildPairRequestEvent builds and signs a kind-1458 request under the
 // requester's OWN key, naming the announce it answers.
 func BuildPairRequestEvent(sk *btcec.PrivateKey, respondsTo, fipsNpub, consensusPubkey, validatorName string, at int64) (*Event, error) {
+	return BuildPairRequestEventWithBoot(sk, respondsTo, fipsNpub, consensusPubkey, validatorName, PairBoot{}, at)
+}
+
+// BuildPairRequestEventWithBoot is Stage A's request plus STAGE E's boot
+// information, so the acceptor can name this machine in ITS peers.txt.
+func BuildPairRequestEventWithBoot(sk *btcec.PrivateKey, respondsTo, fipsNpub, consensusPubkey, validatorName string, boot PairBoot, at int64) (*Event, error) {
 	if sk == nil {
 		return nil, fmt.Errorf("%w: no signing key", ErrPairBadSchema)
 	}
@@ -294,9 +422,13 @@ func BuildPairRequestEvent(sk *btcec.PrivateKey, respondsTo, fipsNpub, consensus
 	if err := checkPairFieldSet(rosterPubkey, fipsPubkey, consensusPubkey, validatorName, at); err != nil {
 		return nil, err
 	}
+	if err := checkPairBoot(boot); err != nil {
+		return nil, err
+	}
 	c := PairRequestContent{
 		Schema: PairRequestSchema, RespondsTo: respondsTo, RosterPubkey: rosterPubkey,
-		FIPSPubkey: fipsPubkey, ConsensusPubkey: consensusPubkey, ValidatorName: validatorName, At: at,
+		FIPSPubkey: fipsPubkey, ConsensusPubkey: consensusPubkey, ValidatorName: validatorName,
+		NodeID: boot.NodeID, P2PAddr: boot.P2PAddr, DKGAddr: boot.DKGAddr, At: at,
 	}
 	body, err := json.Marshal(c)
 	if err != nil {
@@ -341,10 +473,14 @@ func ParsePairRequest(ev *Event) (*PairRequest, error) {
 	if err := checkPairFieldSet(c.RosterPubkey, c.FIPSPubkey, c.ConsensusPubkey, c.ValidatorName, c.At); err != nil {
 		return nil, err
 	}
+	if err := checkPairBoot(PairBoot{NodeID: c.NodeID, P2PAddr: c.P2PAddr, DKGAddr: c.DKGAddr}); err != nil {
+		return nil, err
+	}
 	return &PairRequest{
 		ID: ev.ID, Signer: ev.Pubkey, RespondsTo: c.RespondsTo, RosterPubkey: c.RosterPubkey,
 		FIPSPubkey: c.FIPSPubkey, ConsensusPubkey: c.ConsensusPubkey,
-		ValidatorName: c.ValidatorName, At: c.At, Event: *ev,
+		ValidatorName: c.ValidatorName, NodeID: c.NodeID, P2PAddr: c.P2PAddr, DKGAddr: c.DKGAddr,
+		At: c.At, Event: *ev,
 	}, nil
 }
 
@@ -365,7 +501,12 @@ type PairAcceptContent struct {
 	// GenesisB64 is the joint genesis in base64.  Absent means "fetch it from
 	// the acceptor's node"; present means the bytes must hash to GenesisSHA256.
 	GenesisB64 string `json:"genesis_b64,omitempty"`
-	At         int64  `json:"at"`
+	// NodeID and P2PAddr are the ACCEPTOR's boot information (STAGE E): the
+	// joiner writes peers.txt from them, so it can dial the machine that holds
+	// the other vote.  Public, like every other field here.
+	NodeID  string `json:"node_id,omitempty"`
+	P2PAddr string `json:"p2p_addr,omitempty"`
+	At      int64  `json:"at"`
 }
 
 // PairAccept is a parsed, signature-verified accept.
@@ -378,20 +519,35 @@ type PairAccept struct {
 	// Genesis is the verified inline genesis, nil when the accept carries only
 	// the digest and the bytes must be fetched from the node.
 	Genesis []byte
+	NodeID  string
+	P2PAddr string
 	At      int64
 	Event   Event
+}
+
+// Boot renders the acceptor's boot information.
+func (a *PairAccept) Boot() PairBoot {
+	return PairBoot{NodeID: a.NodeID, P2PAddr: a.P2PAddr}
 }
 
 // BuildPairAcceptEvent builds and signs a kind-1459 accept under the ACCEPTOR's
 // own key.
 func BuildPairAcceptEvent(sk *btcec.PrivateKey, requestID, genesisSHA256 string, at int64) (*Event, error) {
-	return buildPairAcceptEvent(sk, requestID, genesisSHA256, nil, at)
+	return buildPairAcceptEvent(sk, requestID, genesisSHA256, nil, PairBoot{}, at)
 }
 
 // BuildPairAcceptEventWithGenesis builds and signs a kind-1459 accept that
 // carries the joint genesis inline.  The digest is computed from the bytes here,
 // so a caller cannot publish a digest that disagrees with what it sends.
 func BuildPairAcceptEventWithGenesis(sk *btcec.PrivateKey, requestID string, genesis []byte, at int64) (*Event, error) {
+	return BuildPairAcceptEventWithGenesisAndBoot(sk, requestID, genesis, PairBoot{}, at)
+}
+
+// BuildPairAcceptEventWithGenesisAndBoot is the boot-aware form: the accept
+// names the acceptor's CometBFT node id and p2p address, so the joining machine
+// can write peers.txt.  The digest is still computed from the bytes HERE, so a
+// caller cannot publish a digest that disagrees with what it sends.
+func BuildPairAcceptEventWithGenesisAndBoot(sk *btcec.PrivateKey, requestID string, genesis []byte, boot PairBoot, at int64) (*Event, error) {
 	if len(genesis) == 0 {
 		return nil, fmt.Errorf("%w: inline genesis is empty", ErrPairGenesisUnreadable)
 	}
@@ -399,10 +555,16 @@ func BuildPairAcceptEventWithGenesis(sk *btcec.PrivateKey, requestID string, gen
 		return nil, fmt.Errorf("%w: genesis is %d bytes, over the %d-byte inline cap",
 			ErrPairGenesisUnreadable, len(genesis), pairGenesisInlineMaxBytes)
 	}
-	return buildPairAcceptEvent(sk, requestID, genesisSHA256Hex(genesis), genesis, at)
+	return buildPairAcceptEvent(sk, requestID, genesisSHA256Hex(genesis), genesis, boot, at)
 }
 
-func buildPairAcceptEvent(sk *btcec.PrivateKey, requestID, genesisSHA256 string, genesis []byte, at int64) (*Event, error) {
+// BuildPairAcceptEventBoot is the digest-only transport with the acceptor's
+// boot information attached.
+func BuildPairAcceptEventBoot(sk *btcec.PrivateKey, requestID, genesisSHA256 string, boot PairBoot, at int64) (*Event, error) {
+	return buildPairAcceptEvent(sk, requestID, genesisSHA256, nil, boot, at)
+}
+
+func buildPairAcceptEvent(sk *btcec.PrivateKey, requestID, genesisSHA256 string, genesis []byte, boot PairBoot, at int64) (*Event, error) {
 	if sk == nil {
 		return nil, fmt.Errorf("%w: no signing key", ErrPairBadSchema)
 	}
@@ -416,9 +578,12 @@ func buildPairAcceptEvent(sk *btcec.PrivateKey, requestID, genesisSHA256 string,
 	if at <= 0 {
 		return nil, fmt.Errorf("%w: the accept names no time (at %d)", ErrPairBadSchema, at)
 	}
+	if err := checkPairBoot(PairBoot{NodeID: boot.NodeID, P2PAddr: boot.P2PAddr}); err != nil {
+		return nil, err
+	}
 	c := PairAcceptContent{
 		Schema: PairAcceptSchema, RequestID: requestID, RosterPubkey: NostrPubkeyHex(sk),
-		GenesisSHA256: genesisSHA256, At: at,
+		GenesisSHA256: genesisSHA256, NodeID: boot.NodeID, P2PAddr: boot.P2PAddr, At: at,
 	}
 	if len(genesis) > 0 {
 		c.GenesisB64 = base64.StdEncoding.EncodeToString(genesis)
@@ -469,6 +634,9 @@ func ParsePairAccept(ev *Event) (*PairAccept, error) {
 	if c.At <= 0 {
 		return nil, fmt.Errorf("%w: the accept names no time (at %d)", ErrPairBadSchema, c.At)
 	}
+	if err := checkPairBoot(PairBoot{NodeID: c.NodeID, P2PAddr: c.P2PAddr}); err != nil {
+		return nil, err
+	}
 	// THE INLINE GENESIS IS VERIFIED HERE, not by the command: a receiver that
 	// parses an accept has already checked that its bytes hash to the digest
 	// the accept signed.  A mismatch is refused by name, naming both digests.
@@ -488,7 +656,8 @@ func ParsePairAccept(ev *Event) (*PairAccept, error) {
 	}
 	return &PairAccept{
 		ID: ev.ID, Signer: ev.Pubkey, RequestID: c.RequestID, RosterPubkey: c.RosterPubkey,
-		GenesisSHA256: c.GenesisSHA256, Genesis: genesis, At: c.At, Event: *ev,
+		GenesisSHA256: c.GenesisSHA256, Genesis: genesis, NodeID: c.NodeID, P2PAddr: c.P2PAddr,
+		At: c.At, Event: *ev,
 	}, nil
 }
 
@@ -568,6 +737,10 @@ type PendingPairAccept struct {
 	// Genesis carries the inline joint genesis so the waiting joiner can verify
 	// it; nil means "fetch it from the acceptor's node at /pair/genesis".
 	Genesis []byte `json:"genesis,omitempty"`
+	// NodeID and P2PAddr are the acceptor's boot information: the joiner writes
+	// peers.txt from them so it can dial the machine holding the other vote.
+	NodeID  string `json:"nodeId,omitempty"`
+	P2PAddr string `json:"p2pAddr,omitempty"`
 	At      int64  `json:"at"`
 }
 
@@ -580,6 +753,9 @@ type PendingPairRequest struct {
 	FIPSNpub        string              `json:"fipsNpub"`
 	ConsensusPubkey string              `json:"consensusPubkey"`
 	ValidatorName   string              `json:"validatorName"`
+	NodeID          string              `json:"nodeId,omitempty"`
+	P2PAddr         string              `json:"p2pAddr,omitempty"`
+	DKGAddr         string              `json:"dkgAddr,omitempty"`
 	RespondsTo      string              `json:"respondsTo"`
 	At              int64               `json:"at"`
 	Accepts         []PendingPairAccept `json:"accepts"`
@@ -595,6 +771,9 @@ type PendingPair struct {
 	FIPSNpub        string               `json:"fipsNpub"`
 	ConsensusPubkey string               `json:"consensusPubkey"`
 	ValidatorName   string               `json:"validatorName"`
+	NodeID          string               `json:"nodeId,omitempty"`
+	P2PAddr         string               `json:"p2pAddr,omitempty"`
+	DKGAddr         string               `json:"dkgAddr,omitempty"`
 	At              int64                `json:"at"`
 	Requests        []PendingPairRequest `json:"requests"`
 }
@@ -698,7 +877,8 @@ func pendingPairRows(set pairEventSet) []PendingPair {
 		row := PendingPair{
 			AnnounceID: a.ID, Signer: a.Signer, RosterPubkey: a.RosterPubkey,
 			FIPSPubkey: a.FIPSPubkey, FIPSNpub: fipsNpub,
-			ConsensusPubkey: a.ConsensusPubkey, ValidatorName: a.ValidatorName, At: a.At,
+			ConsensusPubkey: a.ConsensusPubkey, ValidatorName: a.ValidatorName,
+			NodeID: a.NodeID, P2PAddr: a.P2PAddr, DKGAddr: a.DKGAddr, At: a.At,
 			Requests: []PendingPairRequest{},
 		}
 		requests := append([]PairRequest(nil), byAnnounce[id]...)
@@ -709,6 +889,7 @@ func pendingPairRows(set pairEventSet) []PendingPair {
 				RequestID: r.ID, Signer: r.Signer, RosterPubkey: r.RosterPubkey,
 				FIPSPubkey: r.FIPSPubkey, FIPSNpub: requestNpub,
 				ConsensusPubkey: r.ConsensusPubkey, ValidatorName: r.ValidatorName,
+				NodeID: r.NodeID, P2PAddr: r.P2PAddr, DKGAddr: r.DKGAddr,
 				RespondsTo: r.RespondsTo, At: r.At, Accepts: []PendingPairAccept{},
 			}
 			accepted := append([]PairAccept(nil), acceptsByRequest[r.ID]...)
@@ -716,7 +897,8 @@ func pendingPairRows(set pairEventSet) []PendingPair {
 			for _, acc := range accepted {
 				requestRow.Accepts = append(requestRow.Accepts, PendingPairAccept{
 					AcceptID: acc.ID, Signer: acc.Signer, RosterPubkey: acc.RosterPubkey,
-					GenesisSHA256: acc.GenesisSHA256, Genesis: acc.Genesis, At: acc.At,
+					GenesisSHA256: acc.GenesisSHA256, Genesis: acc.Genesis,
+					NodeID: acc.NodeID, P2PAddr: acc.P2PAddr, At: acc.At,
 				})
 			}
 			row.Requests = append(row.Requests, requestRow)
@@ -736,6 +918,7 @@ func pendingPairRows(set pairEventSet) []PendingPair {
 			RequestID: r.ID, Signer: r.Signer, RosterPubkey: r.RosterPubkey,
 			FIPSPubkey: r.FIPSPubkey, FIPSNpub: requestNpub,
 			ConsensusPubkey: r.ConsensusPubkey, ValidatorName: r.ValidatorName,
+			NodeID: r.NodeID, P2PAddr: r.P2PAddr, DKGAddr: r.DKGAddr,
 			RespondsTo: r.RespondsTo, At: r.At, Accepts: []PendingPairAccept{},
 		}
 		accepted := append([]PairAccept(nil), acceptsByRequest[r.ID]...)
@@ -743,7 +926,8 @@ func pendingPairRows(set pairEventSet) []PendingPair {
 		for _, acc := range accepted {
 			requestRow.Accepts = append(requestRow.Accepts, PendingPairAccept{
 				AcceptID: acc.ID, Signer: acc.Signer, RosterPubkey: acc.RosterPubkey,
-				GenesisSHA256: acc.GenesisSHA256, Genesis: acc.Genesis, At: acc.At,
+				GenesisSHA256: acc.GenesisSHA256, Genesis: acc.Genesis,
+				NodeID: acc.NodeID, P2PAddr: acc.P2PAddr, At: acc.At,
 			})
 		}
 		out = append(out, PendingPair{Requests: []PendingPairRequest{requestRow}})

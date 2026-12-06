@@ -92,10 +92,15 @@ var (
 )
 
 // PairParty is one side of the joint genesis: its PUBLIC consensus key (64
-// lowercase hex, ed25519) and the operator label the genesis carries.
+// lowercase hex, ed25519), its PUBLIC roster identity (64 lowercase hex,
+// secp256k1 x-only) and the operator label the genesis carries.
 type PairParty struct {
 	ConsensusPubkey string
-	Name            string
+	// RosterPubkey is the Nostr identity the chain's Params roster commits, so a
+	// node can derive its participant index from committed state. Empty on the
+	// Stage B path, where no roster is formed.
+	RosterPubkey string
+	Name         string
 }
 
 // pairHomeKeyPath is where a validator's CometBFT private key lives.
@@ -190,6 +195,48 @@ func FormJointGenesis(template *types.GenesisDoc, parties []PairParty, chainID s
 		return nil, fmt.Errorf("%w: %v", ErrPairGenesisUnreadable, err)
 	}
 	return gen, nil
+}
+
+// pairGenesisIn is everything the joint genesis is a function of. BOTH sides
+// compute it independently in Stage E: the acceptor forms it, the joiner
+// re-derives it and accepts only if its bytes hash to the digest the (signed)
+// accept named. Sharing this one builder is what makes that re-derivation safe:
+// a second implementation could drift, and the digest check is the only thing
+// standing between the pair and two different chains.
+type pairGenesisIn struct {
+	// Parties is the roster and validator set IN FLOW ORDER: the announcer is
+	// slot 0 (FROST participant 1), the requester slot 1.
+	Parties []PairParty
+	ChainID string
+	At      int64
+	// Params, when non-nil, is the bootable app_state. nil keeps Stage B's
+	// minimal `{}`, which no node can start on (only tests do that).
+	Params *Params
+}
+
+// pairGenesisFor builds the ONE joint genesis. It routes through
+// FormJointGenesis so the validator shape (power 10, sorted by consensus key,
+// address derived from the key) has a single definition.
+func pairGenesisFor(in pairGenesisIn) (*types.GenesisDoc, error) {
+	var template *types.GenesisDoc
+	if in.Params != nil {
+		ab, err := json.Marshal(in.Params)
+		if err != nil {
+			return nil, err
+		}
+		cp := types.DefaultConsensusParams()
+		cp.Feature.PbtsEnableHeight = 1
+		// PBTS: a proposer may stamp a block up to MessageDelay+Precision in
+		// the past and still be timely (node.go:313-318).
+		cp.Synchrony.MessageDelay = 2 * time.Second
+		template = &types.GenesisDoc{
+			ChainID:         in.ChainID,
+			GenesisTime:     time.Unix(in.At, 0).UTC(),
+			ConsensusParams: cp,
+			AppState:        ab,
+		}
+	}
+	return FormJointGenesis(template, in.Parties, in.ChainID, in.At)
 }
 
 // WriteJointGenesis writes the genesis to path and returns the exact bytes on
@@ -436,9 +483,18 @@ func waitForPairAccept(ctx context.Context, nodeURL, requestID, announcerRoster 
 // verify and write.  reception is refused by name on any mismatch.
 func receivePairGenesis(home, pairsURL, genesisURL, requestID, announcerRoster, announcerConsensus string, interval, timeout time.Duration,
 	fetch pairPendingFetch, genesisFetch pairGenesisFetch) error {
+	_, err := receivePairGenesisAccept(home, pairsURL, genesisURL, requestID, announcerRoster, announcerConsensus, interval, timeout, fetch, genesisFetch)
+	return err
+}
+
+// receivePairGenesisAccept is receivePairGenesis plus the parsed accept, so the
+// caller can write peers.txt from the acceptor's boot information.  The genesis
+// verification is the SAME path, not a second one.
+func receivePairGenesisAccept(home, pairsURL, genesisURL, requestID, announcerRoster, announcerConsensus string, interval, timeout time.Duration,
+	fetch pairPendingFetch, genesisFetch pairGenesisFetch) (*PendingPairAccept, error) {
 	acc, err := waitForPairAccept(context.Background(), pairsURL, requestID, announcerRoster, interval, timeout, fetch)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	genesis := acc.Genesis
 	if len(genesis) == 0 {
@@ -453,10 +509,42 @@ func receivePairGenesis(home, pairsURL, genesisURL, requestID, announcerRoster, 
 		}
 		genesis, err = genesisFetch(context.Background(), genesisURL)
 		if err != nil {
-			return err
+			return nil, err
 		}
 	}
-	return ReceivePairGenesis(home, genesis, acc.GenesisSHA256, announcerConsensus)
+	if err := ReceivePairGenesis(home, genesis, acc.GenesisSHA256, announcerConsensus); err != nil {
+		return nil, err
+	}
+	return acc, nil
+}
+
+// receivePairGenesisDerived is the joiner's Stage E step: wait for the accept,
+// then take the genesis from it. A digest-only accept does NOT mean "fetch from
+// the acceptor's node" here -- on a FRESH pair no node exists yet -- it means
+// "re-derive the bytes both sides can compute, and accept them only if they
+// hash to the digest the signed accept named". build is that derivation; the
+// digest check happens in ReceivePairGenesis, the same gate as every other
+// path.
+func receivePairGenesisDerived(home, pairsURL, requestID, announcerRoster, announcerConsensus string, interval, timeout time.Duration,
+	fetch pairPendingFetch, build func(at int64) ([]byte, error)) (*PendingPairAccept, error) {
+	acc, err := waitForPairAccept(context.Background(), pairsURL, requestID, announcerRoster, interval, timeout, fetch)
+	if err != nil {
+		return nil, err
+	}
+	genesis := acc.Genesis
+	if len(genesis) == 0 {
+		if build == nil {
+			return nil, fmt.Errorf("%w: the accept carries only a digest and no derivation was supplied", ErrPairGenesisUnreadable)
+		}
+		genesis, err = build(acc.At)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if err := ReceivePairGenesis(home, genesis, acc.GenesisSHA256, announcerConsensus); err != nil {
+		return nil, err
+	}
+	return acc, nil
 }
 
 // ---------------------------------------------------------------------------

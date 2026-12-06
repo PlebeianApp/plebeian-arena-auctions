@@ -750,6 +750,9 @@ func TestPairFlowTwoRootsFormByteIdenticalGenesisWithDistinctKeys(t *testing.T) 
 	if err := runPairAccept(pairAcceptOpts{
 		KeyPath: h.aKeyPath, RequestID: request.ID, Home: h.aHome,
 		FormGenesis: true, NodeURL: "http://node", Relay: "ws://relay.example", At: tNow + 2,
+		// Stage B's fixture forms the minimal `{}` app state on purpose; Stage E's
+		// -mint path is covered by pairboot_test.go.
+		AllowEmptyAppState: true,
 	}, &out, relay.publish, fetch); err != nil {
 		t.Fatalf("pair-accept: %v", err)
 	}

@@ -36,7 +36,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -202,7 +201,6 @@ func cmdDKG(args []string) {
 
 	// ---- the roster: every declared peer plus ourselves, so the envelope check
 	// can resolve each caller's participant index.
-	params := Params{}
 	peersByID := map[int]dkgPeer{}
 	for _, raw := range peers {
 		p, err := parsePeerFlag(raw)
@@ -223,133 +221,22 @@ func cmdDKG(args []string) {
 	if len(peersByID) != spec.Max-1 {
 		log.Fatalf("dkg: a %d-member set needs %d peers, got %d", spec.Max, spec.Max-1, len(peersByID))
 	}
-	params.Validators = append(params.Validators,
-		ValidatorKey{Pubkey: me, Name: fmt.Sprintf("v%d", *id), Index: *id})
-	for pid, p := range peersByID {
-		params.Validators = append(params.Validators,
-			ValidatorKey{Pubkey: p.npub, Name: fmt.Sprintf("v%d", pid), Index: pid})
-	}
-
-	svc, err := newDKGService(spec, *id, vk, frostCall)
-	if err != nil {
-		log.Fatalf("dkg: %v", err)
-	}
-
-	mux := http.NewServeMux()
-	dkgServe(mux, svc, func() Params { return params })
 	addr := net.JoinHostPort(*meshHost, strconv.Itoa(*port))
-	srv := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 10 * time.Second}
-	ln, err := net.Listen("tcp", addr)
-	if err != nil {
-		log.Fatalf("dkg: cannot bind %s: %v", addr, err)
-	}
-	go func() {
-		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
-			log.Printf("dkg listener stopped: %v", err)
-		}
-	}()
 	log.Printf("dkg: participant %d of %d (threshold %d), cohort %q", *id, spec.Max, spec.Min, *cohort)
 	log.Printf("dkg: listener on %s; spec hash %s", addr, shortHash(spec.Hash()))
 	log.Printf("dkg: roster: %s", rosterLine(me, peersByID))
 
-	if *wait {
-		log.Printf("dkg: -serve-only: serving until interrupted")
-		select {} // wait for a signal; the driver is external
-	}
-
-	// ---- ROUND 1. Run locally, then push our announcement to every peer.
-	if _, err := svc.Round1(); err != nil {
-		log.Fatalf("dkg: round 1 failed: %v", err)
-	}
-	if err := pushAnnouncement(svc, vk, *id, peersByID, *deadline); err != nil {
-		log.Fatalf("dkg: pushing our announcement failed: %v", err)
-	}
-
-	// ---- wait for the full set, rather than sleeping and hoping.
-	if !awaitReady("round-1 announcements", *deadline, svc.Round1Ready) {
-		log.Fatalf("dkg: timed out after %s waiting for every member's announcement — another node is not running, or the mesh is not admitting it", *deadline)
-	}
-
-	// ---- ROUND 2. Compute the packages addressed to each peer and push them.
-	outs, err := svc.Round2Push()
+	// ---- the ceremony itself is shared with the pairing flow (pairdkg.go), so a
+	// second implementation of the round transport cannot drift from this one.
+	res, err := runDKGSide(dkgRun{
+		Spec: spec, ID: *id, Cohort: *cohort, Home: home, Dest: *out,
+		VK: vk, Peers: peersByID, Deadline: *deadline,
+		ListenAddr: addr, ServeOnly: *wait, Out: os.Stdout,
+	})
 	if err != nil {
-		log.Fatalf("dkg: round 2 failed: %v", err)
+		log.Fatalf("dkg: %v", err)
 	}
-	if err := pushRound2(svc, vk, *id, peersByID, outs, *deadline); err != nil {
-		log.Fatalf("dkg: pushing round-2 packages failed: %v", err)
-	}
-
-	if !awaitReady("round-2 packages", *deadline, svc.InboxReady) {
-		log.Fatalf("dkg: timed out after %s waiting for every peer's round-2 package", *deadline)
-	}
-
-	// ---- FINAL. This yields only OUR key, and a signed statement of it.
-	f, receipt, err := svc.FinalFromInbox(*cohort)
-	if err != nil {
-		log.Fatalf("dkg: the final round failed: %v", err)
-	}
-
-	// ---- persist, for us only. The WHOLE final record is written, not just the
-	// key package: a signing round needs the public key package to aggregate, so
-	// a file holding only key_package would be unusable the moment it is needed.
-	wf := struct {
-		Cohort    string          `json:"cohort"`
-		GroupKey  string          `json:"group_key"`
-		KeyPkg    json.RawMessage `json:"key_package"`
-		PublicPkg json.RawMessage `json:"public_key_package"`
-	}{Cohort: *cohort, GroupKey: f.GroupKey, KeyPkg: f.KeyPackage, PublicPkg: f.PublicKeyP}
-	blob, err := json.Marshal(wf)
-	if err != nil {
-		log.Fatalf("dkg: cannot encode this participant's key record: %v", err)
-	}
-
-	dest := *out
-	if dest == "" {
-		dest = filepath.Join(home, "config", "cohorts", *cohort, "frost_key.json")
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0o700); err != nil {
-		log.Fatalf("dkg: cannot create %s: %v", filepath.Dir(dest), err)
-	}
-	if err := os.WriteFile(dest, blob, 0o600); err != nil {
-		log.Fatalf("dkg: cannot write %s: %v", dest, err)
-	}
-
-	// ---- THE EXCHANGE AND THE VERDICT. Until this existed, the two sides never
-	// compared anything and a split pair exited 0 — the operator compared printed
-	// receipts by eye. Now each side fetches the peer's signed receipt, the pair is
-	// judged on the receipts alone, and a disagreement is a FAILURE, not a note.
-	// The fetch RETRIES, so the side that finalises first waits for the other
-	// instead of deadlocking against a symmetric barrier.
-	theirReceipts := make([]dkgReceipt, 0, len(peersByID))
-	for pid, p := range peersByID {
-		if pid == *id {
-			continue
-		}
-		r, err := fetchPeerReceipt(vk, p, *id, *cohort, *deadline)
-		if err != nil {
-			log.Fatalf("dkg: the exchange failed, so the pair is NOT verified: %v", err)
-		}
-		theirReceipts = append(theirReceipts, r)
-	}
-	// AND DO NOT EXIT UNTIL EVERY DECLARED PEER HAS OURS. The fetch above retries,
-	// so neither side can deadlock waiting for the other to go first; this wait is
-	// what stops the winner of the race from closing its listener while a peer is
-	// still trying to fetch. EVERY peer, not "a peer": at three participants the
-	// first finisher used to see the second finisher's fetch and exit while the
-	// third was still finalising, reporting a correct unanimous share as failed.
-	declared := make([]int, 0, len(peersByID))
-	for pid := range peersByID {
-		declared = append(declared, pid)
-	}
-	sort.Ints(declared)
-	if !awaitReady("every declared peer fetched our receipt", *deadline, func() bool { return svc.ReceiptServedBy(declared) }) {
-		log.Fatalf("dkg: we fetched every peer's receipt but peer(s) %v never fetched ours within %s — the exchange is one-sided, so the set is NOT verified", svc.ReceiptUnserved(declared), *deadline)
-	}
-
-	verdict, err := judgePair(receipt, theirReceipts)
-	if err != nil {
-		log.Fatalf("dkg: THE SET DID NOT AGREE — do not use this key: %v", err)
-	}
+	verdict, receipt, dest := res.Verdict, res.Receipt, res.SharePath
 
 	// ---- THE RECEIPT: what the other machine must agree with, now CHECKED here
 	// rather than left to the operator's eye.
