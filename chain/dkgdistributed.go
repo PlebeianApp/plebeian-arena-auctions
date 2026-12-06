@@ -3,8 +3,8 @@ package main
 // DISTRIBUTED FROST DKG — each participant runs on its OWN machine.
 //
 // THE PROBLEM. `arena init` runs the DKG as a LOOP on one machine (frostDKG in
-// frost.go): it calls dkg1 four times in-process, then dkg2 four times, then
-// dkg3 four times, and writes all four key packages into four directories on
+// frost.go): it calls dkg1 once per participant in-process, then dkg2, then
+// dkg3, and writes every key package into that participant's directory on
 // that same disk. That is why a validator set cannot be created by people on
 // separate machines: not because the cryptography cannot do it, but because
 // the orchestrator assumes it owns every participant.

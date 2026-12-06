@@ -5,8 +5,8 @@ package main
 //
 // Handover §6.1/§6.2 and the settlement-facilitator contract §6: all public
 // communication goes through Nostr relays.  A DEPLOYED gateway is only the
-// validator supervisor: it starts/stops the four node processes and serves NO
-// HTTP listener and NO route.  The settlement coordinator lives INSIDE the
+// validator supervisor: it starts/stops the validator node processes and serves
+// NO HTTP listener and NO route.  The settlement coordinator lives INSIDE the
 // elected validator node, so the gateway needs no settlement push endpoint and
 // no coordinator dependency.  The public Nostr-era surface (/api/state,
 // /api/bid, /api/tx, /api/events, /api/chat, /api/network, /api/publish, /mint/
@@ -54,6 +54,33 @@ type gatewayDeps struct {
 	demoControls bool
 }
 
+// validatorCount is how many validators this gateway fans out to. It is the
+// supervisor's width -- one source of truth, so a gateway cannot supervise N
+// validators and serve a different number -- and the supervisor falls back to
+// the legacy four when it was built with no committed set.
+func (d gatewayDeps) validatorCount() int {
+	if d.sup == nil {
+		return defaultValidatorCount
+	}
+	return d.sup.count()
+}
+
+// gatewayValidatorCount reads the number of validators from the chain root's
+// committed genesis Params. The gateway must not take a -validators flag: the
+// set is committed state (Params.Validators), and a flag could disagree with
+// the chain it supervises. A genesis that predates the roster carries no size
+// and keeps the legacy four-validator default.
+func gatewayValidatorCount(root string) (int, error) {
+	p, err := genesisParams(filepath.Join(homeOf(root, 0), "config", "genesis.json"))
+	if err != nil {
+		return 0, fmt.Errorf("cannot read the committed validator set: %v", err)
+	}
+	if n := len(p.Validators); n > 0 {
+		return n, nil
+	}
+	return defaultValidatorCount, nil
+}
+
 // gatewayMux builds the gateway's HTTP handler.  See the file comment for what
 // dev changes.
 func gatewayMux(d gatewayDeps, dev bool) http.Handler {
@@ -80,7 +107,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 				q.Set(k, v)
 			}
 		}
-		for i := range 4 {
+		for i := 0; i < d.validatorCount(); i++ {
 			if !d.sup.running(i) {
 				continue
 			}
@@ -122,7 +149,7 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 			writeJSON(w, 400, map[string]string{"error": "id must be 64 lowercase hex"})
 			return
 		}
-		for i := range 4 {
+		for i := 0; i < d.validatorCount(); i++ {
 			if !d.sup.running(i) {
 				continue
 			}
@@ -143,9 +170,9 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 	})
 
 	mu.HandleFunc("/api/network", func(w http.ResponseWriter, r *http.Request) {
-		out := make([]map[string]any, 4)
+		out := make([]map[string]any, d.validatorCount())
 		var wg sync.WaitGroup
-		for i := range 4 {
+		for i := 0; i < d.validatorCount(); i++ {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
@@ -172,9 +199,9 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 	// 1450.  Each validator now reports, per relay, whether it is connected,
 	// how many attempts failed and the last error; this route aggregates them.
 	mu.HandleFunc("/api/publish", func(w http.ResponseWriter, r *http.Request) {
-		out := make([]map[string]any, 4)
+		out := make([]map[string]any, d.validatorCount())
 		var wg sync.WaitGroup
-		for i := range 4 {
+		for i := 0; i < d.validatorCount(); i++ {
 			wg.Add(1)
 			go func(i int) {
 				defer wg.Done()
@@ -230,8 +257,8 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 			writeJSON(w, 400, map[string]string{"error": err.Error()})
 			return
 		}
-		validators := make([]validatorRPC, 0, 4)
-		for i := range 4 {
+		validators := make([]validatorRPC, 0, d.validatorCount())
+		for i := 0; i < d.validatorCount(); i++ {
 			if d.sup.running(i) {
 				validators = append(validators, validatorRPC{Name: validatorLabel(i), URL: "http://" + net.JoinHostPort(d.meshHost, fmt.Sprint(rpcPort(i)))})
 			}
@@ -258,8 +285,8 @@ func gatewayMux(d gatewayDeps, dev bool) http.Handler {
 		var n int
 		var action string
 		fmt.Sscanf(strings.TrimPrefix(r.URL.Path, "/api/admin/validator/"), "%d/%s", &n, &action)
-		if n < 1 || n > 4 {
-			writeJSON(w, 400, map[string]string{"error": "validator 1-4"})
+		if n < 1 || n > d.validatorCount() {
+			writeJSON(w, 400, map[string]string{"error": fmt.Sprintf("validator 1-%d", d.validatorCount())})
 			return
 		}
 		switch action {

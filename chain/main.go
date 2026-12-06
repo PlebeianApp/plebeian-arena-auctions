@@ -63,12 +63,17 @@ func main() {
 }
 
 type supervisor struct {
-	mu    sync.Mutex
-	root  string
-	bin   string
-	logs  string
-	procs [4]*exec.Cmd
-	want  [4]bool
+	mu   sync.Mutex
+	root string
+	bin  string
+	logs string
+	// n is the width of the chain's COMMITTED validator set. 0 means the
+	// caller supplied none (a test, or an older caller), and the supervisor
+	// falls back to the legacy four-validator default so a four-validator
+	// single-host run is byte-for-byte unchanged.
+	n     int
+	procs []*exec.Cmd
+	want  []bool
 	// relays and commitMax are the gateway's per-node flags, kept so a validator
 	// restarted through the demo control comes back with the SAME command line
 	// (see nodeArgs).
@@ -85,6 +90,33 @@ type supervisor struct {
 	// coordinator dials a loopback nobody listens on and never publishes a
 	// kind-1451.
 	meshPeers string
+}
+
+// defaultValidatorCount is the width of the legacy single-host layout: the
+// four-validator chain every pre-roster genesis and every existing dev run
+// uses. It is a DEFAULT, never a cap: a `-validators N` genesis commits N into
+// Params.Validators and the supervisor and gateway are sized from that.
+const defaultValidatorCount = 4
+
+// count is how many validators this supervisor runs: the committed set's
+// width when one was supplied, the legacy four otherwise.
+func (s *supervisor) count() int {
+	if s.n > 0 {
+		return s.n
+	}
+	return defaultValidatorCount
+}
+
+// ensure sizes the process table to the set. It is called under s.mu by
+// startWith; a supervisor built by a test (which never starts a process) may
+// leave procs nil, and running/stop treat a nil table as "no such slot" rather
+// than indexing it.
+func (s *supervisor) ensure() {
+	if s.procs == nil {
+		n := s.count()
+		s.procs = make([]*exec.Cmd, n)
+		s.want = make([]bool, n)
+	}
 }
 
 // nodeArgs builds the argv for validator i (0-based).  It is the ONE place the
@@ -131,6 +163,10 @@ func (s *supervisor) start(i int) error {
 func (s *supervisor) startWith(i int, args []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.ensure()
+	if i < 0 || i >= len(s.procs) {
+		return fmt.Errorf("validator %d is outside a %d-validator set", i+1, len(s.procs))
+	}
 	if s.procs[i] != nil {
 		return nil
 	}
@@ -159,6 +195,10 @@ func (s *supervisor) startWith(i int, args []string) error {
 
 func (s *supervisor) stop(i int) {
 	s.mu.Lock()
+	if i < 0 || i >= len(s.procs) {
+		s.mu.Unlock()
+		return
+	}
 	cmd := s.procs[i]
 	s.want[i] = false
 	s.mu.Unlock()
@@ -189,6 +229,9 @@ func (s *supervisor) stop(i int) {
 func (s *supervisor) running(i int) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if i < 0 || i >= len(s.procs) {
+		return false
+	}
 	return s.procs[i] != nil
 }
 
@@ -246,8 +289,16 @@ func cmdGateway(args []string) {
 	}
 
 	bin, _ := os.Executable()
-	sup := &supervisor{root: *root, bin: bin, logs: filepath.Dir(*root), relays: relays, commitMax: *commitMaxInterval, meshHost: *meshHost, meshPeers: *meshPeers}
-	for i := range 4 {
+	// The supervisor's width is the chain's COMMITTED validator set, read from
+	// genesis app_state. It is not a flag: a flag could disagree with the chain
+	// being supervised, and every other fan-out on the node is derived from
+	// committed state. A legacy genesis with no roster keeps four.
+	nVals, err := gatewayValidatorCount(*root)
+	if err != nil {
+		log.Fatalf("gateway: %v", err)
+	}
+	sup := &supervisor{root: *root, bin: bin, logs: filepath.Dir(*root), n: nVals, relays: relays, commitMax: *commitMaxInterval, meshHost: *meshHost, meshPeers: *meshPeers}
+	for i := 0; i < sup.count(); i++ {
 		check(sup.start(i))
 	}
 
@@ -268,7 +319,7 @@ func cmdGateway(args []string) {
 	// the validator long-polls (/height?after=N waits up to 20 s for a block).
 	evCl := &http.Client{Timeout: 25 * time.Second}
 	hub := newEventHub(func(after int64) (int64, bool) {
-		for i := range 4 {
+		for i := 0; i < sup.count(); i++ {
 			if sup.running(i) {
 				if h, ok := heightFrom(evCl, validatorURL(*meshHost, i)+fmt.Sprintf("/height?after=%d", after)); ok {
 					return h, true
@@ -295,11 +346,11 @@ func cmdGateway(args []string) {
 	log.Fatal(srv.ListenAndServe())
 }
 
-// stopSupervisor stops all four validators at once: each may take a few seconds
-// to write its shutdown snapshot, and systemd's TimeoutStopSec is 20 s.
+// stopSupervisor stops every validator in the set at once: each may take a few
+// seconds to write its shutdown snapshot, and systemd's TimeoutStopSec is 20 s.
 func stopSupervisor(sup *supervisor) {
 	var wg sync.WaitGroup
-	for i := range 4 {
+	for i := 0; i < sup.count(); i++ {
 		wg.Add(1)
 		go func(i int) { defer wg.Done(); sup.stop(i) }(i)
 	}
