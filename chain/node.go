@@ -427,6 +427,9 @@ func cmdNode(args []string) {
 	p2pListen := fs.String("p2p-listen", defaultBindHost, "CometBFT p2p listen address: host or host:port; default 127.0.0.1 with the validator's own port (26656+10i). Use 0.0.0.0:PORT or a named interface for a cross-machine validator")
 	rpcListen := fs.String("rpc-listen", defaultBindHost, "CometBFT RPC listen address: host or host:port; default 127.0.0.1 with the validator's own port (26657+10i). Name one interface (no wildcard) so CometBFT's HTTP surface is not exposed")
 	rpcPeers := fs.String("rpc-peers", "", "comma-separated RPC endpoints of the validator SET, positional: slot i is validator i+1, e.g. http://10.0.0.2:26657,http://10.0.0.3:26667; default derives one 127.0.0.1 endpoint per validator in the committed set")
+	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS mesh ACL the VALIDATOR admits committed members to; the only file this process writes (group fipsmesh, mode 0660). Every write is preceded and followed by a `fipsctl acl show` default-deny check")
+	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for `acl show` (read) and `probe` (handshake confirmation)")
+	fipsAdmission := fs.Bool("fips-admission", true, "admit each committed member's committed FIPS npub after the membership fact commits, and confirm the join with a probe (RULING-2026-12-06); a legacy roster with no committed FIPS identities is a no-op")
 	fs.Parse(args)
 	if *every < 0 || *retain < 0 {
 		log.Fatal("-snapshot-every and -retain-blocks must be >= 0")
@@ -488,6 +491,12 @@ func cmdNode(args []string) {
 	sessions := &frostSessions{m: map[string]frostSession{}}
 
 	app := NewApp()
+	if *fipsAdmission {
+		// THE VALIDATOR IS THE ACTOR. One ACL client for this node; Commit
+		// reconciles it after every committed block, and the startup pass below
+		// covers a restart that happens after the fact already committed.
+		app.fips = NewFIPSMesh(*fipsACL, *fipsCtl)
+	}
 	// ADR 0003 §2: start from the newest verified snapshot, if any.
 	app.snap = &snapshotter{dir: snapshotDir(home), every: *every}
 	snap, err := loadSnapshot(app.snap.dir, cometRecord(c))
@@ -503,6 +512,16 @@ func cmdNode(args []string) {
 	check(err)
 	defer app.ledger.close()
 	app.retain = *retain
+	// Start from the COMMITTED roster too: a node that restarts after the fact
+	// committed must not wait for the next block to admit it. Before any block
+	// the genesis app_state is the only committed statement there is.
+	if app.fips != nil {
+		p := committedParams(app)
+		if p.GroupKey == "" {
+			p = gp
+		}
+		go reconcileFIPS(app.fips, p, "startup")
+	}
 	// The node's OWN share is selected by the chain's CURRENT cohort, read from
 	// COMMITTED state -- not from the genesis file, whose key goes stale the
 	// moment a cohort is repointed to, and not once-and-for-all: the /frost/*
@@ -701,6 +720,12 @@ func cmdNode(args []string) {
 		}
 		if settleExec != nil {
 			out["settlement"] = settleExec.snapshot()
+		}
+		// FIPS admission is node-local (an ACL is a host fact), so it is
+		// reported here as this node's last reconciliation: per member,
+		// admitted and JOINED -- Joined is only true after a positive probe.
+		if app.fips != nil {
+			out["fipsAdmission"] = app.fips.Snapshot()
 		}
 		if meta := bs.LoadBlockMeta(h); meta != nil {
 			out["time"] = meta.Header.Time.Unix()

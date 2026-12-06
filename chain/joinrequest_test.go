@@ -1002,7 +1002,12 @@ func TestItem5FIPSPubkeyRoundTripsAndIsChecked(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Acceptance 5 — the FIPS ACL step is a documented LOOP.
+// Acceptance 5 — the FIPS ACL step is documented. Superseded in FORM by
+// RULING-2026-12-06: the ACL is no longer an operator LOOP before the
+// ceremony; the VALIDATOR admits the COMMITTED npub after the fact and the
+// join is confirmed by a probe. The properties this test keeps are the ones
+// that still bind: the file is named, the derived drop-in is named, and the
+// daemon is never restarted to force a reload.
 
 func TestItem5RunbookDocumentsTheACLLoop(t *testing.T) {
 	const rel = "../docs/RUNBOOK-join-admission.md"
@@ -1013,21 +1018,21 @@ func TestItem5RunbookDocumentsTheACLLoop(t *testing.T) {
 	}
 	doc := strings.ToLower(string(raw))
 	for _, want := range []struct{ needle, why string }{
-		{"fips-allow-peer", "the runbook must name the helper that does the ACL append"},
-		{"peers.allow", "the runbook must name the ACL file the operator is changing"},
+		{"peers.allow", "the runbook must name the ACL file the validator writes"},
 		{"fips.d/peer-", "the runbook must name the firewall drop-in that is derived from it"},
-		{"every validator", "the ACL step is a loop over every validator, not a single step"},
-		{"ceremony cannot", "the runbook must say the ceremony cannot start until all have opened their ACL"},
-		{"--list", "the runbook must name the verification command"},
+		{"every validator", "admission is per validator host, not a central step"},
+		{"fipsctl acl show", "the runbook must name the mode/entry verification"},
+		{"probe", "the runbook must require the handshake/probe confirmation"},
 		{"do not restart", "the runbook must warn against restarting the FIPS daemon"},
+		{"do not pre-open", "the runbook must forbid pre-opening the ACL"},
 	} {
 		if !strings.Contains(doc, want.needle) {
 			t.Fatalf("the runbook does not contain %q (%s)", want.needle, want.why)
 		}
 	}
-	// The loop must show one invocation per validator with the joiner's npub.
-	if n := strings.Count(doc, "fips-allow-peer"); n < 2 {
-		t.Fatalf("fips-allow-peer appears %d times; the loop and its verification are expected", n)
+	// The old pre-open helper must not be a live instruction.
+	if strings.Contains(doc, "sudo -n /usr/local/sbin/fips-allow-peer") {
+		t.Fatalf("the runbook still tells the operator to pre-open the ACL with fips-allow-peer")
 	}
 }
 

@@ -82,11 +82,14 @@ validators' mesh `/status`. (Handover §8.6 / Q2.)
 
 ## Per-node configuration shape (handover §3.2)
 
-Two root-owned files decide who can reach this node over the mesh:
+Two files decide who can reach this node over the mesh:
 
-- `/etc/fips/peers.allow` — one npub per line, the **other three** validators.
-- `/etc/fips/fips.d/arena-frost.nft` — the `fips0` firewall drop-in: accept only
-  the FROST port from the derived mesh addresses, default drop:
+- `/etc/fips/peers.allow` — one npub per line, the **other** roster members; the
+  validator process owns writes to this file (`root:fipsmesh 0660`) and admits
+  only identities the committed roster names.
+- `/etc/fips/fips.d/arena-frost.nft` — root-owned, operator-controlled `fips0`
+  firewall drop-in: accept only the FROST port from the derived mesh addresses,
+  default drop:
 
   ```
   ip6 saddr <derived-peer-1>/128 tcp dport <frost-port> accept
@@ -101,31 +104,48 @@ Two root-owned files decide who can reach this node over the mesh:
   fipsctl address <npub>
   ```
 
-## The documented flow: `~/work/fips/fips-allow-peer`
+## Validator-driven admission (RULING-2026-12-06)
 
-`~/work/fips/README-fips-allow-peer.md` documents the helper that derives the
-address, appends the ACL line and writes exactly one drop-in named after the peer.
-Use it rather than editing the files by hand:
+**The ACL is not an operator step.** `peers.allow` is the file the **validator
+process** writes after the chain commits a membership fact; the admitted npub is
+the one the COMMITTED roster names (`Validators[].fipsNpub`, inside the admission
+digest), never one a pairing message supplies. Do not pre-open it and do not run
+`fips-allow-peer` for a joining validator — that helper admits an identity the
+chain has not accepted, which is the hole the ruling removes.
+
+The narrowest grant that works is group ownership plus mode `0660`:
 
 ```bash
-# look at the truth first — never guess
-sudo -n /usr/local/sbin/fips-allow-peer --list
-
-# a service: admit the key AND open the FROST port it must reach
-sudo -n /usr/local/sbin/fips-allow-peer --dry-run <npub> <frost-port>
-sudo -n /usr/local/sbin/fips-allow-peer <npub> <frost-port>          # apply
-
-# a peering-only grant: admit the key, open nothing
-sudo -n /usr/local/sbin/fips-allow-peer --peer-only <npub>
-
-# undo, symmetrically
-sudo -n /usr/local/sbin/fips-allow-peer --revoke <npub>
+chgrp fipsmesh /etc/fips/peers.allow
+chmod 0660     /etc/fips/peers.allow
+usermod -aG fipsmesh arena        # the validator's service user
 ```
 
-`--dry-run` derives and prints the address and the exact files it would write
-without changing anything; it and `--list` run unprivileged. The helper validates
-the npub through `fipsctl address` (so a typo can never reach a file) and appends
-to the ACL rather than rewriting it.
+`/etc/fips/fips.yaml` (which holds `allow_all`, `default_decision` and
+`enforcement_active`), `fips.key`, `fips.pub` and `fips.d/` stay root-only
+`0600`/`0700`. The validator holds **no sudo rule and no root**, so it cannot
+change the ACL mode, rewrite the identity, write the config, or control
+`fips-firewall`/nft. Its only writable resource is this one ACL file, and every
+write is preceded and followed by `fipsctl acl show`; if the state is not
+`default_decision=deny`, `enforcement_active=true`, `allow_all=false`, the
+admission is refused with `fips_admission_default_deny_violated` before any
+byte changes.
+
+At runtime the validator appends/removes exactly one validated npub per
+committed member, then runs `fipsctl probe <npub>`. Only a positive probe marks
+the member **joined**; a failure is `fips_admission_probe_failed` and the entry
+this run added is withdrawn again. `arena bootstrap` creates the empty ACL at
+mode `0660`; an existing one is never rewritten.
+
+**Honest residual:** group-write means a *compromised* validator can append a
+well-formed npub to this one file. The committed-state guarantee is a property
+of the admission code path (a spoofed request cannot use it), not a sandbox
+against arbitrary code execution inside the validator.
+
+The firewall drop-in (`fips.d/arena-frost.nft`, one `accept` per derived mesh
+address, default drop) is **operator-owned** and is not touched by the
+validator. Derive addresses with `fipsctl address <npub>`; never hand-compute
+them.
 
 ## Verify the loaded state, not the file
 
@@ -134,10 +154,11 @@ The daemon re-reads `peers.allow` itself within ~2 s; `systemctl reload fips` is
 ACL did not load.
 
 ```bash
-fipsctl acl show | grep -F <npub>    # allow_entries must include the peer
-fipsctl probe <npub>                 # reachability
+fipsctl acl show                     # allow_all=false, default_decision=deny, enforcement_active=true
+fipsctl acl show | grep -F <npub>    # allow_entries must include the committed peer
+fipsctl probe <npub>                 # the handshake/join confirmation
+curl -s <mesh>/status | jq .fipsAdmission   # members[]: admitted / joined, and a named error
 ```
 
-If `fipsctl acl show` does not move, stop and investigate — do not restart the
-daemon. (The arena's own code has no FIPS integration yet: this document is the
-per-node configuration the deployment requires, per handover §3.2.)
+If `fipsctl acl show` does not move, stop and read the node's named error — do not
+restart the daemon, and above all do not pre-open the ACL to "unblock" it.

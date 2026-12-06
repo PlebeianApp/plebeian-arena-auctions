@@ -1,0 +1,529 @@
+package main
+
+// RULING-2026-12-06 acceptance tests: validator-driven FIPS admission.
+//
+// THE NEGATIVE IS THE SECURITY PROPERTY. A pairing request naming an npub that
+// no committed fact accepts must not reach the ACL, and a request naming a
+// DIFFERENT npub for an accepted member must be ignored in favour of the
+// committed one. The positive tests only prove the mechanism works; the
+// negative tests prove the mechanism cannot be driven by the caller.
+//
+// The whole file references types and fields that do not exist before the
+// change (FIPSMesh, FIPSAdmissionStatus, ValidatorKey.FIPSNpub), so before the
+// implementation it fails to COMPILE. That is stated as compile-level evidence,
+// not as behavioural evidence.
+
+import (
+	"context"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/btcsuite/btcd/btcec/v2"
+	"github.com/btcsuite/btcd/btcec/v2/schnorr"
+	abci "github.com/cometbft/cometbft/abci/types"
+)
+
+// fipsTestNPub makes a real npub: a secp256k1 x-only point encoded as bech32,
+// the exact form fipsctl and peers.allow consume.
+func fipsTestNPub(t *testing.T) string {
+	t.Helper()
+	sk, err := btcec.NewPrivateKey()
+	if err != nil {
+		t.Fatal(err)
+	}
+	npub, err := EncodeFIPSPubkey(schnorr.SerializePubKey(sk.PubKey()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return npub
+}
+
+// fipsTestKeyHex makes the hex form a pairing message carries.
+func fipsTestKeyHex(t *testing.T, npub string) string {
+	t.Helper()
+	raw, err := decodeFIPSPubkey(npub)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return hex.EncodeToString(raw)
+}
+
+// fakeFIPS is the fipsctl double: it answers `acl show` from a mutable mode and
+// `probe` from a per-npub verdict, and records every invocation so a test can
+// assert that a refusal did not even try to write.
+type fakeFIPS struct {
+	allowAll     bool
+	defaultDeny  string
+	enforce      bool
+	probeOK      map[string]bool
+	allowEntries []string
+	calls        []string
+	showErr      error
+}
+
+func newFakeFIPS() *fakeFIPS {
+	return &fakeFIPS{defaultDeny: "deny", enforce: true, probeOK: map[string]bool{}}
+}
+
+func (f *fakeFIPS) run(name string, args ...string) ([]byte, error) {
+	f.calls = append(f.calls, name+" "+strings.Join(args, " "))
+	switch strings.Join(args, " ") {
+	case "acl show":
+		if f.showErr != nil {
+			return nil, f.showErr
+		}
+		return json.Marshal(map[string]any{
+			"allow_all":          f.allowAll,
+			"allow_entries":      f.allowEntries,
+			"allow_file_entries": f.allowEntries,
+			"default_decision":   f.defaultDeny,
+			"enforcement_active": f.enforce,
+		})
+	}
+	// `fipsctl probe <npub>`: args = ["probe", npub].
+	if len(args) == 2 && args[0] == "probe" {
+		if f.probeOK[args[1]] {
+			return []byte("ok"), nil
+		}
+		return nil, errors.New("probe: no path to peer")
+	}
+	return nil, fmt.Errorf("unexpected fipsctl command %q", strings.Join(args, " "))
+}
+
+// testMesh builds a FIPSMesh over a temp ACL whose fipsctl is the fake.
+func testMesh(t *testing.T, f *fakeFIPS) (*FIPSMesh, string) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "peers.allow")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewFIPSMesh(path, "fipsctl")
+	m.Run = f.run
+	return m, path
+}
+
+func readACL(t *testing.T, path string) []string {
+	t.Helper()
+	b, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out []string
+	for _, line := range strings.Split(string(b), "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			out = append(out, line)
+		}
+	}
+	return out
+}
+
+func fipsParams(members ...ValidatorKey) Params {
+	return Params{Threshold: 2, Validators: members}
+}
+
+// ---------------------------------------------------------------------------
+// Committed state + admission digest.
+
+func TestFIPSCommittedIdentityIsCoveredByAdmissionDigest(t *testing.T) {
+	f := newMembershipFixture(t)
+	c := f.defaultFactContent(t)
+	npubA := fipsTestNPub(t)
+	npubB := fipsTestNPub(t)
+	c.Members[1].FIPSNpub = npubA
+	// Re-sign the payload that now carries the identity: this is the round a
+	// real roster runs.
+	c.Approvals = f.approvalsFor(t, &c, f.roster...)
+	if err := c.checkApprovals(f.state.Params.Roster()); err != nil {
+		t.Fatalf("a fact whose members carry FIPS identities should be approved: %v", err)
+	}
+	digestA, err := c.admissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The submitter swaps the committed identity AFTER the approvals were
+	// gathered. The digest must change and the approval set must be refused.
+	c.Members[1].FIPSNpub = npubB
+	digestB, err := c.admissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(digestA) == string(digestB) {
+		t.Fatal("the admission digest does not cover the committed FIPS identity: a submitter can swap it")
+	}
+	err = c.checkApprovals(f.state.Params.Roster())
+	if !errors.Is(err, ErrMembershipApprovalIncomplete) {
+		t.Fatalf("a swapped FIPS identity was accepted: err = %v, want ErrMembershipApprovalIncomplete", err)
+	}
+}
+
+func TestFIPSFactRefusesMalformedCommittedNPub(t *testing.T) {
+	f := newMembershipFixture(t)
+	_, c := f.fact(t, func(c *MembershipFactContent) {
+		c.Members[1].FIPSNpub = "npub1notarealidentity"
+	})
+	if err := c.checkMembers(); !errors.Is(err, ErrMembershipBadMember) {
+		t.Fatalf("a malformed committed FIPS identity was accepted: %v", err)
+	}
+}
+
+func TestFIPSFactRefusesDuplicateCommittedNPub(t *testing.T) {
+	f := newMembershipFixture(t)
+	npub := fipsTestNPub(t)
+	_, c := f.fact(t, func(c *MembershipFactContent) {
+		c.Members[0].FIPSNpub = npub
+		c.Members[1].FIPSNpub = npub
+	})
+	if err := c.checkMembers(); !errors.Is(err, ErrMembershipBadMember) {
+		t.Fatalf("the same FIPS identity named by two members was accepted: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// THE NEGATIVE: caller-supplied identities are not authority.
+
+func TestFIPSPairingRequestCannotAdmitUnacceptedNPub(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	m, path := testMesh(t, f)
+	// The pairing request names a FIPS npub, but NO committed fact names the
+	// requester. It must be refused by name and nothing may be written.
+	req := PairRequest{RosterPubkey: strings.Repeat("ab", 32), FIPSPubkey: fipsTestKeyHex(t, npub)}
+	if _, err := m.AdmitPairRequest(req, fipsParams()); !errors.Is(err, ErrFIPSNotAccepted) {
+		t.Fatalf("err = %v, want ErrFIPSNotAccepted", err)
+	}
+	if got := readACL(t, path); len(got) != 0 {
+		t.Fatalf("an unaccepted pairing request reached the ACL: %v", got)
+	}
+	for _, call := range f.calls {
+		if strings.HasPrefix(call, "fipsctl probe") {
+			t.Fatalf("an unaccepted request was probed/considered: %v", f.calls)
+		}
+	}
+}
+
+func TestFIPSPairingRequestUsesCommittedNPubNotMessageNPub(t *testing.T) {
+	f := newFakeFIPS()
+	committed := fipsTestNPub(t)
+	attacker := fipsTestNPub(t)
+	f.probeOK[committed] = true
+	m, path := testMesh(t, f)
+	member := ValidatorKey{Pubkey: strings.Repeat("11", 32), Name: "v1", Index: 1, FIPSNpub: committed}
+	req := PairRequest{RosterPubkey: member.Pubkey, FIPSPubkey: fipsTestKeyHex(t, attacker)}
+	got, err := m.AdmitPairRequest(req, fipsParams(member))
+	if err != nil {
+		t.Fatalf("the committed member should be admitted: %v", err)
+	}
+	if !got.Admitted || !got.Joined {
+		t.Fatalf("status = %+v, want admitted and joined", got)
+	}
+	entries := readACL(t, path)
+	if len(entries) != 1 || entries[0] != committed {
+		t.Fatalf("ACL = %v, want exactly the COMMITTED npub %s", entries, committed)
+	}
+	for _, e := range entries {
+		if e == attacker {
+			t.Fatal("the pairing message's npub was admitted instead of the committed one")
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Positive path + idempotency + default-deny.
+
+func TestFIPSReconcileAdmitsAndConfirmsJoin(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	m, path := testMesh(t, f)
+	member := ValidatorKey{Pubkey: strings.Repeat("22", 32), Name: "v2", Index: 1, FIPSNpub: npub}
+	status, err := m.Reconcile(fipsParams(member))
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(status) != 1 || !status[0].Admitted || !status[0].Joined || status[0].Error != "" {
+		t.Fatalf("status = %+v, want admitted+joined with no error", status)
+	}
+	if got := readACL(t, path); len(got) != 1 || got[0] != npub {
+		t.Fatalf("ACL = %v, want [%s]", got, npub)
+	}
+	if f.allowAll || f.defaultDeny != "deny" || !f.enforce {
+		t.Fatalf("default-deny was not preserved: allow_all=%v default=%q enforcement=%v", f.allowAll, f.defaultDeny, f.enforce)
+	}
+	// Default-deny is checked BEFORE the write and again AFTER it, and the
+	// probe comes after both: the order is the security property.
+	var shows, probes int
+	for _, call := range f.calls {
+		switch {
+		case call == "fipsctl acl show":
+			shows++
+		case strings.HasPrefix(call, "fipsctl probe"):
+			probes++
+		}
+	}
+	if shows != 2 || probes != 1 {
+		t.Fatalf("fipsctl calls = %v, want two `acl show` checks around one probe", f.calls)
+	}
+	if !strings.HasPrefix(f.calls[len(f.calls)-1], "fipsctl probe") {
+		t.Fatalf("the probe did not follow the two default-deny checks: %v", f.calls)
+	}
+}
+
+func TestFIPSReconcileIsIdempotent(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	m, path := testMesh(t, f)
+	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 1, FIPSNpub: npub}
+	if _, err := m.Reconcile(fipsParams(member)); err != nil {
+		t.Fatalf("first reconcile: %v", err)
+	}
+	before := readACL(t, path)
+	status, err := m.Reconcile(fipsParams(member))
+	if err != nil {
+		t.Fatalf("second reconcile: %v", err)
+	}
+	after := readACL(t, path)
+	if len(before) != 1 || strings.Join(before, "|") != strings.Join(after, "|") {
+		t.Fatalf("re-running the reconciliation changed the ACL: before %v after %v", before, after)
+	}
+	if len(status) != 1 || !status[0].Admitted || !status[0].Joined {
+		t.Fatalf("status = %+v, want admitted+joined", status)
+	}
+}
+
+func TestFIPSProbeFailureIsNamedAndRollsBack(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	// The fake refuses the probe: the member is admitted but never joined.
+	m, path := testMesh(t, f)
+	member := ValidatorKey{Pubkey: strings.Repeat("44", 32), Name: "v4", Index: 1, FIPSNpub: npub}
+	status, err := m.Reconcile(fipsParams(member))
+	if !errors.Is(err, ErrFIPSProbeFailed) {
+		t.Fatalf("err = %v, want ErrFIPSProbeFailed", err)
+	}
+	if len(status) != 1 || status[0].Joined {
+		t.Fatalf("a failed probe was reported as joined: %+v", status)
+	}
+	if status[0].Error == "" {
+		t.Fatal("a failed probe produced no named error on the member status")
+	}
+	if got := readACL(t, path); len(got) != 0 {
+		t.Fatalf("a probe failure left the just-added npub in the ACL: %v", got)
+	}
+}
+
+func TestFIPSDefaultDenyRefusedBeforeAnyWrite(t *testing.T) {
+	f := newFakeFIPS()
+	f.allowAll = true // the mode a validator must never be able to create
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	m, path := testMesh(t, f)
+	member := ValidatorKey{Pubkey: strings.Repeat("55", 32), Name: "v5", Index: 1, FIPSNpub: npub}
+	status, err := m.Reconcile(fipsParams(member))
+	if !errors.Is(err, ErrFIPSDefaultDenyViolated) {
+		t.Fatalf("err = %v, want ErrFIPSDefaultDenyViolated", err)
+	}
+	if len(status) != 0 {
+		t.Fatalf("status = %+v, want no member reported", status)
+	}
+	if got := readACL(t, path); len(got) != 0 {
+		t.Fatalf("an ACL that is not default-deny was still written to: %v", got)
+	}
+}
+
+func TestFIPSRemovalWithdrawsCommittedNPub(t *testing.T) {
+	f := newFakeFIPS()
+	kept, removed := fipsTestNPub(t), fipsTestNPub(t)
+	f.probeOK[kept], f.probeOK[removed] = true, true
+	m, path := testMesh(t, f)
+	a := ValidatorKey{Pubkey: strings.Repeat("66", 32), Name: "a", Index: 1, FIPSNpub: kept}
+	b := ValidatorKey{Pubkey: strings.Repeat("77", 32), Name: "b", Index: 2, FIPSNpub: removed}
+	// The committed history: a cohort that had a AND b, and the current set
+	// (repointed) that has only a. b must be withdrawn.
+	key := newPoint(t)
+	p := Params{
+		Threshold:  1,
+		GroupKey:   key,
+		Validators: []ValidatorKey{a},
+		Cohorts: []Cohort{
+			{ID: "cohort-1", Members: []ValidatorKey{a, b}, Threshold: 2, Max: 2, GroupKey: key},
+			{ID: "cohort-2", Members: []ValidatorKey{a}, Threshold: 1, Max: 1, GroupKey: key},
+		},
+	}
+	// Seed the ACL with both, as a prior reconciliation would have left it.
+	if err := os.WriteFile(path, []byte(kept+"\n"+removed+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	status, err := m.Reconcile(p)
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := readACL(t, path)
+	if len(got) != 1 || got[0] != kept {
+		t.Fatalf("ACL = %v, want only the still-committed %s", got, kept)
+	}
+	for _, s := range status {
+		if s.NPub == removed && (s.Admitted || s.Joined) {
+			t.Fatalf("the removed member is still reported admitted/joined: %+v", s)
+		}
+	}
+}
+
+func TestFIPSAdmissionOnlyAfterCommittedFact(t *testing.T) {
+	f := newMembershipFixture(t)
+	npub := fipsTestNPub(t)
+	c := f.defaultFactContent(t)
+	c.Members[1].FIPSNpub = npub
+	// The approvals must cover the identity in the payload they authorise.
+	c.Approvals = f.approvalsFor(t, &c, f.roster...)
+	ev, err := BuildMembershipFactEvent(f.keys[f.roster[0].Pubkey], c, tNow)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	mesh, path := testMesh(t, newFakeFIPS())
+	// BEFORE the fact commits: the joiner's roster key is named by a signed
+	// pairing request, and its npub is the one the fact WOULD commit. Neither
+	// is authority yet. The request must be refused and the ACL untouched.
+	req := PairRequest{RosterPubkey: f.joiner, FIPSPubkey: fipsTestKeyHex(t, npub)}
+	if _, err := mesh.AdmitPairRequest(req, f.state.Params); !errors.Is(err, ErrFIPSNotAccepted) {
+		t.Fatalf("a pairing request before the fact was admitted: %v", err)
+	}
+	if got := readACL(t, path); len(got) != 0 {
+		t.Fatalf("pre-acceptance request reached the ACL: %v", got)
+	}
+
+	// THE GATE: the fact commits.
+	withSeam(t, f.lookup())
+	if err := f.state.applyMembershipFact(ev, f.env()); err != nil {
+		t.Fatalf("commit the membership fact: %v", err)
+	}
+	fake := newFakeFIPS()
+	fake.probeOK[npub] = true
+	mesh, path = testMesh(t, fake)
+	status, err := mesh.Reconcile(f.state.Params)
+	if err != nil {
+		t.Fatalf("reconcile after the fact: %v", err)
+	}
+	if len(status) != 1 || status[0].NPub != npub || !status[0].Admitted || !status[0].Joined {
+		t.Fatalf("the committed member was not admitted/joined: %+v", status)
+	}
+	if got := readACL(t, path); len(got) != 1 || got[0] != npub {
+		t.Fatalf("ACL = %v, want [%s]", got, npub)
+	}
+}
+
+func TestFIPSCommitTriggersAdmissionWithoutOperator(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	mesh, path := testMesh(t, f)
+	member := ValidatorKey{Pubkey: strings.Repeat("cc", 32), Name: "v", Index: 1, FIPSNpub: npub}
+	a := NewApp()
+	a.st.Params = fipsParams(member)
+	a.fips = mesh
+	// No operator step: the block commits and the validator does the rest.
+	if _, err := a.Commit(context.Background(), &abci.CommitRequest{}); err != nil {
+		t.Fatalf("commit: %v", err)
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		if got := readACL(t, path); len(got) == 1 && got[0] == npub {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Commit did not admit the committed npub; ACL = %v", readACL(t, path))
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestFIPSIdentityOmittedWhenUncommitted(t *testing.T) {
+	b, err := json.Marshal(ValidatorKey{Pubkey: strings.Repeat("ab", 32), Name: "v1", Index: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(b), "fipsNpub") {
+		t.Fatalf("an empty committed FIPS identity changed the legacy encoding: %s", b)
+	}
+}
+
+func TestFIPSReconcilePreservesOperatorLines(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	m, path := testMesh(t, f)
+	// An operator comment and a hand-written, non-roster entry must survive:
+	// the reconciler mutates only the npub it was given.
+	if err := os.WriteFile(path, []byte("# operator note\nnpub1handwritten\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	member := ValidatorKey{Pubkey: strings.Repeat("aa", 32), Name: "v", Index: 1, FIPSNpub: npub}
+	if _, err := m.Reconcile(fipsParams(member)); err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	got := readACL(t, path)
+	if len(got) != 3 || got[0] != "# operator note" || got[1] != "npub1handwritten" || got[2] != npub {
+		t.Fatalf("ACL = %v, want the comment, the operator entry and the committed npub", got)
+	}
+}
+
+func TestFIPSLegacyRosterWithoutIdentitiesIsNoOp(t *testing.T) {
+	f := newFakeFIPS()
+	m, path := testMesh(t, f)
+	status, err := m.Reconcile(fipsParams(ValidatorKey{Pubkey: strings.Repeat("88", 32), Name: "old", Index: 1}))
+	if err != nil {
+		t.Fatalf("a legacy roster with no FIPS identities must be a no-op: %v", err)
+	}
+	if len(status) != 0 {
+		t.Fatalf("status = %+v, want none", status)
+	}
+	if got := readACL(t, path); len(got) != 0 {
+		t.Fatalf("legacy roster wrote the ACL: %v", got)
+	}
+	if len(f.calls) != 0 {
+		t.Fatalf("legacy roster ran fipsctl: %v", f.calls)
+	}
+}
+
+func TestFIPSWriteFailureDoesNotWiden(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permission-based write failure cannot be provoked as root")
+	}
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	dir := t.TempDir()
+	path := filepath.Join(dir, "peers.allow")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(dir, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
+	m := NewFIPSMesh(path, "fipsctl")
+	m.Run = f.run
+	member := ValidatorKey{Pubkey: strings.Repeat("99", 32), Name: "v9", Index: 1, FIPSNpub: npub}
+	status, err := m.Reconcile(fipsParams(member))
+	if !errors.Is(err, ErrFIPSACLWrite) {
+		t.Fatalf("err = %v, want ErrFIPSACLWrite", err)
+	}
+	for _, st := range status {
+		if st.Admitted || st.Joined {
+			t.Fatalf("a failed write reported success: %+v", st)
+		}
+	}
+	if got := readACL(t, path); len(got) != 0 {
+		t.Fatalf("a failed write changed the ACL: %v", got)
+	}
+}

@@ -10,42 +10,22 @@ missing from `arena` help, the binary is older than this runbook — stop.
 
 ## 0. The order, and why it is this order
 
-```
-request → approve → EVERY validator opens its ACL → arena dkg → the fact (carrying the round-2 set) → commit → repoint
+``` 
+request → approve → arena dkg (out-of-band) → the fact (carrying the round-2 set) → commit → VALIDATOR admits the committed npub (ACL) → handshake/probe confirms the join → repoint pickup
 ```
 
 Read the three consequences before starting:
 
-- **The ACL step is a loop, not a step.** The mesh admission comes **after** the approval
-  and **before** the ceremony, on **every validator**. The approval authorises the
-  ceremony, and the ceremony needs every participant to reach every other one. A validator
-  that has not opened its ACL cannot be reached, the cohort will not aggregate, and the
-  failure looks like a network fault rather than a missing firewall rule. **The ceremony
-  cannot run until every validator has done it**; count the hosts.
-- **`commit` and `repoint` are one transition, not two commands.** The membership fact's
-  block materialises the pre-change set, appends the new cohort and repoints the top-level
-  `Params` fields. The validators then pick the new cohort up **without a restart** (Item 3,
-  all six surfaces). Nothing here restarts a node or re-runs the ceremony.
-- **The app half must be live BEFORE the fact lands.** The fact's block *is* the repoint,
-  so an app that still pins to the old generation goes dark on terms the moment it commits.
-  That app change is Item 7's and lives in the app repo (out of scope for this runbook) —
-  but it is a **gate on step 8**, not a follow-up. Do not submit the fact without it.
+- **The ACL is opened by the VALIDATOR, AFTER the chain accepts — never by an operator before it.** There is no `fips-allow-peer` step in this runbook any more. The membership fact commits each member's FIPS npub (inside `Validators[].fipsNpub`, covered by the admission digest); on the block that commits it, every validator's `arena node` reconciles its own `peers.allow` from that committed roster (`fipsadmission.go`). A pairing request may *name* an npub, but only the committed fact authorises it. **Do not pre-open the ACL**: an identity the chain has not accepted is not admitted, and the daemon has no step for it.
+- **The join is confirmed by a handshake, not assumed.** After the ACL entry is written the validator runs `fipsctl probe <npub>`. Only a positive probe sets **joined** in `/status` (`fipsAdmission.members[]`). A failed probe is a named `fips_admission_probe_failed`, the just-added entry is withdrawn, and the member is reported **not joined** — a silent success does not exist.
+- **`commit` and `repoint` are one transition, not two commands.** The membership fact's block materialises the pre-change set, appends the new cohort and repoints the top-level `Params` fields. The validators then pick the new cohort up **without a restart** (Item 3, all six surfaces). Nothing here restarts a node or re-runs the ceremony.
+- **The app half must be live BEFORE the fact lands.** The fact's block *is* the repoint, so an app that still pins to the old generation goes dark on terms the moment it commits. That app change is Item 7's and lives in the app repo (out of scope for this runbook) — but it is a **gate on step 7**, not a follow-up. Do not submit the fact without it.
 
-**One chain transaction in the whole sequence**: the membership fact (kind 1453),
-submitted by a validator over the loopback RPC. The request and the approvals are relay
-events and never become transactions: a joiner has no submission path to the chain, which
-is the reason the off-chain round exists at all.
+**One chain transaction in the whole sequence**: the membership fact (kind 1453), submitted by a validator over the loopback RPC. The request and the approvals are relay events and never become transactions: a joiner has no submission path to the chain, which is the reason the off-chain round exists at all.
 
-**Two signing rounds per validator per admission, and they are not interchangeable.**
-Round 1 (§4) is the relay approval and signs the **request**. Round 2 (§7) signs the
-**admission digest** — the payload the ceremony produced — and that set is what the fact
-carries. Round 1 is **not enforced by the chain at all**: nothing in `decodeTx` or
-`CheckTx` reads the join kinds, and 1455/1456 never become transactions. Its only binding
-is the operators' discipline plus the fact's own complete set over the admission digest.
-Treat it as a human agreement that the ceremony may run, not as a chain-checked
-precondition.
+**Two signing rounds per validator per admission, and they are not interchangeable.** Round 1 (§4) is the relay approval and signs the **request**. Round 2 (§7) signs the **admission digest** — the payload the ceremony produced, which now includes each member's committed `fipsNpub` — and that set is what the fact carries. Round 1 is **not enforced by the chain at all**: nothing in `decodeTx` or `CheckTx` reads the join kinds, and 1455/1456 never become transactions. Its only binding is the operators' discipline plus the fact's own complete set over the admission digest. Treat it as a human agreement that the ceremony may run, not as a chain-checked precondition.
 
-**Step map** (use these numbers everywhere; the ACL loop is step 4):
+**Step map** (use these numbers everywhere; there is NO ACL loop before acceptance):
 
 | # | step | who | chain effect |
 |---|---|---|---|
@@ -53,18 +33,15 @@ precondition.
 | 2 | publish the join request (1455) | joiner, over the relay | none |
 | 3a | propose ("admit this request") | one operator | none |
 | 3b | every validator approves the same request id (1456) | all validators | none |
-| 4 | **ACL loop on EVERY validator** | all validators | none |
-| 5 | `arena dkg` for the new cohort | all participants | none |
-| 6 | receipts exchanged and verified | all participants | none |
-| 7 | a validator submits the fact (1453) with the round-2 set | one validator | **commit + repoint, one transition** |
-| 8 | the repoint — **the app half must already be live** | app owners | (same block as 7) |
+| 4 | `arena dkg` for the new cohort — **out-of-band, no FIPS ACL access** (§5) | all participants | none |
+| 5 | receipts exchanged and verified | all participants | none |
+| 6 | a validator submits the fact (1453) with the round-2 set | one validator | **commit + repoint, one transition** |
+| 7 | the repoint — **the app half must already be live** | app owners | (same block as 6) |
+| 8 | every VALIDATOR admits the committed npub, probes, reports joined | all validators (automatic) | none (host-local ACL) |
 | 9 | nodes pick the cohort up, no restart | all validators | none |
 | 10 | the app reads the new generation | app | none |
 
-Two cross-references worth knowing before step 5: `-mesh-peers` (§5.3) is the address table the
-FROST round dials, and it must name **every** machine in the new cohort — by identity, not by
-position. The DKG participant ids (`arena dkg -peer <i>:…`, §6) follow the **cohort's** member
-order, which is a different thing from the flag's order.
+Two cross-references worth knowing before step 4: `-mesh-peers` (§5.2) is the address table the FROST round dials, and it must name **every** machine in the new cohort — by identity, not by position. The DKG participant ids (`arena dkg -peer <i>:…`, §6) follow the **cohort's** member order, which is a different thing from the flag's order.
 
 ---
 
@@ -127,7 +104,7 @@ It prints the block you need:
   - `bootstrap_root_unusable` — `-root`/`-config-root` exists and is not a directory.
 - A second run is a **no-op**: unchanged files are not rewritten (their mtimes do not
   move), `peers.allow` is created empty if missing and otherwise left alone (the ACL is
-  the operator's), and an edited config is refused.
+  the validator's after acceptance), and an edited config is refused.
 
 **It does not initialise a chain and does not re-implement startup checks.** A joiner joins
 an existing chain. The node's own fatal precondition — the mint must advertise NUT-10 and
@@ -174,7 +151,7 @@ It prints:
   event id      : <64 hex — the REQUEST ID every approval names>
   request hash  : <64 hex — what an approval binds to>
   roster pubkey : <64 hex — the same key that signed the event>
-  fips npub     : npub1… — what every validator adds to its ACL
+  fips npub     : npub1… — the identity the fact commits; every validator admits it
 ```
 
 Two things cannot be recovered later:
@@ -187,11 +164,11 @@ Two things cannot be recovered later:
 - **`fips_pubkey` is the FIPS key `fipsctl pub` prints, carried on the WIRE as 64
   lowercase hex**, from a **persistent** identity (§1). The CLI takes and prints the
   **npub** (`-fips-npub`), converts it at the boundary, and the pending view derives the
-  npub back from the hex for `fips-allow-peer`. The wire is hex because a bare bech32
+  npub back from the hex for the committed roster. The wire is hex because a bare bech32
   reference in content is refused by any relay running
   `RejectUnprefixedNostrReferences` — that blocked the join request entirely — and because a
   64-hex key cannot be rendered as a mention. If the identity is ephemeral, the npub
-  changes on restart and every ACL entry added in §5 silently stops matching.
+  changes on restart and every ACL entry committed for it silently stops matching.
 
 **No roster check is applied to a request** — a stranger asking is the entire point. A
 request on its own admits nobody: it changes no `Params` and is never submitted to the
@@ -225,10 +202,9 @@ as a view: it is built from node-local relay state, not consensus, and it admits
 
 **This route answers the validator set only.** `/joins` is served to loopback and to the
 hosts named in `-mesh-peers`; every other caller gets `403 joins_not_a_peer`. That matters
-because §5 opens the FIPS ACL for the joiner *before* the ceremony: a stranger admitted to
-the ACL but not yet committed must not be able to enumerate every other pending request and
-each validator's votes. Run `arena joinlist` from a validator host (or on the node itself),
-not from the joiner.
+because the pending list names a joiner's roster key and votes before the fact: it must not
+be enumerable by a caller the mesh does not already trust. Run `arena joinlist` from a
+validator host (or on the node itself), not from the joiner.
 
 ---
 
@@ -284,68 +260,71 @@ precondition.
 
 ---
 
-## 5. ⛔ MESH ADMISSION — this is a LOOP, not a step
+## 5. ⛔ MESH ADMISSION — the VALIDATOR does it, after the fact
 
-**Every validator must add the joiner's FIPS npub to its own peer ACL.** It is one action
-per host, and it must be done on **EVERY validator** — the **ceremony cannot** run until all
-of them have done it. There is no central place to do it once.
+**There is no operator ACL step any more, and there is no loop to count.** The old
+`fips-allow-peer` instruction in this section was the security hole the ruling
+(2026-12-06) removes: it admitted an identity the chain had not accepted. Do not run it.
+Do not pre-open `peers.allow`.
 
-On **each** validator host, in turn:
+The admission is a consequence of the committed membership fact:
+
+1. Each member's FIPS npub is **committed** in the fact (`members[].fipsNpub`, inside the
+   admission digest). A submitter cannot swap it after the approvals are gathered without
+   invalidating every approval (`membership_approval_incomplete`).
+2. On the block that commits the fact, `arena node` calls `fipsadmission.go` with the
+   **committed** `Params.Validators`. It appends exactly the committed npubs to
+   `/etc/fips/peers.allow` (mode `0660`, group `fipsmesh`; see §5.1). It withdraws the
+   npubs of members the committed roster no longer names.
+3. It then runs `fipsctl probe <npub>`. **Only a positive probe reports the member as
+   `joined`** in `/status` → `fipsAdmission.members[]`. A failed probe is a named
+   `fips_admission_probe_failed`; an entry this run added is withdrawn again, so a failed
+   handshake never leaves a newly-widened ACL behind.
+
+The VALIDATOR process therefore holds a narrow, explicit grant — never root, never blanket
+sudo:
 
 ```bash
-# 0. what is admitted right now (safe, no root)
-sudo -n /usr/local/sbin/fips-allow-peer --list
-
-# 1. see the change, apply nothing
-sudo -n /usr/local/sbin/fips-allow-peer --dry-run npub1<joinernpub> 7101 7201
-
-# 2. apply: ACL entry + the derived firewall drop-in + a reload
-sudo -n /usr/local/sbin/fips-allow-peer npub1<joinernpub> 7101 7201
-
-# 3. verify (see §5.1 — do NOT skip this)
-fipsctl acl show | grep -F npub1<joinernpub>
-fipsctl probe npub1<joinernpub>
+# the one writable resource: the ACL itself, group-owned, no execute, no config
+chgrp fipsmesh /etc/fips/peers.allow
+chmod 0660      /etc/fips/peers.allow
+# fips.yaml (allow_all / default_decision / enforcement_active), fips.key,
+# fips.pub and fips.d/ stay root-only 0600/0700, and fips-firewall is untouched.
 ```
 
-Open the ports the joiner must reach **on that host**: `7101` is the validator's mesh
-listener on a single-host run (validator *n* is `7100 + n`), `7201` is the DKG service. The
-helper refuses anything that is not a real port, and it refuses `--peer-only` combined with
-ports so the two intents cannot be confused.
+What it **cannot** do with that grant: flip `allow_all`, change `default_decision`, change
+`enforcement_active`, write `fips.yaml` / `fips.key` / `fips.d/`, or control the firewall.
+Those are operator-only, and every admission is preceded **and** followed by
+`fipsctl acl show`; if the mode is not `default_decision=deny` +
+`enforcement_active=true` + `allow_all=false`, the write is refused with
+`fips_admission_default_deny_violated`.
 
-The helper writes two files, and it is the only thing that should write them:
+**Honest residual:** `0660` lets a *compromised* validator append a well-formed npub to this
+one file. The committed-state guarantee is a property of the admission code path (a spoofed
+request cannot use it), not a sandbox against arbitrary code execution inside the validator:
+a sandbox would require removing the npub from the validator entirely, which is not
+practical here.
 
-- **`/etc/fips/peers.allow`** — one npub per line. Appended to, never rewritten; a
-  timestamped backup is taken first. `arena bootstrap` creates it empty and never rewrites
-  it.
-- **`/etc/fips/fips.d/peer-<hex>.nft`** — the firewall drop-in, whose address is **derived**
-  from the npub with `fipsctl address`. Never type that address by hand: it is not the npub,
-  and a typo'd address that reaches the file is a silent hole.
+The firewall drop-in (`fips.d/peer-<hex>.nft`) is **operator-owned** and the validator never
+writes it: derive its address with `fipsctl address <npub>`, never by hand.
 
-### 5.1 If `fipsctl acl show` does not change
+### 5.1 If `/status` does not show the member joined
 
-**STOP and investigate. DO NOT RESTART the FIPS daemon.** The daemon re-reads `peers.allow`
-by itself within about two seconds; a reload is not normally needed, and restarting it is
-how you lose the mesh for everyone.
+**DO NOT RESTART the FIPS daemon to make the ACL take.** The daemon re-reads
+`peers.allow` itself within ~2 s. Stop and read the named error, do not pre-open the ACL.
+`fipsctl acl show` must say
+`default_decision: deny`, `enforcement_active: true`, `allow_all: false`. Then:
 
-### 5.2 The loop, written out
-
+```bash
+fipsctl acl show | grep -F <joiner-npub>     # did the committed identity land?
+fipsctl probe <joiner-npub>                  # why did the handshake not complete?
 ```
-for V in every validator host in the roster:
-    on V:  fips-allow-peer --dry-run  <joiner-npub> <ports>     # review
-    on V:  fips-allow-peer            <joiner-npub> <ports>     # apply
-    on V:  fipsctl acl show | grep -F <joiner-npub>             # verify
-```
 
-The loop is complete when **every** host answers the `grep` with the joiner's npub. Count
-the hosts; a validator left out is not a partial success — it is a cohort that will not
-aggregate.
+A node that restarts reconciles from its committed snapshot at startup, so a crash between
+the write and the probe is retried without the next block. A legacy roster with **no**
+committed `fipsNpub` is a no-op — it is not an admission and not an error.
 
-**Caveats, stated honestly (unchanged from `RUNBOOK-validator-per-node.md` §3):** the ACL is
-a **transport** boundary, not an authorisation — it proves *which host* called, never *which
-validator*; the round envelopes carry that proof. And the arena's own code has no FIPS
-integration, so mesh privacy is as good as the firewall, not as good as the protocol.
-
-### 5.3 The mesh address table: `-mesh-peers` is keyed by IDENTITY (Item 8)
+### 5.2 The mesh address table: `-mesh-peers` is keyed by IDENTITY (Item 8)
 
 `arena node` and `arena gateway` both take **`-mesh-peers`**: the mesh listeners of the validator
 set, comma-separated. It is the table every FROST round is dialled from, so it must name every
@@ -414,7 +393,14 @@ by identity — but the key material must match the cohort position.
 
 ## 6. The ceremony, and the receipts
 
-Only after **every** validator has completed §5:
+**The ceremony must run over a path that does NOT need the FIPS ACL** — acceptance has not
+happened yet, so the VALIDATOR has not admitted the joiner. The current `arena dkg` dials
+`-peer <host:port>` over the mesh, and that is the ordering inversion the ruling names: it
+would need the ACL open *before* the fact, which is forbidden. Until `arena dkg` grows a
+relay/Nostr transport, run its transport out-of-band (an operator-provisioned tunnel or a
+relay that is not the FIPS mesh). **Do not solve this by pre-opening `peers.allow`**; that
+is the hole, not the workaround. This limitation is stated rather than hidden: the mesh
+admission implemented here is correct, but the ceremony transport is not yet re-ordered.
 
 ```bash
 arena dkg -root /opt/arena/chain -id <n> -cohort cohort-<k> -max <new size> -min <quorum> \
@@ -445,7 +431,7 @@ reused.** The approvals collected in §4 sign the **request**: its id and the ha
 content. The fact's approval set signs the **admission digest**, which covers:
 
 ```
-{schema, cohortId, members[{pubkey,name,index}] in DECLARED ORDER,
+{schema, cohortId, members[{pubkey,name,index,consensusPubkey,fipsNpub}] in DECLARED ORDER,
  threshold, max, groupKey, frostPublic, requestId}
 ```
 

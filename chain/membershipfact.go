@@ -200,6 +200,16 @@ func (c *MembershipFactContent) admissionDigest() ([]byte, error) {
 //
 // The JSON tags and their order ARE the digest's wire encoding (two validators
 // hash the bytes this produces), so neither may be reordered or renamed.
+//
+// COVERAGE OF ValidatorKey IS DELIBERATE. Every field of a member is signed --
+// pubkey, name, index, consensusPubkey and fipsNpub -- because a member is one
+// committed value and a field excluded here would be a field a submitter could
+// swap after the approvals. `fipsNpub` in particular is the identity the mesh
+// admission consumes (fipsadmission.go): signing the member while leaving it
+// out would let a submitter redirect an approved admission to a different FIPS
+// key. Adding a field to ValidatorKey therefore extends this digest ON PURPOSE;
+// that is the one place the "explicit field list" rule is satisfied by the
+// member type rather than by a field named here.
 type membershipAdmission struct {
 	Schema      string          `json:"schema"`
 	CohortID    string          `json:"cohortId"`
@@ -395,6 +405,7 @@ func (c *MembershipFactContent) checkMembers() error {
 	seenPub := make(map[string]bool, len(c.Members))
 	seenIndex := make(map[int]bool, len(c.Members))
 	seenConsensus := make(map[string]bool, len(c.Members))
+	seenFIPS := make(map[string]bool, len(c.Members))
 	for i, m := range c.Members {
 		if !lowerHex(m.Pubkey, 64) {
 			return fmt.Errorf("%w: member %d pubkey %q is not 64 lowercase hex", ErrMembershipBadMember, i, m.Pubkey)
@@ -412,6 +423,20 @@ func (c *MembershipFactContent) checkMembers() error {
 				return fmt.Errorf("%w: consensus key %s is named by more than one member", ErrMembershipBadMember, shortHex(key))
 			}
 			seenConsensus[key] = true
+		}
+		// The FIPS identity is COMMITTED here and ridden into the admission
+		// digest through membershipAdmission.Members, so every pre-change
+		// validator signs it. It must be a real npub (bech32 + secp256k1
+		// x-only point) before the chain can ever admit it to a mesh, and one
+		// identity may not name two members.
+		if m.FIPSNpub != "" {
+			if err := validateNPub(m.FIPSNpub); err != nil {
+				return fmt.Errorf("%w: member %d: %v", ErrMembershipBadMember, i, err)
+			}
+			if seenFIPS[m.FIPSNpub] {
+				return fmt.Errorf("%w: fips npub %s is named by more than one member", ErrMembershipBadMember, m.FIPSNpub)
+			}
+			seenFIPS[m.FIPSNpub] = true
 		}
 		if m.Index < 1 || m.Index > c.Max {
 			return fmt.Errorf("%w: member %s index %d is outside 1..%d", ErrMembershipBadMember, m.Pubkey, m.Index, c.Max)

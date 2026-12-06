@@ -931,7 +931,7 @@ func httpPendingPairsFetch(ctx context.Context, nodeURL string) ([]PendingPair, 
 func cmdPairAnnounce(args []string) {
 	fs := flag.NewFlagSet("pair-announce", flag.ExitOnError)
 	key := fs.String("key", "", "this machine's verdict key file (the roster identity that signs the announce)")
-	fipsNpub := fs.String("fips-npub", "", "this machine's FIPS npub (fipsctl pub), the key every validator adds to its ACL")
+	fipsNpub := fs.String("fips-npub", "", "this machine's FIPS npub (fipsctl pub), the identity the membership fact commits and every validator admits")
 	consensus := fs.String("consensus-pubkey", "", "this validator's CometBFT consensus PUBLIC key, 64 hex")
 	consensusFile := fs.String("consensus-key-file", "", "read the consensus PUBLIC key from a priv_validator_key.json (the private half is never read)")
 	name := fs.String("name", "", "this validator's name (a label, at most 64 printable bytes)")

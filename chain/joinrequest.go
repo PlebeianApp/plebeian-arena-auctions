@@ -761,9 +761,9 @@ func isCommittedValidator(p Params, pubkey string) bool {
 // The chain validates the npub itself rather than deferring to the operator,
 // because the npub is what reaches /etc/fips/peers.allow and the derived
 // firewall drop-in: a typo there is a silent hole, and the failure surfaces
-// hours later as "the ceremony will not aggregate". fips-allow-peer re-derives
-// and re-validates with fipsctl, so this is the first of two checks, not the
-// only one.
+// hours later as "the ceremony will not aggregate". The validator re-validates
+// it at the ACL boundary (validateNPub), so this is the first of two checks,
+// not the only one.
 //
 // This is a local implementation and NOT go-nostr's nip19 on purpose: nip19
 // lives in the same module but pulls btcsuite/btcutil into the build, which is
@@ -932,8 +932,8 @@ func fipsKeyHexFromNpub(npub string) (string, error) {
 }
 
 // fipsNpubFromKeyHex is the reverse: the validators' conversion from the wire
-// hex to the npub that /etc/fips/peers.allow and fips-allow-peer consume. It
-// validates the hex first, so a malformed stored row cannot produce an npub.
+// hex to the npub that /etc/fips/peers.allow consumes. It validates the hex
+// first, so a malformed stored row cannot produce an npub.
 func fipsNpubFromKeyHex(keyHex string) (string, error) {
 	raw, err := decodeFIPSKeyHex(keyHex)
 	if err != nil {

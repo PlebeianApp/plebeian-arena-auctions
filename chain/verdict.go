@@ -160,6 +160,20 @@ type ValidatorKey struct {
 	// states in app.go: a Params that never carried the field must re-encode
 	// byte-identically, or snapshot.go's re-encode check would refuse it.
 	ConsensusPubkey string `json:"consensusPubkey,omitempty"`
+	// FIPSNpub is this member's FIPS mesh identity: the bech32 npub
+	// `fipsctl pub` prints, committed HERE so it is inside Params (the app
+	// hash) and inside the membership admission digest (membershipAdmission
+	// embeds []ValidatorKey). It is the ONLY value the validator admits to
+	// the mesh ACL: a pairing request may name a different npub and it is
+	// ignored (fipsadmission.go). Committing it is what makes "admit the
+	// accepted member" a committed fact rather than a submitter's choice.
+	//
+	// Empty on a genesis written before this field existed; such a member
+	// cannot be admitted to the mesh by the validator and the reconciler
+	// reports nothing for it. omitempty and appended LAST are load-bearing:
+	// a Params that never carried the field re-encodes byte-identically, so
+	// snapshot.go's re-encode check still passes.
+	FIPSNpub string `json:"fipsNpub,omitempty"`
 }
 
 // Roster returns the validator pubkeys as a set, for the client-side check.

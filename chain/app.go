@@ -602,6 +602,15 @@ type App struct {
 	committedHash []byte
 	snap          *snapshotter  // nil: no snapshots (tests)
 	commitCh      chan struct{} // closed and replaced at every Commit (for /height?after=)
+	// fips is the node's FIPS mesh ACL (nil in tests and on a node that has
+	// no FIPS). It is a SIDE-EFFECT client, never an input to consensus: the
+	// state transition above stays a pure function of committed facts, and
+	// the admission it performs is a node-local consequence of the fact that
+	// just committed. See fipsadmission.go.
+	fips *FIPSMesh
+	// fipsSig is the roster signature the ACL was last reconciled against, so
+	// a block that does not change the committed identities does no ACL I/O.
+	fipsSig string
 }
 
 // waitCommit blocks until the committed height is above after, the context
@@ -1714,6 +1723,18 @@ func (a *App) FinalizeBlock(_ context.Context, req *abci.FinalizeBlockRequest) (
 func (a *App) Commit(context.Context, *abci.CommitRequest) (*abci.CommitResponse, error) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	// THE GATE HAS PASSED: this block is committed, so the membership fact it
+	// carries is now a COMMITTED fact. Admission runs HERE, after the fact,
+	// never before it, and never from a pairing message. It is a goroutine so
+	// a slow probe cannot stall consensus, and its failure is a named log line
+	// -- it can never turn a committed block into an error or a silent success.
+	if a.fips != nil {
+		p, mesh := a.st.Params, a.fips
+		if sig := rosterFIPSSignature(p.Validators); sig != a.fipsSig {
+			a.fipsSig = sig
+			go reconcileFIPS(mesh, p, "commit")
+		}
+	}
 	if a.pending != nil {
 		a.committed, a.pending = a.pending, nil
 		a.committedHash = a.appHash

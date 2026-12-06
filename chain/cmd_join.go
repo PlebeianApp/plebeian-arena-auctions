@@ -744,7 +744,7 @@ func meshURLFor(meshHost string, idx int) string {
 func cmdJoinRequest(args []string) {
 	fs := flag.NewFlagSet("joinrequest", flag.ExitOnError)
 	key := fs.String("key", "", "this machine's verdict key file (the roster identity that signs the request)")
-	fipsNpub := fs.String("fips-npub", "", "this machine's FIPS npub (fipsctl pub), the key every validator adds to its ACL")
+	fipsNpub := fs.String("fips-npub", "", "this machine's FIPS npub (fipsctl pub), the identity the membership fact commits and every validator admits")
 	relay := fs.String("relay", defaultJoinRelay, "relay to publish the request to")
 	at := fs.Int64("at", 0, "unix seconds for the event (default: now)")
 	fs.Parse(args)

@@ -57,9 +57,11 @@ func TestItem6RunbookDocumentsTheOperatorCommands(t *testing.T) {
 	}
 }
 
-// TestItem6RunbookStatesTheCorrectedOrder: the order is request -> approve ->
-// EVERY validator opens its ACL -> arena dkg -> the fact -> commit -> repoint,
-// the ACL is a loop, and commit+repoint are one transition.
+// TestItem6RunbookStatesTheCorrectedOrder: superseded by RULING-2026-12-06.
+// The order is request -> approve -> dkg (out-of-band) -> the fact -> commit ->
+// the VALIDATOR admits the committed npub (ACL) -> handshake/probe confirms ->
+// repoint. Admission is AFTER the committed fact, and the old pre-open loop must
+// be gone: it admitted an identity the chain had not accepted.
 func TestItem6RunbookStatesTheCorrectedOrder(t *testing.T) {
 	doc := readJoinRunbook(t)
 
@@ -72,7 +74,8 @@ func TestItem6RunbookStatesTheCorrectedOrder(t *testing.T) {
 	if end := strings.IndexByte(order, '\n'); end > 0 {
 		order = order[:end]
 	}
-	hops := []string{"request", "approve", "ACL", "dkg", "fact", "commit", "repoint"}
+	// The fact MUST precede the ACL hop: that is the gate.
+	hops := []string{"request", "approve", "dkg", "fact", "commit", "ACL", "handshake", "repoint"}
 	at := 0
 	prev := ""
 	for _, hop := range hops {
@@ -87,11 +90,18 @@ func TestItem6RunbookStatesTheCorrectedOrder(t *testing.T) {
 		prev = hop
 	}
 
-	// The ACL is a LOOP on EVERY validator, not a step one operator does.
 	lower := strings.ToLower(doc)
-	for _, want := range []string{"loop, not a step", "every validator", "cannot run until"} {
+	// The ACL is admitted by the VALIDATOR after the commit, never pre-opened
+	// by an operator before it. The section numbers moved; the rule did not.
+	for _, want := range []string{
+		"the validator",
+		"after the chain",
+		"no operator acl step",
+		"do not pre-open",
+		"committed",
+	} {
 		if !strings.Contains(lower, want) {
-			t.Fatalf("the runbook does not state the ACL rule (%q)", want)
+			t.Fatalf("the runbook does not state the validator-driven ACL rule (%q)", want)
 		}
 	}
 	// The note that a failed ACL check must not be answered with a restart.
@@ -105,6 +115,10 @@ func TestItem6RunbookStatesTheCorrectedOrder(t *testing.T) {
 		if !strings.Contains(lower, want) {
 			t.Fatalf("the runbook does not explain commit+repoint/pickup (%q)", want)
 		}
+	}
+	// The instruction the ruling forbids must not survive as a live step.
+	if strings.Contains(lower, "sudo -n /usr/local/sbin/fips-allow-peer") {
+		t.Fatalf("the runbook still tells the operator to pre-open the ACL with fips-allow-peer")
 	}
 }
 
@@ -142,7 +156,7 @@ func TestItem6RunbookPutsTheAppHalfBeforeTheRepoint(t *testing.T) {
 	if !strings.Contains(lower, "app half must be live before") {
 		t.Fatalf("the runbook does not state that the app half must be live before the fact lands")
 	}
-	if !strings.Contains(lower, "gate on step 8") && !strings.Contains(lower, "gates step 8") {
-		t.Fatalf("the runbook does not name the app half as a gate on step 8")
+	if !strings.Contains(lower, "gate on step 7") && !strings.Contains(lower, "gates step 7") {
+		t.Fatalf("the runbook does not name the app half as a gate on step 7")
 	}
 }

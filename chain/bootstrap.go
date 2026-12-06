@@ -309,10 +309,13 @@ func planBootstrap(opts bootstrapOpts) (*bootstrapPlan, error) {
 	}
 	plan.Files = append(plan.Files, bootstrapFile{Path: configPath, Content: config, Mode: 0o600, Action: action})
 
-	// peers.allow is the ACL the operator owns (fips-allow-peer appends to it).
-	// Create it empty if missing; never rewrite one that exists, and never
-	// report an existing non-empty ACL as drift.
-	plan.Files = append(plan.Files, bootstrapFile{Path: filepath.Join(opts.ConfigRoot, "peers.allow"), Content: []byte{}, Mode: 0o644})
+	// peers.allow is the ACL the VALIDATOR owns after acceptance (RULING
+	// 2026-12-06): group fipsmesh, mode 0660, so the validator's service user can
+	// append/withdraw exactly one committed npub and nothing else. It is created
+	// empty if missing; never rewritten one that exists, and never reported as
+	// drift. fips.yaml (which holds allow_all/default_decision/enforcement_active)
+	// is a SEPARATE file with mode 0600 and is writable only by the operator.
+	plan.Files = append(plan.Files, bootstrapFile{Path: filepath.Join(opts.ConfigRoot, "peers.allow"), Content: []byte{}, Mode: 0o660})
 
 	// Decide the remaining actions by comparison, without writing.
 	for i := range plan.Files {
