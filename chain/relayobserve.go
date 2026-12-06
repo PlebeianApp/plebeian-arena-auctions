@@ -78,30 +78,38 @@ type ObserverConfig struct {
 	ProbeKinds []int
 	// StoreKinds are kinds subscribed and RETAINED but NEVER submitted: the
 	// third category beside the submitted kinds and the liveness probes. The
-	// observer keeps their payloads (StoredEvents/StoredJoins) so the node has
-	// a view of them, and no code path hands one to the submitter -- a store
-	// kind is not an auction fact and must not become a chain transaction. nil
-	// defaults to JoinKinds: the join request (1455) and its approval (1456) are
-	// relay events under the off-chain model (spec §1 ITEM 5), and the
-	// production observer is built with URL/Submitter/Cursor/Logger only
-	// (relayingest.go), so a default is the only thing that can subscribe them.
+	// observer keeps their payloads (StoredEvents/StoredJoins/StoredPairs) so
+	// the node has a view of them, and no code path hands one to the submitter
+	// -- a store kind is not an auction fact and must not become a chain
+	// transaction. nil defaults to JoinKinds followed by PairKinds: the join
+	// request (1455) / approval (1456) and the pairing announce (1457) /
+	// request (1458) / accept (1459) are relay events under the off-chain model
+	// (spec §1 ITEM 5; BUILD-BRIEF-pairing-flow.md STAGE A), and the production
+	// observer is built with URL/Submitter/Cursor/Logger only (relayingest.go),
+	// so a default is the only thing that can subscribe them.
 	// A kind that is also in Kinds is not a store kind.
 	//
 	// THEIR OWN ANCHOR, NOT THE AUCTION CURSOR. A store kind is retained with
 	// its payload and IS signature-verified (the node acts on what it retains).
-	// It never enters seenIDs and never advances the durable cursor. It is also
-	// NOT subscribed from that cursor: the cursor advances on unrelated
+	// It never enters seenIDs and never advances the durable auction cursor. It
+	// is also NOT subscribed from that cursor: the cursor advances on unrelated
 	// create/bid traffic, so asking from it would skip a request retained
 	// before that traffic committed -- the request would be lost on restart and
-	// its later approvals would become orphans. The store kinds are subscribed
-	// from the STORE'S OWN RETENTION WINDOW (storeTTL below): at any instant the
-	// store can only hold join events created within storeTTL, so a window of
-	// storeTTL covers every retained request by construction and cannot be
-	// advanced past one. Retention itself is bounded by storeTTL and
-	// storeMaxEvents. The store is in memory, so the relay is the durable copy
-	// for that window: the restart re-reads it, and an event the relay has
-	// already pruned outside the window is outside the retention policy too.
+	// its later approvals would become orphans. The store kinds are anchored to
+	// StoreCursor, their OWN durable cursor, and never earlier than the store's
+	// own retention window (storeTTL below): at any instant the store can only
+	// hold events created within storeTTL, so a cursor older than the window is
+	// clamped to it and cannot ask for events retention would discard anyway.
+	// Retention itself is bounded by storeTTL and storeMaxEvents.
 	StoreKinds []int
+	// StoreCursor records how far the STORE kinds have been processed, durably,
+	// and is advanced ONLY by retained store-kind events. It is a separate file
+	// and a separate type from Cursor on purpose: the Item 5 audit found the
+	// auction cursor shared with create/bid traffic, and a shared cursor
+	// silently loses a stored request that arrived before that traffic
+	// committed. Nil disables store-cursor persistence; the subscription then
+	// falls back to the retention window.
+	StoreCursor CursorResumer
 	// IdleTimeout is how long a session may receive no frame at all before it
 	// is torn down and resubscribed.  It is what turns the half-open socket
 	// above into a visible reconnect: a dead subscription stops carrying the
@@ -163,6 +171,11 @@ type Observer struct {
 	// It is in-memory by design; a restart re-reads the STORE'S OWN retention
 	// window from the relay (storeTTL), never the auction cursor.
 	stored map[string]StoredJoin
+	// storedPairs holds the pairing kinds' (1457/1458/1459) payloads for the
+	// same reason, in a map of its own: the join view must not have to know
+	// about pairing kinds, and PendingPairsStored must not be able to count a
+	// join event. Bounded by the same storeTTL and storeMaxEvents.
+	storedPairs map[string]StoredPair
 
 	// queue holds events whose submit failed transiently, in arrival order; the
 	// retry worker drains it with exponential backoff.  workerOnce keeps exactly
@@ -195,7 +208,7 @@ func NewObserver(config ObserverConfig) (*Observer, error) {
 		config.ProbeKinds = []int{KindStateCommit}
 	}
 	if config.StoreKinds == nil {
-		config.StoreKinds = append([]int(nil), JoinKinds...)
+		config.StoreKinds = append(append([]int(nil), JoinKinds...), PairKinds...)
 	}
 	// A kind in BOTH lists is silently never retained: handle() asks probeKind
 	// first, so the event returns as a liveness frame and the store never sees
@@ -220,7 +233,7 @@ func NewObserver(config ObserverConfig) (*Observer, error) {
 	if config.Logger == nil {
 		config.Logger = log.Default()
 	}
-	observer := &Observer{config: config, seenIDs: map[string]struct{}{}, stored: map[string]StoredJoin{}, queue: newRetryQueue(), connect: connectAndSubscribe}
+	observer := &Observer{config: config, seenIDs: map[string]struct{}{}, stored: map[string]StoredJoin{}, storedPairs: map[string]StoredPair{}, queue: newRetryQueue(), connect: connectAndSubscribe}
 	if config.Since != nil {
 		observer.lastSeen = *config.Since
 	}
@@ -292,6 +305,26 @@ func probeWindow(idle time.Duration) time.Duration {
 // impossible for unrelated auction traffic to advance it past a retained
 // request (the defect the audit found in the shared cursor).
 func storeWindowStart(now time.Time) time.Time { return now.Add(-storeTTL) }
+
+// storeAnchor is the instant a store kind's subscription asks from: the store's
+// OWN durable cursor when it is inside the retention window, and the window
+// otherwise. It never consults config.Cursor (the auction cursor): that cursor
+// advances on create/bid traffic and would skip a stored event this node
+// retained before that traffic committed -- the Item 5 audit finding.
+//
+// The window is the FLOOR as well as the retention bound: a cursor older than
+// it asks for events retention would discard on arrival, so it is clamped.
+func (observer *Observer) storeAnchor(now time.Time) time.Time {
+	window := storeWindowStart(now)
+	if observer.config.StoreCursor == nil {
+		return window
+	}
+	since, _ := observer.config.StoreCursor.since(observer.config.URL)
+	if since.IsZero() || since.Before(window) {
+		return window
+	}
+	return since
+}
 
 // kindIn reports whether kind is in kinds. It is a local helper rather than a
 // map because the lists are at most a handful of entries.
@@ -567,6 +600,9 @@ func (observer *Observer) session(ctx context.Context) error {
 	//     advanced past one by anything but time.
 	subscribed := map[int]bool{}
 	filters := make([]nostr.Filter, 0, len(kinds)+len(probes)+len(stores))
+	// One clock read for the store anchor, so every store kind asks from the
+	// same instant (and a cursor read cannot drift between filters).
+	storeFrom := observer.storeAnchor(time.Now())
 	for _, kind := range append(append(append([]int(nil), kinds...), probes...), stores...) {
 		if subscribed[kind] {
 			continue
@@ -591,7 +627,10 @@ func (observer *Observer) session(ctx context.Context) error {
 			stamp := nostr.Timestamp(time.Now().Add(-probeWindow(observer.config.IdleTimeout)).Unix())
 			filter.Since = &stamp
 		case observer.storeKind(kind):
-			stamp := nostr.Timestamp(storeWindowStart(time.Now()).Unix())
+			// A store kind asks the STORE'S OWN anchor: its own durable
+			// cursor clamped to the retention window, never the auction
+			// cursor (see ObserverConfig.StoreKinds and storeAnchor).
+			stamp := nostr.Timestamp(storeFrom.Unix())
 			filter.Since = &stamp
 		}
 		filters = append(filters, filter)
@@ -778,7 +817,17 @@ type StoredJoin struct {
 // and the content bound), so an unverifiable or oversize event never reaches
 // the store, and the verified result is what PendingJoinsStored reads. A caller
 // cannot assert "this was verified": there is no such parameter.
+//
+// The pairing kinds are parsed by the same rule (ParsePairAnnounce /
+// ParsePairRequest / ParsePairAccept), which is also where the roster_pubkey ==
+// signer binding is enforced. A mis-signed pairing event is DROPPED here, by
+// name, before it can appear in the pending-pairs view.
 func (observer *Observer) retain(event Event) {
+	switch event.Kind {
+	case KindPairAnnounce, KindPairRequest, KindPairAccept:
+		observer.retainPair(event)
+		return
+	}
 	item := StoredJoin{Event: event}
 	switch event.Kind {
 	case KindJoinRequest:
@@ -886,6 +935,108 @@ func (observer *Observer) StoredEvents() []Event {
 	for _, item := range stored {
 		out = append(out, item.Event)
 	}
+	return out
+}
+
+// retainPair keeps one verified pairing event: parse, store, advance the
+// pairing cursor. The parse is the verification AND the signer binding, so an
+// event whose roster_pubkey is not its signer never reaches storedPairs.
+func (observer *Observer) retainPair(event Event) {
+	item := StoredPair{Event: event}
+	var err error
+	switch event.Kind {
+	case KindPairAnnounce:
+		item.Announce, err = ParsePairAnnounce(&event)
+	case KindPairRequest:
+		item.Request, err = ParsePairRequest(&event)
+	case KindPairAccept:
+		item.Accept, err = ParsePairAccept(&event)
+	default:
+		err = fmt.Errorf("%w: kind %d is not a pairing kind", ErrPairBadSchema, event.Kind)
+	}
+	if err != nil {
+		observer.config.Logger.Printf("relay observer: dropping pairing event %s: %v", event.ID, err)
+		return
+	}
+	if !observer.storePair(item) {
+		return
+	}
+	// The STORE'S OWN cursor, advanced only for an event that was actually
+	// retained. The auction cursor is not touched: these kinds are not chain
+	// facts, and a shared cursor loses stored events (Item 5 audit).
+	if observer.config.StoreCursor != nil {
+		if err := observer.config.StoreCursor.Advance(observer.config.URL, event.CreatedAt, event.ID); err != nil {
+			observer.config.Logger.Printf("relay observer: store cursor advance failed for %s: %v", event.ID, err)
+		}
+	}
+}
+
+// storePair inserts one retained pairing event and prunes its store to the
+// bounds. It reports whether the event is in the store afterwards (an event
+// older than storeTTL is inserted and immediately pruned, and must not advance
+// the cursor past a window the next restart will ask for).
+func (observer *Observer) storePair(item StoredPair) bool {
+	now := time.Now()
+	observer.mu.Lock()
+	defer observer.mu.Unlock()
+	if _, duplicate := observer.storedPairs[item.Event.ID]; duplicate {
+		return true
+	}
+	observer.storedPairs[item.Event.ID] = item
+	observer.prunePairsLocked(now)
+	_, retained := observer.storedPairs[item.Event.ID]
+	return retained
+}
+
+// prunePairsLocked enforces storeTTL and storeMaxEvents for the pairing store,
+// on the event's own created_at -- the same clock the subscription asks from,
+// so "still retained" and "inside the restart window" stay one predicate. The
+// cap evicts the oldest by (created_at, id), deterministically.
+func (observer *Observer) prunePairsLocked(now time.Time) {
+	cutoff := storeWindowStart(now).Unix()
+	for id, item := range observer.storedPairs {
+		if item.Event.CreatedAt < cutoff {
+			delete(observer.storedPairs, id)
+		}
+	}
+	if len(observer.storedPairs) <= storeMaxEvents {
+		return
+	}
+	ids := make([]string, 0, len(observer.storedPairs))
+	for id := range observer.storedPairs {
+		ids = append(ids, id)
+	}
+	sort.Slice(ids, func(i, j int) bool {
+		a, b := observer.storedPairs[ids[i]].Event, observer.storedPairs[ids[j]].Event
+		if a.CreatedAt != b.CreatedAt {
+			return a.CreatedAt < b.CreatedAt
+		}
+		return ids[i] < ids[j]
+	})
+	for _, id := range ids[:len(ids)-storeMaxEvents] {
+		delete(observer.storedPairs, id)
+	}
+}
+
+// StoredPairs returns the retained pairing events and their parsed records in a
+// deterministic order (created_at, then id).
+func (observer *Observer) StoredPairs() []StoredPair {
+	now := time.Now()
+	observer.mu.Lock()
+	// Prune on read as well as on write: a node that stops receiving pairing
+	// traffic must not keep an expired announce until the next arrival.
+	observer.prunePairsLocked(now)
+	out := make([]StoredPair, 0, len(observer.storedPairs))
+	for _, item := range observer.storedPairs {
+		out = append(out, item)
+	}
+	observer.mu.Unlock()
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Event.CreatedAt != out[j].Event.CreatedAt {
+			return out[i].Event.CreatedAt < out[j].Event.CreatedAt
+		}
+		return out[i].Event.ID < out[j].Event.ID
+	})
 	return out
 }
 

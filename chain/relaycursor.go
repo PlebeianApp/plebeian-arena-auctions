@@ -28,6 +28,15 @@ type CursorRecorder interface {
 	Advance(url string, createdAt int64, eventID string) error
 }
 
+// CursorResumer is a CursorRecorder that can also report the position a
+// subscription should resume from. The store kinds use their OWN instance
+// (ObserverConfig.StoreCursor) so auction traffic can never move the store's
+// anchor: that separation is the Item 5 audit fix.
+type CursorResumer interface {
+	CursorRecorder
+	since(url string) (time.Time, string)
+}
+
 // cursorEntry is the last event processed on one relay.  created_at is what a
 // re-subscription asks from (minus a second of slack), event_id is what the
 // startup log names as the resume point.

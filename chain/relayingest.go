@@ -39,11 +39,18 @@ func (urls *relayURLs) Set(value string) error {
 // relay was left at.  The returned stop function cancels every observer and
 // waits for them to exit.
 //
-// The observers are returned as well as stopped: each one retains the join
-// layer's relay events (StoreKinds) and never submits them, so the node's
-// pending-join view (PendingJoins) is built from what they hold.  Nothing else
-// holds those payloads -- the observer used to keep only ids.
-func startRelayIngest(ctx context.Context, urls []string, rpcURLs []string, cursorPath string, logger *log.Logger) (func(), []*Observer, error) {
+// storeCursorPath is a SEPARATE durable cursor, advanced only by the store
+// kinds (join and pairing traffic). It is not cursorPath: sharing the auction
+// cursor silently loses a stored event that arrived before unrelated
+// create/bid traffic committed (the Item 5 audit finding, relayobserve.go:514).
+// An empty path disables store-cursor persistence, and the subscription then
+// falls back to the store's retention window.
+//
+// The observers are returned as well as stopped: each one retains the join and
+// pairing layers' relay events (StoreKinds) and never submits them, so the
+// node's pending-join and pending-pair views are built from what they hold.
+// Nothing else holds those payloads -- the observer used to keep only ids.
+func startRelayIngest(ctx context.Context, urls []string, rpcURLs []string, cursorPath, storeCursorPath string, logger *log.Logger) (func(), []*Observer, error) {
 	if len(urls) == 0 {
 		return func() {}, nil, nil
 	}
@@ -54,12 +61,19 @@ func startRelayIngest(ctx context.Context, urls []string, rpcURLs []string, curs
 	if err != nil {
 		return nil, nil, err
 	}
+	storeCursor, err := loadRelayCursor(storeCursorPath)
+	if err != nil {
+		return nil, nil, err
+	}
 	ingestContext, cancel := context.WithCancel(ctx)
 	var stops []func()
 	observers := make([]*Observer, 0, len(urls))
 	for _, url := range urls {
 		submitter := RPCSubmitter{URLs: rpcURLs, Timeout: 20 * time.Second}
 		config := ObserverConfig{URL: url, Submitter: submitter, Cursor: cursor, Logger: logger}
+		if storeCursorPath != "" {
+			config.StoreCursor = storeCursor
+		}
 		if since, eventID := cursor.since(url); !since.IsZero() {
 			config.Since = &since
 			config.ResumeEventID = eventID
@@ -144,6 +158,34 @@ func (v *relayObserverView) pending(p Params) []PendingJoin {
 		return out[i].Event.ID < out[j].Event.ID
 	})
 	return PendingJoinsStored(out, p)
+}
+
+// storedPairs returns every retained pairing event from every observer in one
+// deterministic order. It is separate from stored(): the join view must not
+// count a pairing event, and the pairing view must not count a join event.
+func (v *relayObserverView) storedPairs() []StoredPair {
+	v.mu.RLock()
+	observers := append([]*Observer(nil), v.observers...)
+	v.mu.RUnlock()
+	out := make([]StoredPair, 0, len(observers))
+	for _, observer := range observers {
+		out = append(out, observer.StoredPairs()...)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Event.CreatedAt != out[j].Event.CreatedAt {
+			return out[i].Event.CreatedAt < out[j].Event.CreatedAt
+		}
+		return out[i].Event.ID < out[j].Event.ID
+	})
+	return out
+}
+
+// pendingPairs is the operator's pending-pairs view over every observer's
+// retained records. It uses the parsed records the observer made in retain, so
+// a GET performs no signature verification -- the crypto happened once per
+// event, not once per request per GET.
+func (v *relayObserverView) pendingPairs() []PendingPair {
+	return PendingPairsStored(v.storedPairs())
 }
 
 // relayPublisher is how a client's event reaches the relay (the transport) when

@@ -678,6 +678,13 @@ func cmdNode(args []string) {
 	// request and every validator's votes.
 	joinView := &relayObserverView{}
 	mux.HandleFunc("/joins", joinsHandler(joinView, func() Params { return cache.get(app).Params }, meshPeerList.addresses()))
+	// The pending-pairs view (STAGE A): the pairing announces, requests and
+	// accepts this validator's relay observers retained (kinds 1457-1459).
+	// Same shape and same gate as /joins: it names FIPS keys and consensus keys
+	// that Stage B will write into a joint genesis, and until the pairing is
+	// accepted the counterparty is a stranger. Read-only: nothing here submits
+	// anything and nothing here admits anybody.
+	mux.HandleFunc("/pairs", pairsHandler(joinView, meshPeerList.addresses()))
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
@@ -714,7 +721,9 @@ func cmdNode(args []string) {
 	for j := range 4 {
 		rpcURLs = append(rpcURLs, fmt.Sprintf("http://127.0.0.1:%d", rpcPort(j)))
 	}
-	stopIngest, ingestObservers, err := startRelayIngest(context.Background(), relays, rpcURLs, filepath.Join(home, "data", "relay-cursor.json"), log.Default())
+	stopIngest, ingestObservers, err := startRelayIngest(context.Background(), relays, rpcURLs,
+		filepath.Join(home, "data", "relay-cursor.json"),
+		filepath.Join(home, "data", "relay-store-cursor.json"), log.Default())
 	check(err)
 	joinView.set(ingestObservers)
 	defer stopIngest()
@@ -1125,12 +1134,7 @@ func runCloser(app *App, rpc string, stop <-chan struct{}) {
 // whose payload is not secret from the validator set, the transport check is
 // the right cost; the fact's own validation remains the only admission.
 func joinsHandler(view *relayObserverView, params func() Params, peers []string) http.HandlerFunc {
-	allowed := map[string]bool{"loopback": true}
-	for _, peer := range peers {
-		if host, _, err := net.SplitHostPort(peer); err == nil {
-			allowed[peerHostKey(host)] = true
-		}
-	}
+	allowed := meshPeerSet(peers)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
@@ -1145,6 +1149,42 @@ func joinsHandler(view *relayObserverView, params func() Params, peers []string)
 		}
 		writeJSON(w, http.StatusOK, view.pending(params()))
 	}
+}
+
+// pairsHandler serves the pending-pairs view (kinds 1457-1459), and ONLY to the
+// mesh peers. It mirrors joinsHandler exactly, including the gate and the
+// read-only method check: the payload names a counterparty's FIPS and consensus
+// public keys, and until the accept the counterparty is not a validator yet.
+// Nothing here submits anything and nothing here changes state.
+func pairsHandler(view *relayObserverView, peers []string) http.HandlerFunc {
+	allowed := meshPeerSet(peers)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			writeJSON(w, http.StatusMethodNotAllowed, map[string]string{"error": "GET only"})
+			return
+		}
+		if !allowed[peerHostKey(remoteHost(r))] {
+			log.Printf("refuse /pairs from %s: not a mesh peer", r.RemoteAddr)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "pairs_not_a_peer: the pending pairs are served to loopback and the mesh peers only",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, view.pendingPairs())
+	}
+}
+
+// meshPeerSet is the ONE construction of the peer gate: loopback plus every host
+// named in -mesh-peers. Both read-only operator views use it, so their gates
+// cannot drift apart.
+func meshPeerSet(peers []string) map[string]bool {
+	allowed := map[string]bool{"loopback": true}
+	for _, peer := range peers {
+		if host, _, err := net.SplitHostPort(peer); err == nil {
+			allowed[peerHostKey(host)] = true
+		}
+	}
+	return allowed
 }
 
 // remoteHost is the client's address without its ephemeral port.

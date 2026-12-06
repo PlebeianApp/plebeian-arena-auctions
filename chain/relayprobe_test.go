@@ -147,12 +147,13 @@ func TestObserverIdleResubscribesAndReplays(t *testing.T) {
 	if count < 2 {
 		t.Fatalf("sessions = %d, want at least 2 (one torn down idle, one replay)", count)
 	}
-	// 2 submitted kinds + the 1447 probe + the 2 store kinds (the join request
-	// and its approval).  The store kinds are new here and are cursor-anchored
-	// like the real kinds, so this count moved from 3 to 5 with them; the
-	// assertion below still pins WHICH kinds and which window each gets, so a
-	// kind silently dropped from the subscription is still caught.
-	wantKinds := append(append(append([]int(nil), RelayKinds...), KindStateCommit), JoinKinds...)
+	// 2 submitted kinds + the 1447 probe + the store kinds (the join request
+	// and its approval, then the pairing announce/request/accept).  The store
+	// kinds are cursor/window-anchored rather than auction-cursor-anchored, so
+	// this count moved with them; the assertion below still pins WHICH kinds and
+	// which window each gets, so a kind silently dropped from the subscription
+	// is still caught.
+	wantKinds := append(append(append([]int(nil), RelayKinds...), KindStateCommit), append(append([]int(nil), JoinKinds...), PairKinds...)...)
 	if len(allFilters[0]) != len(wantKinds) {
 		t.Fatalf("first subscription filters = %d, want %d (%v)", len(allFilters[0]), len(wantKinds), wantKinds)
 	}
@@ -181,7 +182,7 @@ func TestObserverIdleResubscribesAndReplays(t *testing.T) {
 			}
 			continue
 		}
-		if kindIn(JoinKinds, f.Kinds[0]) {
+		if kindIn(JoinKinds, f.Kinds[0]) || kindIn(PairKinds, f.Kinds[0]) {
 			if int64(*f.Since) == resumeAt-1 {
 				t.Fatalf("store kind %d is anchored to the auction cursor %d; want the store window", f.Kinds[0], resumeAt-1)
 			}
