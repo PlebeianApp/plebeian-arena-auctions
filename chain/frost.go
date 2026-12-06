@@ -1,9 +1,9 @@
 package main
 
-// FROST 3-of-4 escrow key. The four validators hold one share each of a key
-// made by distributed key generation (no complete private key ever exists).
-// Bids are locked to the group key; a release needs a signature that only
-// three cooperating validators can produce. The maths is done by the
+// FROST M-of-N escrow key (3-of-4 by default). The validators hold one share
+// each of a key made by distributed key generation (no complete private key
+// ever exists). Bids are locked to the group key; a release needs a signature
+// that only M cooperating validators can produce. The maths is done by the
 // arena-frost tool (Zcash Foundation frost-secp256k1-tr), called over stdin.
 
 import (
@@ -30,12 +30,33 @@ import (
 
 // A set's size and quorum are COMMITTED DATA on the chain (Params.Validators and
 // Params.Threshold), not properties of this binary. These two remain only as the
-// legacy fallback for a genesis that predates the roster, and as the default a
-// single-host `arena init` uses.
+// legacy fallback for a genesis that PREDATES the roster (app.go:278-289, the
+// only consumer): such a genesis has no members and no other source for a size
+// or a quorum, and the legacy layout was four. They are not a cap on a chain
+// with a roster -- `arena init -validators N` writes N members and a cohort
+// whose Max is len(Members), and every runtime path reads that.
 const (
 	frostLegacyMax = 4
 	frostLegacyMin = 3
 )
+
+// frostMax is the FROST tool's ceiling: frost/src/main.rs:67-68 refuses a DKG
+// ceremony with `max > 16` ("bad threshold"). 16 share holders is a property of
+// the signing tool, not of this chain; passing it requires changing that tool.
+const frostMax = 16
+
+// validValidatorCount refuses a set the FROST tool cannot form, before any
+// caller wipes a chain root: at least 2 (a set of one holds no threshold) and at
+// most frostMax share holders.
+func validValidatorCount(n int) error {
+	if n < 2 {
+		return fmt.Errorf("-validators must be at least 2 (a set of one holds no threshold), got %d", n)
+	}
+	if n > frostMax {
+		return fmt.Errorf("-validators %d exceeds the FROST ceiling of %d share holders (frost/src/main.rs:67-68)", n, frostMax)
+	}
+	return nil
+}
 
 func frostBin() string {
 	if b := os.Getenv("ARENA_FROST"); b != "" {
@@ -93,6 +114,13 @@ type frostServer struct {
 	out *bufio.Reader
 }
 
+// frostServers is the size of this node's pool of long-lived "arena-frost
+// serve" processes, and frostSlots bounds how many of them may run at once. It
+// is a CONCURRENCY limit, not a validator count: a 16-validator set issues the
+// same one local signing call per release round per node, and calls above the
+// pool size queue on frostSlots rather than mis-sign. It is left at the
+// four-process single-host default; deriving it from the set would spawn up to
+// 16 service processes per node for throughput, not correctness.
 const frostServers = 4
 
 var (
@@ -367,7 +395,7 @@ func scanCohortShares(dir, groupKey string, roster []ValidatorKey, myPub string)
 		shortHex(groupKey), strings.Join(seen, ", "))
 }
 
-// frostDKG runs the three-round key ceremony for four participants. Each
+// frostDKG runs the three-round key ceremony for n participants. Each
 // participant's secret packages stay with that participant's step; round-2
 // packages go only to their recipient.
 func frostDKG(n, min int) (keys []json.RawMessage, pkp json.RawMessage, groupKey string, err error) {
@@ -445,7 +473,10 @@ type frostSession struct {
 }
 
 // maxSessionsPerRelease stops one escrow's owner filling the session table
-// and locking everyone else out (threat model F8).
+// and locking everyone else out (threat model F8). It counts sessions with the
+// SAME bid on THIS node -- one owner retrying one release -- not participants:
+// it is unchanged by a 2- or 16-validator set and deriving it from the set
+// would weaken the abuse bound for no correctness gain.
 const maxSessionsPerRelease = 4
 
 type frostSessions struct {
@@ -598,11 +629,12 @@ type releaseResult struct {
 	Error     string              `json:"error,omitempty"`
 }
 
-// release runs FROST signing for one escrow release. All four validators
-// are asked to commit; the three that agree on the same message (the one at
-// least three of them computed) sign. If a chosen signer fails in round 2,
-// a whole new round runs without it: nonces are never reused (each session
-// is deleted when taken), so a retry always means fresh commitments.
+// release runs FROST signing for one escrow release. Every member of the
+// release's cohort is asked to commit; those that agree on the same message
+// (the one at least the cohort's threshold of them computed) sign. If a chosen
+// signer fails in round 2, a whole new round runs without it: nonces are never
+// reused (each session is deleted when taken), so a retry always means fresh
+// commitments.
 // Release marshals a SignReq and runs one FROST signing round.  It is the
 // node-side entry point: the coordinator lives inside the elected validator.
 func (rc *releaseCoordinator) Release(req SignReq) (int, releaseResult) {

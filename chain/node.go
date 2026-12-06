@@ -164,11 +164,12 @@ func cmdInit(args []string) {
 	}
 
 	// Refuse an impossible set BEFORE anything is wiped: the FROST tool itself
-	// rejects min < 2 (frost/src/main.rs:67), and a quorum above the roster can
-	// never be met, so both are caught here where the operator can still see what
-	// they asked for rather than after their chain root is gone.
-	if *nVals < 2 {
-		log.Fatalf("arena init: -validators must be at least 2 (a set of one holds no threshold)")
+	// rejects min < 2 and max > 16 (frost/src/main.rs:67-68), and a quorum
+	// above the roster can never be met, so both are caught here where the
+	// operator can still see what they asked for rather than after their chain
+	// root is gone.
+	if err := validValidatorCount(*nVals); err != nil {
+		log.Fatalf("arena init: %v", err)
 	}
 	if *nThresh < 2 || *nThresh > *nVals {
 		log.Fatalf("arena init: -threshold must be between 2 and -validators (%d), got %d", *nVals, *nThresh)
@@ -406,7 +407,7 @@ func blockHashFromStore(blocks *store.BlockStore) BlockHashLookup {
 func cmdNode(args []string) {
 	fs := flag.NewFlagSet("node", flag.ExitOnError)
 	root := fs.String("root", "run/chain", "chain root dir")
-	idx := fs.Int("i", 1, "validator number 1-4")
+	idx := fs.Int("i", 1, "1-based index in the validator set")
 	every := fs.Int64("snapshot-every", 1000, "write a state snapshot every N blocks (0: only on clean shutdown)")
 	retain := fs.Int64("retain-blocks", 100000, "prune blocks more than N below the newest snapshot (0: keep every block)")
 	var relays relayURLs
