@@ -156,7 +156,7 @@ func TestPairAcceptCommandPublishesTheGenesisDigest(t *testing.T) {
 	if err := runPairAccept(pairAcceptOpts{
 		KeyPath: keyPath, RequestID: request.ID, GenesisPath: genesisPath,
 		Relay: "ws://relay.example", At: tNow + 2,
-	}, &out, recorder.publish); err != nil {
+	}, &out, recorder.publish, nil); err != nil {
 		t.Fatalf("pair-accept: %v", err)
 	}
 	ev := recorder.only(t)
@@ -195,7 +195,7 @@ func TestPairAcceptCommandRefusesADigestThatDisagreesWithTheFile(t *testing.T) {
 	err := runPairAccept(pairAcceptOpts{
 		KeyPath: keyPath, RequestID: request.ID, GenesisPath: genesisPath,
 		GenesisSHA256: strings.Repeat("00", 32), Relay: "ws://relay.example", At: tNow + 2,
-	}, &bytes.Buffer{}, recorder.publish)
+	}, &bytes.Buffer{}, recorder.publish, nil)
 	if !errors.Is(err, ErrPairGenesisHashMismatch) || !strings.Contains(err.Error(), "pair_genesis_hash_mismatch") {
 		t.Fatalf("pair-accept with a disagreeing digest: err = %v, want pair_genesis_hash_mismatch", err)
 	}

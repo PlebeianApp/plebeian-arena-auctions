@@ -718,6 +718,12 @@ func cmdNode(args []string) {
 	// accepted the counterparty is a stranger. Read-only: nothing here submits
 	// anything and nothing here admits anybody.
 	mux.HandleFunc("/pairs", pairsHandler(joinView, meshPeerList.addresses()))
+	// The joint genesis (STAGE B).  A genesis too large to carry inline in the
+	// accept is served from this validator's home; the relay keeps only the
+	// digest, and the joiner verifies the bytes against it.  Same gate as
+	// /pairs, because an unpaired stranger has no business reading the chain
+	// being formed.
+	mux.HandleFunc("/pair/genesis", pairGenesisHandler(home, meshPeerList.addresses()))
 	// The mesh listener: bound to ONE interface (the FIPS address on a deployed
 	// node, loopback on a single host).  The FIPS ACL is the peer firewall
 	// (handover §3.2) -- only whitelisted validator addresses reach this port --
