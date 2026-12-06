@@ -1,14 +1,14 @@
 import { describe, expect, it } from "vitest";
 import { buildSwapBody, planSwap, type SwapPlan } from "../src/swap.ts";
 import { recomputeOutputs } from "../src/sigall.ts";
-import { makeSettleFixture, type Fixture } from "./fixtures.ts";
+import { makeSettleFixture, fixtureCohort, type Fixture } from "./fixtures.ts";
 
 function plan(f: Fixture): SwapPlan {
   const res = planSwap({
     committee: f.committee,
     bid: f.bid,
     create: f.create,
-    committeeGroupPubkey: f.keys.committeeXOnly,
+    cohort: fixtureCohort(f),
   });
   if (!res.ok) throw new Error(res.reason);
   return res.plan;
@@ -29,7 +29,7 @@ describe("planSwap", () => {
     const f = makeSettleFixture();
     const committee = structuredClone(f.committee);
     committee.outputs[0]!.B_ = "02" + "11".repeat(32);
-    const res = planSwap({ committee, bid: f.bid, create: f.create, committeeGroupPubkey: f.keys.committeeXOnly });
+    const res = planSwap({ committee, bid: f.bid, create: f.create, cohort: fixtureCohort(f) });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.reason).toMatch(/output 0/);
   });
@@ -43,7 +43,7 @@ describe("planSwap", () => {
       /"data":"[0-9a-f]{66}"/,
       `"data":"03${"bb".repeat(32)}"`,
     );
-    const res = planSwap({ committee: f.committee, bid, create: f.create, committeeGroupPubkey: f.keys.committeeXOnly });
+    const res = planSwap({ committee: f.committee, bid, create: f.create, cohort: fixtureCohort(f) });
     expect(res.ok).toBe(false);
   });
 
@@ -51,7 +51,7 @@ describe("planSwap", () => {
     const f = makeSettleFixture();
     const bid = structuredClone(f.bid);
     bid.outcome_templates!.settle.bidder_signature = "00".repeat(64);
-    const res = planSwap({ committee: f.committee, bid, create: f.create, committeeGroupPubkey: f.keys.committeeXOnly });
+    const res = planSwap({ committee: f.committee, bid, create: f.create, cohort: fixtureCohort(f) });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.reason).toMatch(/bidder signature/);
   });
@@ -60,7 +60,7 @@ describe("planSwap", () => {
     const f = makeSettleFixture();
     const committee = structuredClone(f.committee);
     committee.signature = "00".repeat(64);
-    const res = planSwap({ committee, bid: f.bid, create: f.create, committeeGroupPubkey: f.keys.committeeXOnly });
+    const res = planSwap({ committee, bid: f.bid, create: f.create, cohort: fixtureCohort(f) });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.reason).toMatch(/committee signature/);
   });
@@ -71,7 +71,7 @@ describe("planSwap", () => {
     const other = makeSettleFixture();
     // Swap in another bidder's escrow secret: the lock data no longer matches the wallet.
     bid.proofs[0]!.secret = other.bid.proofs[0]!.secret;
-    const res = planSwap({ committee: f.committee, bid, create: f.create, committeeGroupPubkey: f.keys.committeeXOnly });
+    const res = planSwap({ committee: f.committee, bid, create: f.create, cohort: fixtureCohort(f) });
     expect(res.ok).toBe(false);
   });
 
@@ -95,7 +95,7 @@ describe("planSwap", () => {
     const f = makeSettleFixture({ splitRecipient: "02" + "33".repeat(32) });
     const create = structuredClone(f.create);
     create.v4vSplit = [{ role: "v4v", recipientPubkey: "", allocationBps: 5000 }];
-    const res = planSwap({ committee: f.committee, bid: f.bid, create, committeeGroupPubkey: f.keys.committeeXOnly });
+    const res = planSwap({ committee: f.committee, bid: f.bid, create, cohort: fixtureCohort(f) });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.reason).toMatch(/split row names no recipient/);
   });
@@ -105,7 +105,7 @@ describe("planSwap", () => {
     // The committed seller payout key is not the one the outputs lock to:
     // recomputed B_ and digest still line up, so it is refused at the lock check.
     const create = { ...f.create, sellerWallet: "03" + "44".repeat(32) };
-    const res = planSwap({ committee: f.committee, bid: f.bid, create, committeeGroupPubkey: f.keys.committeeXOnly });
+    const res = planSwap({ committee: f.committee, bid: f.bid, create, cohort: fixtureCohort(f) });
     expect(res.ok).toBe(false);
     if (!res.ok) expect(res.reason).toMatch(/not locked to an allowed committed destination/);
   });

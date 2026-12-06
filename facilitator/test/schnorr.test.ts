@@ -7,7 +7,7 @@ import {
   parseCommitteeContent,
   verifyCommitteeSignature,
 } from "../src/relay.ts";
-import { committeeEvent, makeSettleFixture, type Fixture } from "./fixtures.ts";
+import { committeeEvent, fixtureCohort, makeSettleFixture, type Fixture } from "./fixtures.ts";
 import type { StateCommitmentContent } from "../src/types.ts";
 
 describe("schnorr verification", () => {
@@ -39,25 +39,25 @@ describe("schnorr verification", () => {
 });
 
 describe("verifyCommitteeSignature (kind 1451)", () => {
-  const cfg = (f: Fixture) => ({
-    committeeGroupPubkey: f.keys.committeeXOnly,
-    validatorRoster: [f.keys.validatorPub],
-  });
+  const cfg = (f: Fixture) => ({ cohort: fixtureCohort(f) });
 
-  it("accepts a well-formed, roster-signed, group-signed 1451", () => {
+  it("accepts a well-formed, roster-signed, cohort-signed 1451", () => {
     const f = makeSettleFixture();
     const res = verifyCommitteeSignature(f.event, cfg(f));
     expect(res.ok).toBe(true);
     if (res.ok) {
       expect(res.value.content.digest).toBe(f.committee.digest);
       expect(res.value.anchor).toEqual({ height: 100, blockHash: f.committee.block_hash });
+      expect(res.value.cohort.groupKey).toBe(f.keys.committeeXOnly);
     }
   });
 
-  it("refuses a signer outside the roster", () => {
+  it("refuses a signer outside the cohort's roster", () => {
     const f = makeSettleFixture();
-    const res = verifyCommitteeSignature(f.event, { committeeGroupPubkey: f.keys.committeeXOnly, validatorRoster: [] });
+    const other = makeSettleFixture();
+    const res = verifyCommitteeSignature(committeeEvent(f.committee, other.keys.validatorPub), cfg(f));
     expect(res.ok).toBe(false);
+    if (!res.ok) expect(res.reason).toMatch(/not in cohort/);
   });
 
   it("refuses a digest that does not recompute from the content", () => {

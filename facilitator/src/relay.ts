@@ -11,7 +11,14 @@
 import type { SimplePool } from "nostr-tools";
 import { hexToBytes } from "@noble/hashes/utils.js";
 import { isLowerHex, schnorrVerifyDigest, sigAllDigestHex } from "./sigall.ts";
-import type { CommitteeSignatureContent, NostrEvent, StateCommitmentContent } from "./types.ts";
+import {
+  CohortTable,
+  KIND_PARAMS,
+  resolveBidCohort,
+  type CohortRefusalCode,
+  type ResolvedCohort,
+} from "./params.ts";
+import type { BidContent, CommitteeSignatureContent, NostrEvent, StateCommitmentContent } from "./types.ts";
 
 export const KIND_COMMITTEE_SIGNATURE = 1451;
 export const KIND_SETTLEMENT_CARRIER = 1452;
@@ -21,6 +28,7 @@ export const SETTLEMENT_SCHEMA = "arena.settlement.v1";
 
 export const committeeFilter = { kinds: [KIND_COMMITTEE_SIGNATURE] } as const;
 export const commitmentFilter = { kinds: [KIND_STATE_COMMITMENT] } as const;
+export const paramsFilter = { kinds: [KIND_PARAMS] } as const;
 
 function tagValue(tags: string[][], name: string): string | undefined {
   for (const t of tags) if (t.length >= 2 && t[0] === name) return t[1];
@@ -36,11 +44,18 @@ export interface VerifiedCommittee {
   event: NostrEvent;
   /** The committed block height/hash the 1451 names in its tags. */
   anchor: { height: number; blockHash: string };
+  /** The cohort its escrow resolved to — the key and roster it was checked under. */
+  cohort: ResolvedCohort;
 }
 
 export type CommitteeVerifyResult =
   | { ok: true; value: VerifiedCommittee }
-  | { ok: false; reason: string };
+  | {
+      ok: false;
+      reason: string;
+      /** Set when a cohort refusal stopped verification (see `params.ts`). */
+      code?: CohortRefusalCode;
+    };
 
 /** Parse a kind-1451 content string into the typed content, or return a reason. */
 export function parseCommitteeContent(content: string): { content: CommitteeSignatureContent } | { error: string } {
@@ -105,18 +120,23 @@ export function parseCommitteeContent(content: string): { content: CommitteeSign
 }
 
 /**
- * Verify one kind-1451 event end to end (contract §2):
+ * Verify one kind-1451 event end to end (contract §2) UNDER ONE COHORT:
  *  - the event is a 1451, its content parses, and every content field matches
  *    its tag (bid, auction, outcome, height, hash, p);
- *  - the signer is in the roster;
+ *  - the signer is in that cohort's validator set;
  *  - `digest == sha256(concat(inputs) + concat(outputs))` recomputes;
- *  - the signature is a BIP-340 signature over that digest under the group key.
+ *  - the signature is a BIP-340 signature over that digest under the cohort's
+ *    group key.
  * It does NOT check the anchor against committed state — that is
  * {@link anchorRefusal}, which needs the observed 1447 commitments.
+ *
+ * The cohort is a `ResolvedCohort`, which only `params.ts` can mint: there is
+ * no way to pass a config string here, so a static key cannot authorise a
+ * signature. Production callers use {@link verifyCommitteeForBid}.
  */
 export function verifyCommitteeSignature(
   ev: NostrEvent,
-  cfg: { committeeGroupPubkey: string; validatorRoster: string[] },
+  cfg: { cohort: ResolvedCohort },
 ): CommitteeVerifyResult {
   if (ev.kind !== KIND_COMMITTEE_SIGNATURE) return { ok: false, reason: `not a 1451 (kind ${ev.kind})` };
 
@@ -137,8 +157,12 @@ export function verifyCommitteeSignature(
   if (tagHash !== content.block_hash) return { ok: false, reason: "1451 hash tag does not match content" };
   if (tagP !== ev.pubkey) return { ok: false, reason: "1451 p tag is not the signer" };
 
-  if (!cfg.validatorRoster.includes(ev.pubkey)) {
-    return { ok: false, reason: `1451 signer ${ev.pubkey} is not in the roster` };
+  const cohort = cfg.cohort;
+  if (!cohort.signers.includes(ev.pubkey)) {
+    return {
+      ok: false,
+      reason: `1451 signer ${ev.pubkey} is not in cohort ${cohort.paramsVersion}'s roster`,
+    };
   }
 
   const recomputed = sigAllDigestHex(content.inputs, content.outputs);
@@ -146,14 +170,52 @@ export function verifyCommitteeSignature(
     return { ok: false, reason: "1451 digest does not recompute from its inputs and outputs" };
   }
 
-  if (!schnorrVerifyDigest(hexToBytes(content.digest), cfg.committeeGroupPubkey, content.signature)) {
-    return { ok: false, reason: "1451 signature does not verify against the group pubkey" };
+  if (!schnorrVerifyDigest(hexToBytes(content.digest), cohort.groupKey, content.signature)) {
+    return {
+      ok: false,
+      reason: `1451 signature does not verify against cohort ${cohort.paramsVersion}'s group key ${cohort.groupKey}`,
+    };
   }
 
   return {
     ok: true,
-    value: { content, event: ev, anchor: { height: content.height, blockHash: content.block_hash } },
+    value: {
+      content,
+      event: ev,
+      anchor: { height: content.height, blockHash: content.block_hash },
+      cohort,
+    },
   };
+}
+
+/**
+ * Verify a 1451 for a specific committed bid, resolving the cohort from the
+ * chain's published generations — the ONLY production entry point.
+ *
+ * The resolved cohort comes from the bid's escrow `pubkeys` tag (the record the
+ * chain authenticated at admission and stamped on the committed `Bid`), matched
+ * against generations in `cohorts`. Nothing the 1451's author supplies selects
+ * a key: it has no cohort field, and its height is not used to pick one. An
+ * unresolved cohort is refused BY NAME with `code`, never verified against
+ * config.
+ */
+export function verifyCommitteeForBid(
+  ev: NostrEvent,
+  args: { bid: BidContent; cohorts: CohortTable; pin?: string },
+): CommitteeVerifyResult {
+  if (ev.kind !== KIND_COMMITTEE_SIGNATURE) return { ok: false, reason: `not a 1451 (kind ${ev.kind})` };
+  const parsed = parseCommitteeContent(ev.content);
+  if ("error" in parsed) return { ok: false, reason: parsed.error };
+
+  const resolved = resolveBidCohort({
+    bid: args.bid,
+    table: args.cohorts,
+    pin: args.pin,
+    bidId: parsed.content.bid,
+  });
+  if (!resolved.ok) return { ok: false, reason: resolved.reason, code: resolved.code };
+
+  return verifyCommitteeSignature(ev, { cohort: resolved.cohort });
 }
 
 /**
@@ -195,6 +257,21 @@ export function subscribeCommitments(
   onEvent: (ev: NostrEvent) => void,
 ): { close(): void } {
   return pool.subscribeMany(relays, { kinds: [KIND_STATE_COMMITMENT] }, {
+    onevent: (ev) => onEvent(ev as unknown as NostrEvent),
+  });
+}
+
+/**
+ * Subscribe to kind 1448 params generations; returns a closer. 1448 is a STORED
+ * kind, so a courier that starts late still receives every generation the chain
+ * published — which is what makes a restart-free repoint possible.
+ */
+export function subscribeParams(
+  pool: SimplePool,
+  relays: string[],
+  onEvent: (ev: NostrEvent) => void,
+): { close(): void } {
+  return pool.subscribeMany(relays, { kinds: [KIND_PARAMS] }, {
     onevent: (ev) => onEvent(ev as unknown as NostrEvent),
   });
 }
