@@ -9,7 +9,34 @@ mesh transport and the firewall. (Handover §3.1–§3.2.)
 
 From `chain/node.go`: `httpPort(i) = 7101 + i`, and the per-validator HTTP server
 on that port serves the FROST endpoints `/frost/commit` and `/frost/sign`
-(`chain/node.go:378-380`). CometBFT p2p and RPC are loopback.
+(`chain/node.go:378-380`).
+
+CometBFT's p2p and RPC listeners bind `127.0.0.1` by default (with each
+validator's own port from the table below). They are **configurable per node**:
+
+```bash
+arena node -i 1 -p2p-listen <host|host:port> -rpc-listen <host|host:port>
+```
+
+A host-only value keeps the validator's own port (`26656+10i` / `26657+10i`); a
+`host:port` value is used as given. On separate machines bind the node's
+FIPS/private address. `-p2p-listen 0.0.0.0:PORT` is accepted when the host
+firewall is the boundary; `-rpc-listen` refuses a wildcard, because CometBFT's
+RPC is an HTTP surface and must name one interface. Both are validated by
+`validateBindAddr`'s rules and a malformed value is refused by name
+(`bad_p2p_listen` / `bad_rpc_listen`).
+
+`arena init -p2p-hosts <h1,h2,...>` writes each `peers.txt` with the named hosts
+(positional, one per validator; default `127.0.0.1`), so a validator on another
+machine is dialled at its own address. The relay-ingest fan-out is derived from
+the chain's validator set; on separate machines `arena node -rpc-peers
+http://h1:26657,http://h2:26667,...` names each validator's RPC endpoint.
+
+**What is still missing:** there is no state-sync or snapshot transfer. A
+validator joining an **already-running** chain cannot bootstrap its app state or
+block store; the pairing flow's mid-chain joiner still cannot sync. The flags
+here make consensus traffic able to cross machines, not a late joiner able to
+catch up.
 
 | Validator | `-i` | HTTP / **FROST port** | p2p | RPC |
 |---|---|---|---|---|
