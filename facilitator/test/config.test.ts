@@ -45,6 +45,17 @@ describe("validateConfig", () => {
     const cfg = validateConfig({ ...validRaw, courierNsec: "nsec1leaked" });
     expect(Object.keys(cfg)).not.toContain("courierNsec");
   });
+
+  it("accepts a config with NO committeeGroupPubkey: the chain resolves the key", () => {
+    const { committeeGroupPubkey: _omitted, ...withoutPin } = validRaw;
+    const cfg = validateConfig(withoutPin);
+    expect(cfg.committeeGroupPubkey).toBeUndefined();
+    expect(Object.keys(cfg)).not.toContain("committeeGroupPubkey");
+  });
+
+  it("still refuses a malformed pin when one is set", () => {
+    expect(() => validateConfig({ ...validRaw, committeeGroupPubkey: "0xabc" })).toThrow(ConfigError);
+  });
 });
 
 describe("loadConfig", () => {

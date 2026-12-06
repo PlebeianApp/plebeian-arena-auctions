@@ -27,6 +27,7 @@ import type {
   SwapRequestBody,
   TemplateOutput,
 } from "./types.ts";
+import type { ResolvedCohort } from "./params.ts";
 
 export interface SwapPlan {
   outcome: "settle" | "refund";
@@ -59,12 +60,12 @@ function sameHex(a: string, b: string): boolean {
  * `data` = the bidder, `pubkeys` = the committee, `n_sigs` = 2, `sigflag`
  * SIG_ALL, and a positive `locktime`. Signer set = [data] ∪ tags.pubkeys
  * (contract amendment), so the bidder key is `data` and the committee key is
- * the group pubkey.
+ * the resolved COHORT's group key — the same key the 1451 is verified under.
  */
 function checkEscrowLock(
   first: { secret: string } | undefined,
   bidderWallet: string,
-  committeeGroupPubkey: string,
+  cohort: ResolvedCohort,
   proofs: { secret: string }[],
 ): { locktime: number } | { reason: string } {
   if (!first) return { reason: "bid has no escrow proofs" };
@@ -77,8 +78,10 @@ function checkEscrowLock(
   if (!sameHex(xOnly(lock.data), xOnly(bidderWallet))) {
     return { reason: "escrow lock data is not the bidder wallet key" };
   }
-  if (!sameHex(xOnly(lock.pubkeys[0] as string), xOnly(committeeGroupPubkey))) {
-    return { reason: "escrow lock pubkeys is not the committee group key" };
+  if (!sameHex(xOnly(lock.pubkeys[0] as string), xOnly(cohort.groupKey))) {
+    return {
+      reason: `escrow lock pubkeys ${xOnly(lock.pubkeys[0] as string)} is not cohort ${cohort.paramsVersion}'s group key ${cohort.groupKey}`,
+    };
   }
   if (!lock.refund.some((r) => sameHex(xOnly(r), xOnly(bidderWallet)))) {
     return { reason: "escrow lock refund is not the bidder" };
@@ -122,14 +125,19 @@ function allowedDestinations(
 /**
  * Verify a committee signature and its committed template against the create
  * and bid, and produce the exact swap plan — or a named refusal. No network.
+ *
+ * `cohort` is the RESOLVED cohort of the bid's escrow (see `params.ts`); the
+ * same key verifies the aggregate here and in `verifyCommitteeSignature`, and
+ * the escrow lock is re-checked against it, so a signature can only ever settle
+ * the escrow that was locked to its own cohort.
  */
 export function planSwap(args: {
   committee: CommitteeSignatureContent;
   bid: BidContent;
   create: CreateContent;
-  committeeGroupPubkey: string;
+  cohort: ResolvedCohort;
 }): PlanResult {
-  const { committee, bid, create, committeeGroupPubkey } = args;
+  const { committee, bid, create, cohort } = args;
   const outcome = committee.outcome;
 
   const templates = bid.outcome_templates;
@@ -148,7 +156,7 @@ export function planSwap(args: {
     return refuse("committee inputs, bid proofs and template inputs differ in count");
   }
 
-  const lock = checkEscrowLock(proofs[0], bid.wallet, committeeGroupPubkey, proofs);
+  const lock = checkEscrowLock(proofs[0], bid.wallet, cohort, proofs);
   if ("reason" in lock) return refuse(lock.reason);
 
   // Inputs: the same escrow, in committed order, agreed by all three sources.
@@ -193,8 +201,8 @@ export function planSwap(args: {
   if (!schnorrVerifyDigest(digestBytes, firstLock.data, template.bidder_signature)) {
     return refuse("bidder signature does not verify on the reconstructed digest");
   }
-  if (!schnorrVerifyDigest(digestBytes, committeeGroupPubkey, committee.signature)) {
-    return refuse("committee signature does not verify on the reconstructed digest");
+  if (!schnorrVerifyDigest(digestBytes, cohort.groupKey, committee.signature)) {
+    return refuse(`committee signature does not verify on the reconstructed digest under cohort ${cohort.paramsVersion}'s key`);
   }
 
   // Destinations: every output locks to one of the committed destinations. The

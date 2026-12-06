@@ -16,9 +16,18 @@ export interface Config {
   mintUrl: string;
   /** Relays to watch for kind 1451, and to publish kind 1452 to. */
   relays: string[];
-  /** The committee's FROST group pubkey (x-only hex after normalisation). */
-  committeeGroupPubkey: string;
-  /** Validator roster pubkeys, x-only hex; the only allowed 1451 signers. */
+  /**
+   * OPTIONAL operator pin on the committee cohort, x-only hex after
+   * normalisation. It is NOT the mechanism: the verification key is resolved
+   * per cohort from the chain's kind-1448 generations (`src/params.ts`). A pin
+   * may only NARROW — it must name a cohort the chain itself committed, and a
+   * bid must be escrowed under that cohort — so it can never authorise a key the
+   * chain never published. Leave it unset for the normal, chain-following
+   * deployment.
+   */
+  committeeGroupPubkey?: string;
+  /** Validator roster pubkeys, x-only hex; the trust anchor for kind-1448
+   * generations (a repoint's successor is signed by the generation it replaces). */
   validatorRoster: string[];
   /** How often to (re)check for unprocessed committee signatures, ms. */
   pollIntervalMs: number;
@@ -44,7 +53,10 @@ export interface Config {
   stateFile: string;
 }
 
-export const DEFAULT_CONFIG: Omit<Config, "mintUrl" | "relays" | "committeeGroupPubkey" | "validatorRoster"> = {
+export const DEFAULT_CONFIG: Omit<
+  Config,
+  "mintUrl" | "relays" | "committeeGroupPubkey" | "validatorRoster"
+> = {
   pollIntervalMs: 5_000,
   clockToleranceSec: 30,
   fallbackMarginSec: 60,
@@ -126,7 +138,8 @@ export function validateConfig(raw: unknown): Config {
     }
   }
 
-  const committeeGroupPubkey = normalizePubkey(o.committeeGroupPubkey, "committeeGroupPubkey");
+  const committeeGroupPubkey =
+    o.committeeGroupPubkey === undefined ? undefined : normalizePubkey(o.committeeGroupPubkey, "committeeGroupPubkey");
 
   const roster = o.validatorRoster;
   if (!Array.isArray(roster) || roster.length === 0) {
@@ -137,7 +150,7 @@ export function validateConfig(raw: unknown): Config {
   return {
     mintUrl: parsedUrl.toString().replace(/\/+$/, ""),
     relays: [...relays] as string[],
-    committeeGroupPubkey,
+    ...(committeeGroupPubkey === undefined ? {} : { committeeGroupPubkey }),
     validatorRoster,
     pollIntervalMs: posInt(o.pollIntervalMs, "pollIntervalMs", DEFAULT_CONFIG.pollIntervalMs),
     clockToleranceSec: posInt(o.clockToleranceSec, "clockToleranceSec", DEFAULT_CONFIG.clockToleranceSec),

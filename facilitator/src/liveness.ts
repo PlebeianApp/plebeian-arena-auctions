@@ -20,6 +20,10 @@ export const LIVENESS_SCHEMA = "arena.facilitator.liveness.v1";
  *
  * - `pending-anchor` — verified, but its anchored height is not in our committed
  *   view yet (re-checked on the next kind-1447).
+ * - `pending-cohort` — verified as far as structure, but the escrow's cohort is
+ *   not one the chain has published (yet); it is HELD and re-checked on the next
+ *   kind-1448, never verified under any other key. The named reason rides
+ *   `detail`.
  * - `processing` — the swap is in flight.
  * - `published` — a kind-1452 carrier was published (terminal, success).
  * - `already-spent` — the mint reports the escrow spent/pending: someone else
@@ -31,6 +35,7 @@ export const LIVENESS_SCHEMA = "arena.facilitator.liveness.v1";
  */
 export type LivenessOutcomeState =
   | "pending-anchor"
+  | "pending-cohort"
   | "processing"
   | "published"
   | "already-spent"
@@ -110,6 +115,7 @@ const isFiniteNumber = (value: unknown): value is number =>
 
 const isOutcomeState = (value: unknown): value is LivenessOutcomeState =>
   value === "pending-anchor" ||
+  value === "pending-cohort" ||
   value === "processing" ||
   value === "published" ||
   value === "already-spent" ||

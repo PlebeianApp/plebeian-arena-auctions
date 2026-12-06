@@ -47,8 +47,8 @@ cp config.example.json config.json   # then edit
 
 ## Configure
 
-`config.json` is a file with **no secrets**: the mint, the relays, the committee group
-pubkey, the validator roster, and the timing knobs. See `config.example.json`. The only
+`config.json` is a file with **no secrets**: the mint, the relays, the validator roster,
+and the timing knobs. See `config.example.json`. The only
 optional environment variable is `SF_COURIER_NSEC` (an `nsec` the courier signs 1452 with);
 without it the facilitator generates an ephemeral key at startup. The courier key authors
 nothing authoritative — kind 1452 carries no roster check and no anchor — so an ephemeral
@@ -57,9 +57,9 @@ key is fine.
 | field | meaning |
 |---|---|
 | `mintUrl` | the Cashu mint the arena escrows against |
-| `relays` | relays to watch (1451/1447) and publish (1452) to |
-| `committeeGroupPubkey` | the FROST group pubkey (x-only or compressed hex) |
-| `validatorRoster` | the only allowed 1451 signers |
+| `relays` | relays to watch (1448/1451/1447) and publish (1452) to |
+| `committeeGroupPubkey` | **optional operator pin**, x-only or compressed hex. Verification keys are resolved per cohort from the chain; a pin may only point at a cohort the chain itself published (see *Committee keys* below). Leave it out. |
+| `validatorRoster` | the trust anchor for the chain's kind-1448 generations: the validators whose signatures a generation is accepted from |
 | `pollIntervalMs` | how often to re-check (subscription reconnect cadence) |
 | `clockToleranceSec` | safety margin before a leg's `locktime` |
 | `fallbackMarginSec` | margin applied when the local wall clock is the only clock |
@@ -68,6 +68,27 @@ key is fine.
 | `heartbeatIntervalMs` | fixed cadence of the heartbeat log line + state-file write (60 s) |
 | `unsettledAlertAfterSec` | a witnessed 1451 with no 1452 for this long is an alarm (300 s) |
 | `stateFile` | heartbeat snapshot path; `SF_STATE_FILE` overrides, empty disables |
+
+### Committee keys: per cohort, from the chain
+
+The facilitator verifies a kind-1451 committee signature under the key of the cohort the
+escrow was locked to — never one static key. It subscribes to the chain's **kind-1448
+params events** (a STORED kind, so a restart re-reads the whole history) and builds the
+generation table from them: `params_version` is the cohort's identity, `prev_params_version`
+its lineage link, `group_key` its FROST key, `validators` its roster. A generation is only
+accepted when it is BIP-340 signed by a validator in `validatorRoster` (the first
+generation) or by a member of the generation it names as its predecessor (a repoint).
+
+The cohort of a particular bid comes from the **escrow's own `pubkeys` tag** — the field the
+chain pinned to the committee key when it admitted the bid (`chain/sigall.go`) and used to
+stamp the cohort onto the committed bid (`chain/app.go ResolveBidCohort`). A 1451 whose
+escrow key matches no published generation is held and re-checked on the next 1448, with a
+named refusal (`committee_cohort_unresolved`) in the log and the state file; it is never
+verified under a fallback key. `committeeGroupPubkey`, if set, can only narrow: it must name
+a published cohort, so it cannot authorise a key the chain never committed.
+
+Upgrading: an existing `config.json` with a `committeeGroupPubkey` keeps working as a pin
+only if the chain published that key. Delete the field to follow the chain unconditionally.
 
 ## Liveness
 

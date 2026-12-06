@@ -22,7 +22,16 @@ import {
   type LivenessOutcomeState,
   type LivenessState,
 } from "./liveness.ts";
-import { anchorRefusal, subscribeCommittee, subscribeCommitments, verifyCommitteeSignature } from "./relay.ts";
+import {
+  anchorRefusal,
+  KIND_COMMITTEE_SIGNATURE,
+  parseCommitteeContent,
+  subscribeCommittee,
+  subscribeCommitments,
+  subscribeParams,
+  verifyCommitteeForBid,
+} from "./relay.ts";
+import { CohortTable, isHoldableCohortRefusal, type ResolvedCohort } from "./params.ts";
 import { planSwap, buildSwapBody, matchSignatures } from "./swap.ts";
 import { isAlreadySpent, getMintInfo, getMintKeys, postSwap } from "./mint.ts";
 import { buildCarrier, buildCarrierEvent, unblindToReceipts, SettlementRefusal } from "./settle.ts";
@@ -47,7 +56,10 @@ function parseAuctionCoordinate(coordinate: string): { seller: string; d: string
 async function fetchBid(pool: SimplePool, relays: string[], bidId: string): Promise<BidContent | null> {
   if (!/^[0-9a-f]{64}$/.test(bidId)) return null;
   const ev = await pool.get(relays, { ids: [bidId] });
-  if (!ev || ev.kind !== 1441) return null;
+  // The id is checked, not assumed: cohort resolution reads this bid's escrow
+  // lock, so a relay that answered with a DIFFERENT 1441 would be choosing the
+  // cohort (the defect class this programme has hit five times).
+  if (!ev || ev.kind !== 1441 || ev.id !== bidId) return null;
   try {
     return JSON.parse(ev.content) as BidContent;
   } catch {
@@ -95,6 +107,19 @@ class Facilitator {
    */
   private readonly pendingAnchors = new Map<string, NostrEvent>();
   /**
+   * 1451s whose cohort is not yet among the chain's published generations. The
+   * chain may publish the repoint a block or a relay round-trip later, and the
+   * 1451 is re-checked on the next kind-1448. It is NEVER verified under a
+   * fallback key; the named refusal rides the liveness state meanwhile.
+   */
+  private readonly pendingCohorts = new Map<string, NostrEvent>();
+  /**
+   * The chain's published committee generations (kind 1448). This is the ONLY
+   * source of a verification key; `cfg.committeeGroupPubkey`, when set, can
+   * only narrow within it (see `src/params.ts`).
+   */
+  private readonly cohorts: CohortTable;
+  /**
    * One record per witnessed `(bid, outcome)` move: the liveness truth a monitor
    * judges. Terminal states are kept for the counts; they never alert.
    */
@@ -108,7 +133,11 @@ class Facilitator {
     private readonly pool: SimplePool,
     private readonly sk: Uint8Array,
     private readonly fetchImpl: typeof fetch = fetch,
-  ) {}
+  ) {
+    // The root of trust for kind-1448 generations is the operator's roster; a
+    // successor generation is signed by a member of the generation it replaces.
+    this.cohorts = new CohortTable(cfg.validatorRoster);
+  }
 
   start(): { close(): void } {
     const committeeSub = subscribeCommittee(this.pool, this.cfg.relays, (ev) => {
@@ -116,6 +145,9 @@ class Facilitator {
     });
     const commitmentSub = subscribeCommitments(this.pool, this.cfg.relays, (ev) => {
       this.onCommitment(ev);
+    });
+    const paramsSub = subscribeParams(this.pool, this.cfg.relays, (ev) => {
+      this.onParams(ev);
     });
     log("facilitator watching", this.cfg.relays.join(","), "mint", this.cfg.mintUrl);
     // The fixed-cadence signal: a state file a monitor can judge and a log line
@@ -132,6 +164,7 @@ class Facilitator {
         }
         committeeSub.close();
         commitmentSub.close();
+        paramsSub.close();
       },
     };
   }
@@ -207,7 +240,7 @@ class Facilitator {
       state.lastCarrierAtMs === null ? "--" : `${Math.round((now - state.lastCarrierAtMs) / 1000)}s_ago`;
     log(
       `heartbeat up=${up}s chain=${state.chainHeight ?? "--"} commitments=${state.commitmentsSeen}`,
-      `pending_anchor=${state.pendingAnchors} processing=${state.processing}`,
+      `pending_anchor=${state.pendingAnchors} pending_cohort=${this.pendingCohorts.size} processing=${state.processing}`,
       `open=${state.counts.open} published=${state.counts.published} spent=${state.counts.alreadySpent}`,
       `declined=${state.counts.declined} failed=${state.counts.failed}`,
       `oldest_outstanding=${Math.round(oldest / 1000)}s last_carrier=${lastCarrier}`,
@@ -245,17 +278,81 @@ class Facilitator {
     }
   }
 
+  /**
+   * One kind-1448 params generation from the chain. Ingestion validates the
+   * signature, the anchor tags and the lineage (see `src/params.ts`); a
+   * generation that arrives before its predecessor is held there and promoted
+   * when the predecessor lands. A new generation may cure a 1451 whose cohort
+   * was not yet published, so those are re-dispatched — no restart, no config.
+   */
+  private onParams(ev: NostrEvent): void {
+    const added = this.cohorts.add(ev);
+    if (!added.ok) {
+      log("ignore 1448:", added.reason);
+      return;
+    }
+    const g = added.generation;
+    if (g !== undefined) {
+      log(
+        `cohort ${g.paramsVersion}`,
+        added.added ? "accepted" : "re-publication",
+        `from params ${ev.id.slice(0, 16)}…`,
+        `height=${g.height} prev=${g.prevParamsVersion === "" ? "(root)" : g.prevParamsVersion}`,
+        `key=${g.groupKeyX} signers=${g.signers.length}`,
+      );
+    }
+    if (added.added && this.pendingCohorts.size > 0) {
+      const pending = [...this.pendingCohorts.entries()];
+      this.pendingCohorts.clear();
+      for (const [key, event] of pending) {
+        log("retry 1451:", key, "— the chain published a generation");
+        void this.onCommittee(event).catch((err) => log("pending 1451 handler error:", (err as Error).message));
+      }
+    }
+  }
+
   private async onCommittee(ev: NostrEvent): Promise<void> {
-    const verified = verifyCommitteeSignature(ev, {
-      committeeGroupPubkey: this.cfg.committeeGroupPubkey,
-      validatorRoster: this.cfg.validatorRoster,
+    if (ev.kind !== KIND_COMMITTEE_SIGNATURE) {
+      log("drop 1451:", `not a 1451 (kind ${ev.kind})`);
+      return;
+    }
+    const parsed = parseCommitteeContent(ev.content);
+    if ("error" in parsed) {
+      log("drop 1451:", parsed.error);
+      return;
+    }
+    const content = parsed.content;
+    const key = `${content.bid}|${content.outcome}`;
+
+    const bid = await fetchBid(this.pool, this.cfg.relays, content.bid);
+    if (!bid) {
+      log(`no bid ${content.bid} on the relay; skipping`);
+      this.noteOutcome(content, ev.id, "failed", `no bid ${content.bid.slice(0, 16)}… on the relay; nothing retries it`);
+      return;
+    }
+
+    // WHICH KEY. The cohort is resolved from the bid's COMMITTED escrow lock
+    // against the generations the chain published. Config is at most a pin that
+    // narrows; the 1451 itself selects nothing (it carries no cohort field).
+    const verified = verifyCommitteeForBid(ev, {
+      bid,
+      cohorts: this.cohorts,
+      ...(this.cfg.committeeGroupPubkey === undefined ? {} : { pin: this.cfg.committeeGroupPubkey }),
     });
     if (!verified.ok) {
+      if (isHoldableCohortRefusal(verified.code)) {
+        // Not WRONG, just not yet published: hold it and re-check when the chain
+        // publishes the cohort. It is never verified under another key.
+        this.pendingCohorts.set(key, ev);
+        log("hold 1451:", verified.reason);
+        this.noteOutcome(content, ev.id, "pending-cohort", verified.reason);
+        return;
+      }
       log("drop 1451:", verified.reason);
       return;
     }
-    const content = verified.value.content;
-    const key = `${content.bid}|${content.outcome}`;
+    const cohort = verified.value.cohort;
+
     const anchor = anchorRefusal(content, this.commitments);
     if (anchor !== null) {
       if (anchor.startsWith("anchor: 1451 height")) {
@@ -284,7 +381,7 @@ class Facilitator {
     this.processing.add(key);
     this.noteOutcome(content, ev.id, "processing");
     try {
-      const result = await this.settle(content);
+      const result = await this.settle(content, cohort, bid);
       this.noteOutcome(content, ev.id, result.state, result.detail);
     } catch (err) {
       this.noteOutcome(content, ev.id, "failed", (err as Error).message);
@@ -294,12 +391,11 @@ class Facilitator {
     }
   }
 
-  private async settle(committee: CommitteeSignatureContent): Promise<{ state: LivenessOutcomeState; detail?: string }> {
-    const bid = await fetchBid(this.pool, this.cfg.relays, committee.bid);
-    if (!bid) {
-      log(`no bid ${committee.bid} on the relay; skipping`);
-      return { state: "failed", detail: `no bid ${committee.bid.slice(0, 16)}… on the relay; nothing retries it` };
-    }
+  private async settle(
+    committee: CommitteeSignatureContent,
+    cohort: ResolvedCohort,
+    bid: BidContent,
+  ): Promise<{ state: LivenessOutcomeState; detail?: string }> {
     const create = await fetchCreate(this.pool, this.cfg.relays, committee.auction);
     if (!create) {
       log(`no create ${committee.auction} on the relay; skipping`);
@@ -310,7 +406,7 @@ class Facilitator {
       committee,
       bid,
       create,
-      committeeGroupPubkey: this.cfg.committeeGroupPubkey,
+      cohort,
     });
     if (!planned.ok) {
       log(`decline ${committee.bid} ${committee.outcome}:`, planned.reason);
