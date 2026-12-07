@@ -71,6 +71,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -94,6 +95,13 @@ var (
 	// cannot be admitted. The chain refuses such a fact at parse time
 	// (checkMembers); this is the second check at the ACL boundary.
 	ErrFIPSBadIdentity = errors.New("fips_admission_bad_identity")
+	// ErrFIPSReconcileStale: this run was launched for an OLDER committed
+	// roster than one that has since been launched, so it is DISCARDED before
+	// it touches anything. It is not a failure -- it is the ordering guard
+	// working -- and it is returned (and logged with both generations) rather
+	// than swallowed, so a discarded run is visible instead of silent. See
+	// FIPSMesh.gen.
+	ErrFIPSReconcileStale = errors.New("fips_reconcile_stale")
 )
 
 // fipsACLState is the subset of `fipsctl acl show` this code reads. The full
@@ -149,6 +157,36 @@ type FIPSMesh struct {
 	last      []FIPSAdmissionStatus
 	lastErr   string
 	preTimers map[string]*time.Timer
+
+	// gen is the monotonic ORDERING token for reconciliation runs (adversarial
+	// review m2). Every run is launched with a token from nextReconcileGen(),
+	// and Reconcile DISCARDS itself if a HIGHER token has been issued since:
+	// that means a NEWER committed roster's run has been launched, and this
+	// one's Params are older.
+	//
+	// WHY A TOKEN IS NEEDED AT ALL. mu serialises runs but does not ORDER
+	// them, and a run holds mu for SECONDS while it probes a peer (the probe
+	// is an exec). So the OLDER run can reach the lock LAST and, without this
+	// guard, reconcile the ACL against an older Params -- re-ADDING an npub a
+	// newer committed roster had just WITHDRAWN, i.e. widening the mesh beyond
+	// the current roster. That is exactly the property the ruling's §3/§5
+	// exist to guarantee. The requirement is that an older run never WINS, not
+	// that runs are slow, so the fix is ordering, not more serialisation.
+	//
+	// It is an atomic and NOT guarded by mu: the token is allocated by the
+	// launch site (Commit, which already holds App.mu alongside a.fipsSig, and
+	// the startup pass), and mu is held for seconds by a probe -- taking it to
+	// allocate a token would stall consensus on a probe. Add is a single
+	// atomic, so a launch never blocks and never races.
+	gen atomic.Uint64
+
+	// beforeReconcileLock, when non-nil, runs at the TOP of Reconcile -- before
+	// the generation check and before mu is taken. It is a TEST SEAM: it lets a
+	// test pin the order in which two concurrent runs reach the lock, so the
+	// "the OLDER run executes LAST" case can be reproduced deterministically
+	// (TestFIPSStaleReconcileCannotReAddWithdrawnNPub). Production leaves it
+	// nil; nothing in the package sets it outside a test.
+	beforeReconcileLock func(gen uint64)
 }
 
 // NewFIPSMesh builds the node's ACL client. aclPath is peers.allow; fipsctl is
@@ -402,16 +440,45 @@ func committedFIPSMembership(p Params) fipsMembership {
 	return out
 }
 
+// nextReconcileGen allocates the ORDERING token for one reconciliation run. The
+// LAUNCH SITE calls it -- synchronously, before the goroutine starts -- so the
+// token records the ORDER the rosters were observed in, not the order the
+// goroutines happened to reach the lock. See FIPSMesh.gen for why.
+func (m *FIPSMesh) nextReconcileGen() uint64 { return m.gen.Add(1) }
+
 // Reconcile makes this node's ACL equal to the identities the COMMITTED roster
 // names. It is the ONLY admission path used by the node: called at startup and
 // by Commit whenever the committed roster fingerprint changes. It is idempotent
 // (an npub already present is not written again), and fail-safe (a probe failure
 // on an npub this run added withdraws it and reports a named error; a refused
 // default-deny check writes nothing).
-func (m *FIPSMesh) Reconcile(p Params) ([]FIPSAdmissionStatus, error) {
+//
+// gen is the run's ordering token from nextReconcileGen(), allocated when the
+// run was LAUNCHED. A run whose token is below the current one is DISCARDED
+// before it reads or writes anything (ErrFIPSReconcileStale, naming both
+// generations), because a newer roster's run has been launched and this run's
+// Params are older. Without that, a probe-delayed older run can execute last
+// and re-add an npub the newer committed roster withdrew.
+func (m *FIPSMesh) Reconcile(p Params, gen uint64) ([]FIPSAdmissionStatus, error) {
+	if m.beforeReconcileLock != nil {
+		m.beforeReconcileLock(gen)
+	}
 	want := committedFIPSMembership(p)
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// THE ORDERING GUARD (adversarial review m2). A run whose token is BELOW the
+	// current one was launched for an OLDER committed roster than one that has
+	// since been launched, and it must not touch anything -- not the ACL, not
+	// the status. Without this a probe-delayed older run can reach the lock
+	// last and re-add an npub the newer committed roster withdrew, widening the
+	// mesh beyond the current roster. It is DISCARDED, and the discard NAMES
+	// both generations so it is visible in the log rather than silent.
+	//
+	// It deliberately does NOT write m.lastErr/m.statuses: the newest run owns
+	// the status, and a discarded run has nothing to report about it.
+	if cur := m.gen.Load(); gen < cur {
+		return nil, fmt.Errorf("%w: run generation %d discarded: superseded by generation %d", ErrFIPSReconcileStale, gen, cur)
+	}
 	m.last = nil
 	m.statuses = nil
 	m.lastErr = ""
@@ -726,8 +793,8 @@ func (m *FIPSMesh) reportLocked(want fipsMembership) ([]FIPSAdmissionStatus, err
 // node log. A member is only ever reported as joined after a positive probe;
 // a non-joined member is named with the reason. The error is also logged so a
 // default-deny refusal or a write failure is never a silent success.
-func reconcileFIPS(m *FIPSMesh, p Params, why string) {
-	statuses, err := m.Reconcile(p)
+func reconcileFIPS(m *FIPSMesh, p Params, why string, gen uint64) {
+	statuses, err := m.Reconcile(p, gen)
 	for _, st := range statuses {
 		switch {
 		case st.Joined:

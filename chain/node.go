@@ -533,7 +533,7 @@ func cmdNode(args []string) {
 		if p.GroupKey == "" {
 			p = gp
 		}
-		go reconcileFIPS(app.fips, p, "startup")
+		go reconcileFIPS(app.fips, p, "startup", app.fips.nextReconcileGen())
 		// THE TIME BOX'S LONG-LIVED HALF (§10.2 item 2). Any temporary entry
 		// whose window has closed is revoked here, whatever process created it
 		// and whether or not that process is still alive.

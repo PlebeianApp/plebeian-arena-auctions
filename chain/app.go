@@ -1732,7 +1732,14 @@ func (a *App) Commit(context.Context, *abci.CommitRequest) (*abci.CommitResponse
 		p, mesh := a.st.Params, a.fips
 		if sig := rosterFIPSSignature(p.Validators); sig != a.fipsSig {
 			a.fipsSig = sig
-			go reconcileFIPS(mesh, p, "commit")
+			// THE ORDERING TOKEN IS ALLOCATED HERE, in the same critical
+			// section as a.fipsSig (Commit holds a.mu for the whole block).
+			// The two are one decision -- "this committed roster is the
+			// newest one launched" -- and the token is evaluated BEFORE the
+			// goroutine starts, so it records the order the rosters were
+			// observed in (Commit is serialised by a.mu), not the order the
+			// goroutines happen to reach the ACL lock. See FIPSMesh.gen.
+			go reconcileFIPS(mesh, p, "commit", mesh.nextReconcileGen())
 		}
 	}
 	if a.pending != nil {

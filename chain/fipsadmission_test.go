@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -266,7 +267,7 @@ func TestFIPSReconcileAdmitsAndConfirmsJoin(t *testing.T) {
 	f.probeOK[npub] = true
 	m, path := testMesh(t, f)
 	member := ValidatorKey{Pubkey: strings.Repeat("22", 32), Name: "v2", Index: 1, FIPSNpub: npub}
-	status, err := m.Reconcile(fipsParams(member))
+	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -304,11 +305,11 @@ func TestFIPSReconcileIsIdempotent(t *testing.T) {
 	f.probeOK[npub] = true
 	m, path := testMesh(t, f)
 	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 1, FIPSNpub: npub}
-	if _, err := m.Reconcile(fipsParams(member)); err != nil {
+	if _, err := m.Reconcile(fipsParams(member), m.nextReconcileGen()); err != nil {
 		t.Fatalf("first reconcile: %v", err)
 	}
 	before := readACL(t, path)
-	status, err := m.Reconcile(fipsParams(member))
+	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("second reconcile: %v", err)
 	}
@@ -327,7 +328,7 @@ func TestFIPSProbeFailureIsNamedAndRollsBack(t *testing.T) {
 	// The fake refuses the probe: the member is admitted but never joined.
 	m, path := testMesh(t, f)
 	member := ValidatorKey{Pubkey: strings.Repeat("44", 32), Name: "v4", Index: 1, FIPSNpub: npub}
-	status, err := m.Reconcile(fipsParams(member))
+	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if !errors.Is(err, ErrFIPSProbeFailed) {
 		t.Fatalf("err = %v, want ErrFIPSProbeFailed", err)
 	}
@@ -349,7 +350,7 @@ func TestFIPSDefaultDenyRefusedBeforeAnyWrite(t *testing.T) {
 	f.probeOK[npub] = true
 	m, path := testMesh(t, f)
 	member := ValidatorKey{Pubkey: strings.Repeat("55", 32), Name: "v5", Index: 1, FIPSNpub: npub}
-	status, err := m.Reconcile(fipsParams(member))
+	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if !errors.Is(err, ErrFIPSDefaultDenyViolated) {
 		t.Fatalf("err = %v, want ErrFIPSDefaultDenyViolated", err)
 	}
@@ -384,7 +385,7 @@ func TestFIPSRemovalWithdrawsCommittedNPub(t *testing.T) {
 	if err := os.WriteFile(path, []byte(kept+"\n"+removed+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	status, err := m.Reconcile(p)
+	status, err := m.Reconcile(p, m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -431,7 +432,7 @@ func TestFIPSAdmissionOnlyAfterCommittedFact(t *testing.T) {
 	fake := newFakeFIPS()
 	fake.probeOK[npub] = true
 	mesh, path = testMesh(t, fake)
-	status, err := mesh.Reconcile(f.state.Params)
+	status, err := mesh.Reconcile(f.state.Params, mesh.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile after the fact: %v", err)
 	}
@@ -489,7 +490,7 @@ func TestFIPSReconcilePreservesOperatorLines(t *testing.T) {
 		t.Fatal(err)
 	}
 	member := ValidatorKey{Pubkey: strings.Repeat("aa", 32), Name: "v", Index: 1, FIPSNpub: npub}
-	if _, err := m.Reconcile(fipsParams(member)); err != nil {
+	if _, err := m.Reconcile(fipsParams(member), m.nextReconcileGen()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	got := readACL(t, path)
@@ -501,7 +502,7 @@ func TestFIPSReconcilePreservesOperatorLines(t *testing.T) {
 func TestFIPSLegacyRosterWithoutIdentitiesIsNoOp(t *testing.T) {
 	f := newFakeFIPS()
 	m, path := testMesh(t, f)
-	status, err := m.Reconcile(fipsParams(ValidatorKey{Pubkey: strings.Repeat("88", 32), Name: "old", Index: 1}))
+	status, err := m.Reconcile(fipsParams(ValidatorKey{Pubkey: strings.Repeat("88", 32), Name: "old", Index: 1}), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("a legacy roster with no FIPS identities must be a no-op: %v", err)
 	}
@@ -535,7 +536,7 @@ func TestFIPSWriteFailureDoesNotWiden(t *testing.T) {
 	m := NewFIPSMesh(path, "fipsctl")
 	m.Run = f.run
 	member := ValidatorKey{Pubkey: strings.Repeat("99", 32), Name: "v9", Index: 1, FIPSNpub: npub}
-	status, err := m.Reconcile(fipsParams(member))
+	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if !errors.Is(err, ErrFIPSACLWrite) {
 		t.Fatalf("err = %v, want ErrFIPSACLWrite", err)
 	}
@@ -571,7 +572,7 @@ func TestFIPSProbePartialIsReachableNotWithdrawn(t *testing.T) {
 	m, path := testMesh(t, f)
 	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 1, FIPSNpub: npub}
 
-	status, err := m.Reconcile(fipsParams(member))
+	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -598,7 +599,7 @@ func TestFIPSProbeFailedVerdictIsNotJoined(t *testing.T) {
 	// The failure surfaces as a RETURNED, NAMED error (that is the shape the
 	// existing rollback test pins), not as a status field -- so assert on the
 	// error, and separately that the ACL was left empty.
-	_, err := m.Reconcile(fipsParams(member))
+	_, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if err == nil {
 		t.Fatal("verdict `failed` must be a NAMED failure, not a silent success")
 	}
@@ -607,5 +608,101 @@ func TestFIPSProbeFailedVerdictIsNotJoined(t *testing.T) {
 	}
 	if got := readACL(t, path); len(got) != 0 {
 		t.Fatalf("a failed probe must leave no entry, got %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// ORDERING (adversarial review m2, 2026-12-07).
+
+// TestFIPSStaleReconcileCannotReAddWithdrawnNPub is the ordering proof.
+//
+// THE DEFECT. Commit launches one reconcile per committed-roster change with no
+// ordering token, and Reconcile holds its lock for SECONDS while it probes a
+// peer (the probe is an exec). mu serialises runs but does not ORDER them, so
+// the run launched for an OLDER roster can reach the lock LAST and reconcile
+// against an older Params -- RE-ADDING an npub a NEWER committed roster had just
+// WITHDRAWN. That widens the mesh beyond the committed roster, which is exactly
+// the property RULING §3/§5 exist to guarantee.
+//
+// THE TWO ORDERS ARE DISTINGUISHED, and that is what makes this evidence. The
+// beforeReconcileLock seam PARKS the older run BEFORE it can take the lock, so
+// the newer run executes FIRST and withdraws b; only then is the older run let
+// in, and it MUST be discarded. A test that let the two race would pass in
+// either order and would prove nothing about the guard.
+func TestFIPSStaleReconcileCannotReAddWithdrawnNPub(t *testing.T) {
+	f := newFakeFIPS()
+	kept, removed := fipsTestNPub(t), fipsTestNPub(t)
+	f.probeOK[kept], f.probeOK[removed] = true, true
+	m, path := testMesh(t, f)
+	a := ValidatorKey{Pubkey: strings.Repeat("66", 32), Name: "a", Index: 1, FIPSNpub: kept}
+	b := ValidatorKey{Pubkey: strings.Repeat("77", 32), Name: "b", Index: 2, FIPSNpub: removed}
+	key := newPoint(t)
+	// Roster N (older): a and b. Roster N+1 (newer, committed): a only, so b is
+	// on the WITHDRAW list (a superseded cohort still names it).
+	older := Params{
+		Threshold: 2, GroupKey: key, Validators: []ValidatorKey{a, b},
+		Cohorts: []Cohort{{ID: "cohort-1", Members: []ValidatorKey{a, b}, Threshold: 2, Max: 2, GroupKey: key}},
+	}
+	newer := Params{
+		Threshold: 1, GroupKey: key, Validators: []ValidatorKey{a},
+		Cohorts: []Cohort{
+			{ID: "cohort-1", Members: []ValidatorKey{a, b}, Threshold: 2, Max: 2, GroupKey: key},
+			{ID: "cohort-2", Members: []ValidatorKey{a}, Threshold: 1, Max: 1, GroupKey: key},
+		},
+	}
+	// A prior reconciliation left BOTH in the ACL.
+	if err := os.WriteFile(path, []byte(kept+"\n"+removed+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	// The LAUNCH order: roster N first, roster N+1 second. The launch site (not
+	// the goroutine) allocates the tokens, so they record that order.
+	genOlder := m.nextReconcileGen()
+	genNewer := m.nextReconcileGen()
+
+	parked := make(chan struct{})
+	release := make(chan struct{})
+	// PARK the older run BEFORE it takes the lock, so the newer run -- the one
+	// that withdraws b -- executes FIRST. That is the order the defect needs and
+	// the order the guard must neutralise.
+	m.beforeReconcileLock = func(gen uint64) {
+		if gen == genOlder {
+			close(parked)
+			<-release
+		}
+	}
+
+	var wg sync.WaitGroup
+	var olderErr error
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		_, olderErr = m.Reconcile(older, genOlder)
+	}()
+	<-parked // the older run is parked before the lock; it holds nothing
+
+	// THE NEWER ROSTER'S RUN EXECUTES FIRST: b is withdrawn.
+	if _, err := m.Reconcile(newer, genNewer); err != nil {
+		t.Fatalf("the newer roster's reconcile: %v", err)
+	}
+	if got := readACL(t, path); len(got) != 1 || got[0] != kept {
+		t.Fatalf("the newer roster did not withdraw b: ACL = %v, want [%s]", got, kept)
+	}
+
+	// Now let the OLDER run in. It must be DISCARDED, never silently successful.
+	close(release)
+	wg.Wait()
+
+	// THE SECURITY PROPERTY FIRST: the withdrawn npub must NOT be back.
+	if got := readACL(t, path); len(got) != 1 || got[0] != kept {
+		t.Fatalf("the stale run RE-ADDED the withdrawn npub: ACL = %v, want [%s]", got, kept)
+	}
+	// ...and the discard is NAMED, with both generations, so it is visible in
+	// the node log rather than silent.
+	if !errors.Is(olderErr, ErrFIPSReconcileStale) {
+		t.Fatalf("the older run was not discarded: err = %v, want ErrFIPSReconcileStale", olderErr)
+	}
+	if olderErr == nil || !strings.Contains(olderErr.Error(), "generation") {
+		t.Fatalf("the discard does not name the generations: %v", olderErr)
 	}
 }

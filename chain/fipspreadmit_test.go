@@ -331,7 +331,7 @@ func TestFIPSPreAdmitGrantsNoJoinAndNoSigningAuthority(t *testing.T) {
 	}
 	// The committed reconciliation still reports exactly the committed member —
 	// the pre-admission is not part of it.
-	status, err := m.Reconcile(fipsParams(committed))
+	status, err := m.Reconcile(fipsParams(committed), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -456,7 +456,7 @@ func TestFIPSPreAdmitIsPromotedOnlyByTheCommittedFact(t *testing.T) {
 	// (b) A COMMITTED ROSTER THAT DOES NOT NAME IT: same — no promotion.
 	member := ValidatorKey{Pubkey: strings.Repeat("11", 32), Name: "v1", Index: 2, FIPSNpub: fipsTestNPub(t)}
 	f.probeOK[member.FIPSNpub] = true
-	if _, err := m.Reconcile(fipsParams(member)); err != nil {
+	if _, err := m.Reconcile(fipsParams(member), m.nextReconcileGen()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
 	if ports := reachablePorts(t, h, npub); len(ports) != 1 || ports[0] != 7201 {
@@ -469,7 +469,7 @@ func TestFIPSPreAdmitIsPromotedOnlyByTheCommittedFact(t *testing.T) {
 	//     the temporary entry becomes FULL — the ports the committed index
 	//     implies — and the record is gone.
 	promoted := ValidatorKey{Pubkey: strings.Repeat("ab", 32), Name: "joiner", Index: 2, FIPSNpub: npub}
-	status, err := m.Reconcile(fipsParams(member, promoted))
+	status, err := m.Reconcile(fipsParams(member, promoted), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile after the fact: %v", err)
 	}
@@ -627,7 +627,7 @@ func TestFIPSPreAdmitPromotionWithoutACommittedIndexRefuses(t *testing.T) {
 		t.Fatalf("pre-admit: %v", err)
 	}
 	// A committed member with no index: the roster cannot name the full port set.
-	status, err := m.Reconcile(fipsParams(ValidatorKey{Pubkey: strings.Repeat("ab", 32), Name: "joiner", Index: 0, FIPSNpub: npub}))
+	status, err := m.Reconcile(fipsParams(ValidatorKey{Pubkey: strings.Repeat("ab", 32), Name: "joiner", Index: 0, FIPSNpub: npub}), m.nextReconcileGen())
 	if err == nil {
 		t.Fatalf("promotion without a committed index was reported as success: %+v", status)
 	}
@@ -884,7 +884,7 @@ func TestFIPSPreAdmitCeremonyThenTheCommittedFactPromotes(t *testing.T) {
 	member := ValidatorKey{Pubkey: aPub, Name: "v1", Index: 1, FIPSNpub: fipsTestNPub(t)}
 	f.probeOK[member.FIPSNpub] = true
 	joined := ValidatorKey{Pubkey: bPub, Name: "joiner", Index: 2, FIPSNpub: npub}
-	status, err := mesh.Reconcile(fipsParams(member, joined))
+	status, err := mesh.Reconcile(fipsParams(member, joined), mesh.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile after the fact: %v", err)
 	}
