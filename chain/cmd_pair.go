@@ -904,8 +904,11 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 		pre, perr := startCeremonyPreAdmission(opts.PreAdmit, peerNpub, announce.ValidatorName, announce.RosterPubkey,
 			"pair-request answered announce "+announce.AnnounceID, intentID, opts.DKGAddr, 0, out)
 		if perr != nil {
-			fmt.Fprintf(out, "pre-admission   : NOT created (%v)\n", perr)
-			fmt.Fprintf(out, "                  the ceremony will still run; the announcer must already be reachable over the mesh\n")
+			// FATAL, not a warning. The ceremony dials the announcer over the
+			// mesh, and with its ceremony port closed the attempt can only time
+			// out — a silent 90-minute retry loop that every status command
+			// reads as green is worse than stopping here with a named reason.
+			return fmt.Errorf("pair-request: the pre-admission for %s could not be created, so the ceremony cannot reach it over the mesh: %w", peerNpub, perr)
 		}
 		res, err := runPairDKGWithRetry(pairRetryOpts{
 			Scenario: opts.Scenario,
@@ -1501,8 +1504,11 @@ func pairAcceptGroupKey(opts pairAcceptOpts, req *PendingPairRequest, out io.Wri
 	pre, perr := startCeremonyPreAdmission(opts.PreAdmit, req.FIPSNpub, req.ValidatorName, req.RosterPubkey,
 		"pair-accept request "+req.RequestID, intentID, opts.DKGAddr, 0, out)
 	if perr != nil {
-		fmt.Fprintf(out, "pre-admission   : NOT created (%v)\n", perr)
-		fmt.Fprintf(out, "                  the ceremony will still run; the peer must already be reachable over the mesh\n")
+		// FATAL, not a warning. The ceremony dials the requester over the mesh,
+		// and with its ceremony port closed the attempt can only time out — a
+		// silent 90-minute retry loop that every status command reads as green
+		// is worse than stopping here with a named reason.
+		return "", nil, fmt.Errorf("pair-accept: the pre-admission for %s could not be created, so the ceremony cannot reach it over the mesh: %w", req.FIPSNpub, perr)
 	}
 	res, err := runPairDKGWithRetry(pairRetryOpts{
 		Scenario: opts.Scenario,

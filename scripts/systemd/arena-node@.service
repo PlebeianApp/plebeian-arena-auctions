@@ -35,8 +35,9 @@ RestartSec=5
 # `sudo -n /usr/local/sbin/fips-allow-peer …` for the ceremony pre-admission, the
 # promotion and the revocation (chain/fipspreadmit.go:185-204). NoNewPrivileges
 # blocks the setuid transition, so every one of those would fail — and the
-# failure is quiet in the pre-admission case (the CLI prints
-# `pre-admission : NOT created` and runs the ceremony anyway).
+# failure is no longer quiet in the pre-admission case: the CLI stops with
+# `fips_preadmission_unusable` instead of running the ceremony against a port
+# that was never opened.
 #
 # ProtectSystem=strict is safe ONLY with the writable paths below: the chain root
 # the node owns, and /etc/fips (the ACL and the port-scoped drop-ins the helper

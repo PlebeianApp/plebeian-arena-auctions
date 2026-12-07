@@ -5,8 +5,9 @@
 #
 # WHY THIS FILE IS IN THE REPO. The admission code shells out to
 # /usr/local/sbin/fips-allow-peer (chain/fipspreadmit.go:104) under a NOPASSWD
-# sudo rule, and when the helper is absent the CLI prints
-# `pre-admission : NOT created (...)` and carries on (chain/cmd_pair.go:447-450).
+# sudo rule, and when the helper is absent or refuses, the CLI now STOPS with
+# `fips_preadmission_unusable` instead of running the ceremony against a closed
+# port (chain/cmd_pair.go — both the pair-request and pair-accept paths).
 # Until this file shipped, the helper existed only on the author's host, so
 # `-preadmit` could not work on a fresh machine. It is installed BY THE OPERATOR
 # (PRIMARY-VALIDATOR-SETUP-GUIDE.md §3.3): a program the validator runs as root
@@ -33,6 +34,21 @@
 #     `ip6 saddr <derived>/128 tcp dport <p> accept` line per port given
 #   * `--revoke` removes both, and touches no other peer's entry
 #
+# WHAT IT VERIFIES, AND REFUSES ON (a file on disk is not an open port):
+#   * the KERNEL has the `inet fips` table loaded, whenever the baseline
+#     /etc/fips/fips.nft exists — if the table is not there (fips-firewall.service
+#     disabled or inactive) the drop-in is only a file on disk and never reaches
+#     the kernel, so the add path refuses BEFORE it writes anything
+#   * each port's `ip6 saddr <derived>/128 tcp dport <p> accept` rule is present
+#     in the LIVE `nft list table inet fips` AFTER the drop-in is written; a port
+#     whose rule is not live is named, the drop-in is removed and the call fails
+#   * the HOST FIREWALL admits the mesh interface: when ufw is present and active,
+#     a rule admitting fips0 is required, because ufw's `Default: deny (incoming)`
+#     drops every inbound SYN on fips0 before the fips table ever sees it
+#
+# It never REMEDIATES: it does not apply the ruleset, does not enable a systemd
+# unit and does not change the firewall — it names the remedy and exits non-zero.
+#
 # WHAT IT CANNOT TOUCH: fips.yaml (allow_all / default_decision /
 # enforcement_active), fips.key, fips.pub, fips.nft, and any drop-in other than
 # the one peer named on the command line.
@@ -49,8 +65,10 @@
 # shipped fragment is anchored, but the guarantee must not rest on either, so the
 # path is a constant now.
 #
-# The remaining overrides (FIPS_ACL, FIPS_DROPIN_DIR, FIPSCTL) exist only so the
-# helper can be tested against a scratch directory. They are inert under the
+# The remaining overrides (FIPS_ACL, FIPS_DROPIN_DIR, FIPSCTL, NFT, UFW,
+# FIPS_IFACE) exist only so the helper — including its verification of the LIVE
+# kernel ruleset and the host firewall — can be tested against a scratch
+# directory and against fake `nft`/`ufw` binaries. They are inert under the
 # shipped rule (env_reset + an anchored argument match); a deployment that allows
 # `sudo -E` or `env_keep` for this helper would defeat them, which is why the
 # guide says to check the installed rule.
@@ -61,6 +79,12 @@ ACL="${FIPS_ACL:-/etc/fips/peers.allow}"
 DROPIN_DIR="${FIPS_DROPIN_DIR:-/etc/fips/fips.d}"
 BASELINE="/etc/fips/fips.nft"
 FIPSCTL="${FIPSCTL:-fipsctl}"
+# The external commands and the mesh interface are overridable for the same
+# test-only reason as the paths above: a fake `nft`/`ufw` lets the post-write
+# verification be exercised without a kernel or a live firewall.
+NFT="${NFT:-nft}"
+UFW="${UFW:-ufw}"
+FIPS_IFACE="${FIPS_IFACE:-fips0}"
 
 die() {
   printf 'fips-allow-peer: %s\n' "$1" >&2
@@ -109,9 +133,9 @@ main() {
   # file the opener does not own inside a sticky directory — and the check has
   # NO capability escape, so ROOT IS REFUSED TOO (fs/namei.c, may_create_in_sticky:
   # "we don't own the file" -> -EACCES). A plain `>>` or `tee -a` therefore fails
-  # EACCES, every pre-admission and promotion dies, and the CLI only prints
-  # `pre-admission : NOT created (…)` and runs the ceremony anyway — so it
-  # surfaces later as an unreachable peer. Creating the temp file in the SAME
+  # EACCES, every pre-admission and promotion dies, and (before the CLI was made
+  # to stop on it) the failure surfaced later as an unreachable peer rather than
+  # at the point of refusal. Creating the temp file in the SAME
   # directory and renaming it over the ACL never OPENS the target, so
   # protected_regular does not apply and the write succeeds where `>>` failed.
 
@@ -186,6 +210,47 @@ main() {
   [ -d "$DROPIN_DIR" ] || die "$DROPIN_DIR does not exist — is FIPS installed on this host?"
   [ -d "$(dirname "$ACL")" ] || die "$(dirname "$ACL") does not exist — is FIPS installed on this host?"
 
+  # PRECONDITIONS — THE HOST IS VERIFIED BEFORE ANYTHING IS WRITTEN. A drop-in is
+  # only half the story: it reaches the kernel only if the baseline table is
+  # loaded, and a SYN reaches the listener only if the host firewall admits the
+  # mesh interface. Both are checked HERE, before the ACL or the drop-in is
+  # touched, so a refused call changes nothing on disk. Neither check remediates:
+  # the remedy is named and the helper exits non-zero.
+
+  # 1. THE BASELINE MUST BE LIVE IN THE KERNEL. When /etc/fips/fips.nft exists
+  # this host drives its mesh ACL through the `inet fips` table. If that table is
+  # not loaded — fips-firewall.service disabled or inactive — the per-peer
+  # drop-in is only a file on disk and never reaches the kernel, so the port
+  # stays closed while every status command reads green. That is the exact
+  # silent-closed-port failure this helper exists to make impossible.
+  if [ -e "$BASELINE" ]; then
+    "$NFT" list table inet fips >/dev/null 2>&1 ||
+      die "the 'inet fips' table is NOT loaded (fips-firewall.service is not active) — the drop-in would never reach the kernel; run: systemctl enable --now fips-firewall.service"
+  fi
+
+  # 2. THE HOST FIREWALL MUST ADMIT THE MESH INTERFACE. ufw's default-deny drops
+  # every inbound SYN on fips0 before the fips table ever sees it, so a port the
+  # ACL opens still reads closed to the peer (the `[UFW BLOCK] IN=fips0 …` line).
+  # If ufw is absent or inactive this is skipped silently; if it is active, a
+  # rule admitting the interface is required and its absence is fatal. Again:
+  # named, never applied.
+  if command -v "$UFW" >/dev/null 2>&1; then
+    local ufw_status ufw_active ufw_iface_rules
+    ufw_status="$("$UFW" status 2>/dev/null)" || ufw_status=""
+    ufw_active="$(printf '%s\n' "$ufw_status" | grep -iE '^status:[[:space:]]*active' || true)"
+    if [ -n "$ufw_active" ]; then
+      # A rule that admits the interface reads like `Anywhere on fips0 ALLOW
+      # Anywhere`; require the interface token and ALLOW on the SAME line.
+      ufw_iface_rules="$(printf '%s\n' "$ufw_status" | grep -E "on[[:space:]]+$FIPS_IFACE([[:space:]]|\$)" || true)"
+      case "$ufw_iface_rules" in
+        *ALLOW*) : ;;
+        *)
+          die "ufw is active but has no rule admitting the mesh interface $FIPS_IFACE — inbound SYNs on $FIPS_IFACE are dropped; run: ufw allow in on $FIPS_IFACE"
+          ;;
+      esac
+    fi
+  fi
+
   # ATOMIC ADD — a temp file in the SAME directory, then a rename over the ACL.
   # Never an in-place append: an entry for another peer must survive untouched,
   # and (see the note at the top of main) an append is refused EACCES by
@@ -239,6 +304,26 @@ main() {
   else
     warn "cannot read $BASELINE: could not confirm it includes $DROPIN_DIR/*.nft (a drop-in it does not include never loads)"
   fi
+
+  # POST-WRITE VERIFICATION — THE PORT MUST BE LIVE IN THE KERNEL, NOT JUST ON
+  # DISK. The include warning above is a hint; this is the proof. A drop-in the
+  # baseline never includes, or that fips-firewall.service has not (re)loaded, is
+  # a silent no-op: the port stays closed and every status command still reads
+  # green. So read the LIVE ruleset back and require each port's accept rule to be
+  # present. nft normalises whitespace, so match on the derived address and the
+  # port, not on the exact spacing. A port whose rule is not live is named, the
+  # drop-in THIS invocation wrote is removed, and the call fails — `admitted` is
+  # never printed for a closed port.
+  local live
+  live="$("$NFT" list table inet fips 2>/dev/null)" || live=""
+  for p in "${ports[@]}"; do
+    local live_rule
+    live_rule="$(printf '%s\n' "$live" | grep -E "ip6[[:space:]]+saddr[[:space:]]+$derived/128[[:space:]]+tcp[[:space:]]+dport[[:space:]]+$p[[:space:]]+accept" || true)"
+    if [ -z "$live_rule" ]; then
+      rm -f "$dropin"
+      die "port $p is NOT live in the 'inet fips' table: no 'ip6 saddr $derived/128 tcp dport $p accept' rule reached the kernel — removed $dropin (is $BASELINE included, and is fips-firewall.service active?)"
+    fi
+  done
 
   printf 'fips-allow-peer: admitted %s -> %s (%s)\n' "$npub" "$dropin" "${ports[*]}"
 }

@@ -33,6 +33,7 @@ package main
 // COMPILE. That is stated as compile-level evidence, not behavioural evidence.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -1004,5 +1005,104 @@ func TestFIPSPreAdmissionReaperLoopRevokesOnExpiry(t *testing.T) {
 	}
 	if got := m.PreAdmissions(); len(got) != 0 {
 		t.Fatalf("an expired entry is still recorded: %+v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// A FAILED PRE-ADMISSION IS FATAL. The ceremony dials the peer over the mesh,
+// so with its ceremony port closed the attempt can only time out: a silent
+// 90-minute retry loop that every status command reads as green is worse than a
+// hard stop. Both call sites must return the named reason instead of printing a
+// warning and running the ceremony anyway.
+
+// The ACCEPT side: a pre-admission the helper cannot create fails the command
+// with fips_preadmission_unusable, and the DKG never runs.
+func TestPairAcceptFailsWhenThePreAdmissionCannotBeCreated(t *testing.T) {
+	f := newFakeFIPS()
+	h := newFakeAllowPeer(t)
+	npub := fipsTestNPub(t)
+	// The helper refuses this npub, so startCeremonyPreAdmission cannot produce
+	// the entry the ceremony needs.
+	h.failOn = npub
+	home := t.TempDir()
+	var ran bool
+	opts := pairAcceptOpts{
+		Home: home, DKGAddr: "127.0.0.1:7201", DKGDeadline: time.Minute, DKGAttempts: 1,
+		RunDKG: func(pairDKGOpts) (dkgRunResult, error) {
+			ran = true
+			return dkgRunResult{}, errors.New("the ceremony must not run when the pre-admission failed")
+		},
+		PreAdmit: ceremonyPreAdmitOpts{
+			Enabled: true, ACL: h.acl, FIPSCtl: "fipsctl",
+			AllowPeer: "/usr/local/sbin/fips-allow-peer",
+			PreFile:   filepath.Join(home, "config", "fips_preadmissions.json"),
+			Run:       (&dualRunner{fips: f, helper: h}).run,
+		},
+	}
+	req := &PendingPairRequest{
+		RequestID: strings.Repeat("cd", 32), RosterPubkey: strings.Repeat("ab", 32),
+		FIPSNpub: npub, ValidatorName: "joiner", DKGAddr: "127.0.0.1:7202",
+		RespondsTo: strings.Repeat("ef", 32),
+	}
+	_, _, err := pairAcceptGroupKey(opts, req, io.Discard)
+	if !errors.Is(err, ErrFIPSPreAdmissionUnusable) {
+		t.Fatalf("a failed pre-admission did not fail the accept with fips_preadmission_unusable: %v", err)
+	}
+	if !strings.Contains(err.Error(), "fips_preadmission_unusable") {
+		t.Fatalf("the operator cannot see the named reason: %v", err)
+	}
+	if ran {
+		t.Fatal("the ceremony ran even though the pre-admission failed")
+	}
+}
+
+// The REQUEST side: the same rule, and the same named reason.
+func TestPairRequestFailsWhenThePreAdmissionCannotBeCreated(t *testing.T) {
+	h := newPairHomes(t)
+	relay := &pairRecorder{}
+	// A announces with its ceremony address, so B has a peer to admit.
+	if err := runPairAnnounce(pairAnnounceOpts{
+		KeyPath: h.aKeyPath, FIPSNpub: h.aNpub, Home: h.aHome,
+		ValidatorName: "validator-a", Relay: "ws://relay.example", At: tNow,
+		P2PAddr: "127.0.0.2:26656", DKGAddr: "127.0.0.2:7201",
+	}, io.Discard, relay.publish, nil); err != nil {
+		t.Fatalf("pair-announce: %v", err)
+	}
+	announce, err := ParsePairAnnounce(&relay.snapshot()[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	fake := newFakeFIPS()
+	helper := newFakeAllowPeer(t)
+	// The helper refuses the announcer's npub, so no entry can be produced.
+	helper.failOn = h.aNpub
+	var ran bool
+	fetch := func(context.Context, string) ([]PendingPair, error) {
+		return PendingPairs(relay.snapshot()), nil
+	}
+	err = runPairRequest(pairRequestOpts{
+		KeyPath: h.bKeyPath, FIPSNpub: h.bNpub, Home: h.bHome, ValidatorName: "validator-b",
+		RespondsTo: announce.ID, Relay: "ws://relay.example", NodeURL: "http://node",
+		At: tNow + 1, Wait: true, WaitInterval: time.Millisecond, WaitTimeout: 5 * time.Second,
+		P2PAddr: "127.0.0.3:26666", DKGAddr: "127.0.0.3:7201",
+		RunDKG: func(pairDKGOpts) (dkgRunResult, error) {
+			ran = true
+			return dkgRunResult{}, errors.New("the ceremony must not run when the pre-admission failed")
+		},
+		PreAdmit: ceremonyPreAdmitOpts{
+			Enabled: true, ACL: helper.acl, FIPSCtl: "fipsctl",
+			AllowPeer: "/usr/local/sbin/fips-allow-peer",
+			PreFile:   filepath.Join(h.bHome, "config", "fips_preadmissions.json"),
+			Run:       (&dualRunner{fips: fake, helper: helper}).run,
+		},
+	}, io.Discard, relay.publish, fetch)
+	if !errors.Is(err, ErrFIPSPreAdmissionUnusable) {
+		t.Fatalf("a failed pre-admission did not fail the request with fips_preadmission_unusable: %v", err)
+	}
+	if !strings.Contains(err.Error(), "fips_preadmission_unusable") {
+		t.Fatalf("the operator cannot see the named reason: %v", err)
+	}
+	if ran {
+		t.Fatal("the ceremony ran even though the pre-admission failed")
 	}
 }

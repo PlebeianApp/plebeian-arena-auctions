@@ -115,6 +115,14 @@ var (
 	// ErrFIPSPreAdmissionWrite: the helper could not be run. Nothing this run
 	// added is left behind.
 	ErrFIPSPreAdmissionWrite = errors.New("fips_preadmission_write")
+	// ErrFIPSPreAdmissionUnusable: the CALLER asked for a pre-admission and the
+	// mechanism could not produce one (the helper failed, the mesh is not
+	// enforcing, the record file is unusable). It is FATAL to the ceremony that
+	// requested it: the ceremony dials the peer over the mesh, so with the port
+	// closed the attempt can only time out. It is distinct from
+	// ErrFIPSPreAdmissionRefused (the request itself was not one this code will
+	// act on) and it carries the helper's own reason alongside it.
+	ErrFIPSPreAdmissionUnusable = errors.New("fips_preadmission_unusable")
 )
 
 // fipsPreAdmissionCeiling is the hard cap on ONE renewal cycle. It is no
@@ -959,7 +967,12 @@ func startCeremonyPreAdmission(opts ceremonyPreAdmitOpts, npub, name, memberPubk
 		Port: port, Window: window, Why: why, Intent: intent,
 	})
 	if err != nil {
-		return nil, err
+		// The caller asked for a pre-admission and the mechanism could not
+		// produce one. That is FATAL to the ceremony (see the call sites): the
+		// ceremony dials the peer over the mesh, and with the port closed the
+		// attempt can only time out. The sentinel names the reason; the
+		// helper's own text is kept after it.
+		return nil, fmt.Errorf("%w: %v", ErrFIPSPreAdmissionUnusable, err)
 	}
 	if out != nil {
 		fmt.Fprintf(out, "pre-admission   : %s (%s) for the CEREMONY PORT %d ONLY, renewed while intent %s is live (next window ends %s)\n",
