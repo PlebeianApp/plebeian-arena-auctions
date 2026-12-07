@@ -310,15 +310,70 @@ main() {
   # baseline never includes, or that fips-firewall.service has not (re)loaded, is
   # a silent no-op: the port stays closed and every status command still reads
   # green. So read the LIVE ruleset back and require each port's accept rule to be
-  # present. nft normalises whitespace, so match on the derived address and the
-  # port, not on the exact spacing. A port whose rule is not live is named, the
-  # drop-in THIS invocation wrote is removed, and the call fails — `admitted` is
-  # never printed for a closed port.
+  # present. A port whose rule is not live is named, the drop-in THIS invocation
+  # wrote is removed, and the call fails — `admitted` is never printed for a
+  # closed port.
+  #
+  # WHY THE MATCH TOLERATES A MISSING /128: nft CANONICALISES A HOST PREFIX AWAY.
+  # The drop-in we just wrote says `ip6 saddr <derived>/128 tcp dport <p> accept`,
+  # but the LIVE kernel prints a /128 host match WITHOUT the prefix — `nft list
+  # table inet fips` shows `ip6 saddr <derived> tcp dport <p> accept`, and on the
+  # host this was measured on `nft list table inet fips | grep -c '/128'` is 0.
+  # Demanding the drop-in's literal `<derived>/128` was therefore a FALSE
+  # NEGATIVE: a legitimately open port read as closed, a valid pre-admission died
+  # with `fips_preadmission_unusable`, and pairing broke outright. So the prefix is
+  # OPTIONAL in the direct match below; and because two hosts can spell the SAME
+  # address differently (`fddf:9493:067e:…` vs `fddf:9493:67e:…`) a fallback
+  # compares the NORMALISED address (no /128, no leading zeros inside a hextet,
+  # lowercased) against the live rule, still PINNED to the same port so a
+  # different port, a different address or a bare `accept` never satisfies it.
+  # nft normalises whitespace (it emits tabs), so both matches stay
+  # whitespace-tolerant — match on the derived address and the port, never on the
+  # exact spacing.
+  #
+  # normalise_ip6 is the fallback's comparison form: strip a trailing /<prefix>,
+  # lowercase, and strip leading zeros inside each hextet (`067e` -> `67e`), so
+  # only the address's VALUE is compared, never its spelling.
+  normalise_ip6() {
+    local s="$1" out="" hextet
+    local -a hextets=()
+    s="${s%%/*}"
+    s="$(printf '%s' "$s" | tr 'A-F' 'a-f')"
+    IFS=':' read -r -a hextets <<<"$s"
+    for hextet in "${hextets[@]}"; do
+      hextet="${hextet#"${hextet%%[!0]*}"}"
+      [ -n "$hextet" ] || hextet="0"
+      out="${out:+$out:}$hextet"
+    done
+    printf '%s' "$out"
+  }
+
   local live
   live="$("$NFT" list table inet fips 2>/dev/null)" || live=""
   for p in "${ports[@]}"; do
+    # Direct match: the exact rule, accepting EITHER the drop-in's literal
+    # `<derived>/128` OR nft's canonicalised prefix-less `<derived>` — tabs or
+    # spaces between tokens.
     local live_rule
-    live_rule="$(printf '%s\n' "$live" | grep -E "ip6[[:space:]]+saddr[[:space:]]+$derived/128[[:space:]]+tcp[[:space:]]+dport[[:space:]]+$p[[:space:]]+accept" || true)"
+    live_rule="$(printf '%s\n' "$live" | grep -E "ip6[[:space:]]+saddr[[:space:]]+$derived(/128)?[[:space:]]+tcp[[:space:]]+dport[[:space:]]+$p[[:space:]]+accept" || true)"
+    if [ -z "$live_rule" ]; then
+      # Fallback: the address is spelled differently, so compare NORMALISED forms
+      # on the SAME port. Parse each live `ip6 saddr <addr>[/<prefix>] tcp dport
+      # <port> accept` rule and require BOTH the port AND the normalised address
+      # to be equal — a different port, a different address or a bare `accept`
+      # line can never pass.
+      local want_addr line live_addr live_port
+      want_addr="$(normalise_ip6 "$derived")"
+      while IFS= read -r line; do
+        [[ "$line" =~ ^[[:space:]]*ip6[[:space:]]+saddr[[:space:]]+([0-9a-fA-F:]+)(/[0-9]+)?[[:space:]]+tcp[[:space:]]+dport[[:space:]]+([0-9]+)[[:space:]]+accept[[:space:]]*$ ]] || continue
+        live_addr="${BASH_REMATCH[1]}"
+        live_port="${BASH_REMATCH[3]}"
+        if [ "$live_port" = "$p" ] && [ "$(normalise_ip6 "$live_addr")" = "$want_addr" ]; then
+          live_rule="$line"
+          break
+        fi
+      done <<<"$live"
+    fi
     if [ -z "$live_rule" ]; then
       rm -f "$dropin"
       die "port $p is NOT live in the 'inet fips' table: no 'ip6 saddr $derived/128 tcp dport $p accept' rule reached the kernel — removed $dropin (is $BASELINE included, and is fips-firewall.service active?)"
