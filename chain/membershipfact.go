@@ -104,6 +104,14 @@ var (
 	// inconsistent tags. The tx path verifies the event signature before this
 	// parser runs (decodeTx -> ev.Verify).
 	ErrMembershipBadSchema = errors.New("membership_bad_schema")
+	// ErrMembershipApprovalDigestVersion: an approval was made over a DIFFERENT
+	// COVERAGE VERSION of the admission digest -- a validator on an older
+	// binary signed a SMALLER byte set under an older domain tag. It is
+	// fail-closed (the approval is REFUSED, never accepted) and NAMED, so a
+	// mixed-version round says WHY instead of surfacing an opaque signature
+	// mismatch. The round must be re-run once every validator is on the
+	// current binary. See membershipApprovalDomain / legacyAdmissionDigest.
+	ErrMembershipApprovalDigestVersion = errors.New("membership_approval_digest_version")
 )
 
 // MembershipApproval is one current roster member's signature over the fact's
@@ -116,7 +124,36 @@ type MembershipApproval struct {
 // membershipApprovalDomain separates this digest from every other 32-byte value
 // a validator is asked to sign, so a signature made here can never be replayed
 // as a signature made elsewhere in the protocol.
-const membershipApprovalDomain = "arena.membership.approval.v1"
+//
+// IT IS VERSIONED, AND THE VERSION IS PART OF THE SIGNED BYTES. The tag MUST be
+// bumped whenever the COVERAGE of the digest changes -- when a field joins
+// membershipAdmission, or when a field of a type it EMBEDS (ValidatorKey) is
+// added, because embedding puts the whole member in the covered set. `v1`
+// covered an admission whose members carried no `fipsNpub`; this binary's
+// coverage includes it (ValidatorKey.FIPSNpub, inside `members`), so the tag is
+// `v2`. A validator on an older binary signs a DIFFERENT digest over a SMALLER
+// byte set and its approval cannot verify here.
+//
+// BUMPING THE TAG CHANGES EVERY DIGEST, so any in-flight approval round must be
+// RE-RUN. That is a real cost and it is paid deliberately: the owner has ruled
+// that nothing is settled on mainnet and that wiping is preferred to migrating,
+// so a hard bump is the right trade rather than carrying two coverage versions
+// forever. It is still a round-invalidating change -- say so, do not bury it.
+//
+// WHY THE TAG, AND NOT A COMMENT. A tag that does not move when the covered
+// byte set moves is a tag that LIES, and the failure it hides is SILENT: an
+// approval made over the smaller set simply does not verify, and the operator
+// sees only membership_approval_incomplete with no version signal. The tag is
+// the version marker; legacyMembershipApprovalDomain below is what lets the
+// refusal NAME the mismatch (ErrMembershipApprovalDigestVersion) instead of
+// printing an opaque signature failure.
+const membershipApprovalDomain = "arena.membership.approval.v2"
+
+// legacyMembershipApprovalDomain is the tag a validator from BEFORE `fipsNpub`
+// joined ValidatorKey used. It exists ONLY so a mixed-version round can be
+// REFUSED BY NAME; a signature over the digest it tags is NEVER accepted. See
+// legacyAdmissionDigest.
+const legacyMembershipApprovalDomain = "arena.membership.approval.v1"
 
 // admissionDigest returns the 32 bytes every approval signs -- the canonical
 // admission digest of the fact's PAYLOAD (review FIX 1, spec §7.5).
@@ -189,6 +226,44 @@ func (c *MembershipFactContent) admissionDigest() ([]byte, error) {
 	}
 	h := sha256.New()
 	h.Write([]byte(membershipApprovalDomain))
+	h.Write(body)
+	return h.Sum(nil), nil
+}
+
+// legacyAdmissionDigest is the digest a validator from BEFORE `fipsNpub` joined
+// ValidatorKey computed: the same declared field list in the same order, but
+// with every member's FIPS identity OMITTED (the field did not exist in its
+// ValidatorKey, so its JSON carried none) and under the `v1` tag.
+//
+// IT EXISTS TO NAME A REFUSAL, NEVER TO ACCEPT ONE. checkApprovals reaches it
+// only AFTER the current digest has failed to verify a signature, and a
+// signature that verifies here is still REFUSED -- with
+// ErrMembershipApprovalDigestVersion, which says what actually happened. That is
+// the whole fix for review §1/M6: the coverage change is now DETECTABLE, so a
+// mixed-version round produces a named refusal instead of the opaque "did not
+// sign this admission", and an operator is told to re-run the round once every
+// validator is on the current binary.
+func (c *MembershipFactContent) legacyAdmissionDigest() ([]byte, error) {
+	legacy := make([]ValidatorKey, len(c.Members))
+	for i, m := range c.Members {
+		m.FIPSNpub = "" // omitempty drops it, reproducing the old encoding
+		legacy[i] = m
+	}
+	body, err := json.Marshal(membershipAdmission{
+		Schema:      MembershipFactSchema,
+		CohortID:    c.CohortID,
+		Members:     legacy,
+		Threshold:   c.Threshold,
+		Max:         c.Max,
+		GroupKey:    c.GroupKey,
+		FrostPublic: c.FrostPublic,
+		RequestID:   c.RequestID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	h := sha256.New()
+	h.Write([]byte(legacyMembershipApprovalDomain))
 	h.Write(body)
 	return h.Sum(nil), nil
 }
@@ -531,6 +606,15 @@ func (c *MembershipFactContent) checkFrostPublic() error {
 // point of carrying the set in the fact. The digest is what binds the approval
 // to the payload it authorises -- see admissionDigest for the break that made
 // that necessary.
+//
+// A SIGNATURE OVER A DIFFERENT COVERAGE VERSION IS REFUSED BY NAME. The digest
+// is versioned (membershipApprovalDomain) and its coverage changed when
+// `fipsNpub` joined ValidatorKey, so an approval from an older binary does not
+// verify here. Rather than report that as a bare "did not sign this admission",
+// the check recomputes the previous coverage's digest and, when the signature
+// verifies over THAT, refuses with ErrMembershipApprovalDigestVersion -- which
+// names the cause and tells the operator to re-run the round. Fail-closed
+// either way: the legacy digest is never an acceptance path.
 func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) error {
 	if len(roster) == 0 {
 		if len(c.Approvals) != 0 {
@@ -554,6 +638,17 @@ func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) e
 			return fmt.Errorf("%w: %s approved twice", ErrMembershipApprovalIncomplete, a.Pubkey)
 		}
 		if !schnorrVerifyHash(digest, a.Pubkey, a.Sig) {
+			// NAME THE MIXED-VERSION CASE. A signature that does not verify
+			// over THIS coverage may still verify over the PRE-fipsNpub
+			// coverage -- which is not a bad signature but a validator on an
+			// older binary. Compute the legacy digest only to SAY SO; it is
+			// never an acceptance path, and a signature over it is REFUSED
+			// (review §1/M6: the coverage change must be detectable, not
+			// silent). See legacyAdmissionDigest.
+			if legacy, lerr := c.legacyAdmissionDigest(); lerr == nil && schnorrVerifyHash(legacy, a.Pubkey, a.Sig) {
+				return fmt.Errorf("%w: approval from %s was made over the %s admission digest (coverage without fipsNpub); this node requires %s, so a validator is running an older binary and the round must be re-run (request %s)",
+					ErrMembershipApprovalDigestVersion, a.Pubkey, legacyMembershipApprovalDomain, membershipApprovalDomain, c.RequestID)
+			}
 			return fmt.Errorf("%w: %s did not sign this admission (request %s)", ErrMembershipApprovalIncomplete, a.Pubkey, c.RequestID)
 		}
 		seen[a.Pubkey] = true

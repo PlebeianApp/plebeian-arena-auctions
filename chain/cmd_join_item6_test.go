@@ -331,7 +331,7 @@ func TestItem6JoinDigestIsNotTheRelayRoundsSignatureDomain(t *testing.T) {
 	}
 
 	// THE TRAP. The relay approval (round 1) is a signature over the Nostr
-	// event id; the fact's approval is over SHA-256("arena.membership.approval.v1"
+	// event id; the fact's approval is over SHA-256("arena.membership.approval.v2"
 	// || admission JSON). They must NOT be interchangeable.
 	relay, relayEvent := j.approval(t, j.roster[0].Pubkey, tNow+1)
 	if schnorrVerifyHash(digest, relay.Approver, relay.Event.Sig) {
@@ -418,6 +418,53 @@ func TestItem6JoinFactRefusesTheRelayRoundAndLeavesStateByteIdentical(t *testing
 	afterParams, _ := json.Marshal(j.state.Params)
 	if !bytes.Equal(beforeParams, afterParams) {
 		t.Fatalf("a refused fact changed json.Marshal(Params):\n before %s\n after  %s", beforeParams, afterParams)
+	}
+}
+
+// TestItem6JoinFactRefusesAMixedVersionRoundByName pins review §1/M6 on the CLI
+// path. A round signed under the OLD admission-digest domain (`v1`) cannot
+// verify here, and `arena joinfact` must say WHY -- a validator is running an
+// older binary -- rather than reporting the generic
+// `join_approval_not_over_admission`, which sends the operator hunting for a
+// round-1/round-2 mix-up that is not there.
+func TestItem6JoinFactRefusesAMixedVersionRoundByName(t *testing.T) {
+	j := newJoinFixture(t)
+	c := j.defaultFactContent(t)
+	c.RequestID = j.request.ID
+	payload := admissionPayloadFile(t, t.TempDir(), "payload.json", c)
+
+	// What a validator on a pre-fipsNpub binary signed: the v1 digest.
+	legacy, err := c.legacyAdmissionDigest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var approvalPaths []string
+	for i, m := range j.roster {
+		sig, err := schnorr.Sign(j.keys[m.Pubkey], legacy)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, _ := json.Marshal(MembershipApproval{Pubkey: m.Pubkey, Sig: hex.EncodeToString(sig.Serialize())})
+		path := filepath.Join(t.TempDir(), fmt.Sprintf("legacy-%d.json", i))
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		approvalPaths = append(approvalPaths, path)
+	}
+
+	keyPath := filepath.Join(t.TempDir(), "v1.json")
+	writeVerdictKeyFile(t, keyPath, j.keys[j.roster[0].Pubkey])
+	submit := NewMemorySubmitter()
+	var out bytes.Buffer
+	err = runJoinFact(joinFactOpts{
+		KeyPath: keyPath, PayloadPath: payload, ApprovalPaths: approvalPaths,
+		AnchorHeight: j.anchor, AnchorHash: j.hash, Submit: true, At: tNow,
+	}, &out, submit)
+	if !errors.Is(err, ErrMembershipApprovalDigestVersion) {
+		t.Fatalf("a mixed-version round: err = %v, want %v", err, ErrMembershipApprovalDigestVersion)
+	}
+	if len(submit.Submissions()) != 0 {
+		t.Fatalf("a refused fact was still submitted")
 	}
 }
 

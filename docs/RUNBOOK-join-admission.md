@@ -500,10 +500,17 @@ days, so the submitter chooses the anchor afterwards.
 Those group-key and `frostPublic` values **do not exist until the ceremony has finished**,
 so the two sets are over a **different signature domain**: one is a Nostr event signature
 over the event id, the other is a BIP-340 signature over
-`SHA-256("arena.membership.approval.v1" ‖ admission JSON)`. Paste the 1456 approvals into
+`SHA-256("arena.membership.approval.v2" ‖ admission JSON)`. Paste the 1456 approvals into
 the fact and the chain refuses it with `membership_approval_incomplete: … did not sign this
 admission`; `arena joinfact` refuses them earlier, by name
 (`join_approval_not_over_admission`), rather than spending a block to find out.
+
+The tag is **versioned**: it is `v2` because the covered byte set gained `fipsNpub`
+(`members[].fipsNpub`). Bumping it changed **every** digest, so a round signed before the
+bump must be **re-run**. Such a round is refused by name —
+`membership_approval_digest_version` (from `arena joinfact`, and from the chain) — rather
+than as an opaque signature mismatch, so a mixed-version round says *why* it failed instead
+of looking like a corrupted approval.
 
 The submitter writes **one** payload file and distributes **the same bytes** to every
 validator. The member list order is part of the digest, so do not reorder it:
