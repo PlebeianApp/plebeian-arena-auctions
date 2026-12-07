@@ -382,9 +382,10 @@ func TestThePreAdmissionWindowIsNotTheDKGDeadline(t *testing.T) {
 		IntentFile: intents,
 		PreAdmit: ceremonyPreAdmitOpts{
 			Enabled: true, ACL: h.acl, FIPSCtl: "fipsctl",
-			AllowPeer: "/usr/local/sbin/fips-allow-peer",
-			PreFile:   filepath.Join(home, "config", "fips_preadmissions.json"),
-			Run:       (&dualRunner{fips: f, helper: h}).run,
+			AllowPeer:  "/usr/local/sbin/fips-allow-peer",
+			PreFile:    filepath.Join(home, "config", "fips_preadmissions.json"),
+			LocalIndex: 1,
+			Run:        (&dualRunner{fips: f, helper: h}).run,
 		},
 	}
 	req := &PendingPairRequest{

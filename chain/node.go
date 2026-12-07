@@ -500,6 +500,11 @@ func cmdNode(args []string) {
 		// reconciles it after every committed block, and the startup pass below
 		// covers a restart that happens after the fact already committed.
 		app.fips = NewFIPSMesh(*fipsACL, *fipsCtl)
+		// THIS NODE'S OWN VALIDATOR NUMBER. A promotion opens THIS host's
+		// listener ports for the peer's source address, so the mesh must know
+		// which validator it is — the same -i the CometBFT and mesh binds use.
+		// It is the LOCAL index, never a promoted member's.
+		app.fips.LocalIndex = *idx
 		// RULING §10: the SAME client carries the port-scoped pre-admission and
 		// its promotion, and the node is the long-lived half of the time box —
 		// the ceremony CLI may be killed, the record file and this reaper are

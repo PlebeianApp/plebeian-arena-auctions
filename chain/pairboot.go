@@ -182,6 +182,7 @@ func buildPairParams(in pairParamsIn) (Params, error) {
 	roster := make([]ValidatorKey, 0, len(in.Parties))
 	names := make([]string, 0, len(in.Parties))
 	seen := map[string]bool{}
+	seenFIPS := map[string]bool{}
 	for i, p := range in.Parties {
 		if !lowerHex(p.RosterPubkey, 64) {
 			return Params{}, fmt.Errorf("%w: roster pubkey %q of party %d is not 64 lowercase hex", ErrPairParamsMissing, p.RosterPubkey, i)
@@ -193,14 +194,30 @@ func buildPairParams(in pairParamsIn) (Params, error) {
 		if !lowerHex(p.ConsensusPubkey, 64) {
 			return Params{}, fmt.Errorf("%w: consensus pubkey %q of party %d is not 64 lowercase hex", ErrPairParamsMissing, p.ConsensusPubkey, i)
 		}
+		// The party's OWN FIPS npub, committed as ValidatorKey.FIPSNpub below.
+		// It is the ONLY value the FIPS admission path admits a member by
+		// (fipsadmission.go, committedFIPSMembership), so a genesis that leaves
+		// it empty -- or malformed -- commits an admit set nothing can promote:
+		// the pair forms a chain whose p2p/mesh ports stay dropped forever. It
+		// is refused BY NAME here rather than committed silently.
+		if err := validateNPub(p.FIPSNpub); err != nil {
+			return Params{}, fmt.Errorf("%w: fips npub %q of party %d is not a usable npub: %v", ErrPairParamsMissing, p.FIPSNpub, i, err)
+		}
 		if seen[p.RosterPubkey] {
 			return Params{}, fmt.Errorf("%w: the two parties name the same roster key %s", ErrPairParamsMissing, p.RosterPubkey)
 		}
 		seen[p.RosterPubkey] = true
+		// The same mesh identity on both members is the same defect as an empty
+		// one: one of them can never be admitted, and the membership fact
+		// refuses a npub named by two members (membershipfact.go, checkMembers).
+		if seenFIPS[p.FIPSNpub] {
+			return Params{}, fmt.Errorf("%w: the two parties name the same fips npub %s", ErrPairParamsMissing, p.FIPSNpub)
+		}
+		seenFIPS[p.FIPSNpub] = true
 		if err := checkPairValidatorName(p.Name); err != nil {
 			return Params{}, err
 		}
-		roster = append(roster, ValidatorKey{Pubkey: p.RosterPubkey, Name: p.Name, Index: i + 1, ConsensusPubkey: p.ConsensusPubkey})
+		roster = append(roster, ValidatorKey{Pubkey: p.RosterPubkey, Name: p.Name, Index: i + 1, ConsensusPubkey: p.ConsensusPubkey, FIPSNpub: p.FIPSNpub})
 		names = append(names, p.Name)
 	}
 	params := Params{

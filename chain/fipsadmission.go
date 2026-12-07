@@ -134,6 +134,16 @@ type FIPSAdmissionStatus struct {
 type FIPSMesh struct {
 	ACLPath string
 	FIPSCtl string
+	// LocalIndex is THIS host's OWN 1-based validator number — the same `-i`
+	// the node binds its listeners with and the pairing CLI runs against. The
+	// promotion drop-in the helper writes is (THIS host, PEER source)-scoped
+	// (`ip6 saddr <peer-derived>/128 tcp dport <port>` on this host), so the
+	// dports it opens MUST be the ports THIS host binds; they are derived from
+	// this index, never from the promoted member's. Zero means the process
+	// never learned its own number, and a promotion that needs it is REFUSED
+	// rather than defaulted — a wrong port set blocks the mesh and the chain
+	// SILENTLY (see promoteCommittedLocked).
+	LocalIndex int
 	// Run is the exec seam. Production leaves it nil (exec.Command); tests
 	// inject a fake so no real fipsctl or root-owned file is touched.
 	Run func(name string, args ...string) ([]byte, error)

@@ -214,8 +214,13 @@ signed envelope: being able to reach the port is not an identity).
   path of the ceremony.
 - **Promotion.** When the committed membership fact lands, the committed roster's
   member is seen by `Reconcile` with a pre-admission record, and the entry is
-  promoted to the **full** port set its committed index implies (mesh HTTP +
-  CometBFT p2p). Nothing else promotes: not a pairing request, not a flag.
+  promoted to the **full** port set — but the ports opened are **this host's own
+  listeners** (mesh HTTP + CometBFT p2p), derived from **this host's** validator
+  index (`-i`), keyed to the peer's derived source address. The drop-in is
+  `(this host, peer source)`-scoped, so the dports must be what this host binds;
+  the promoted member's index names the *peer's* slots and would open ports this
+  host does not listen on. Nothing else promotes: not a pairing request, not a
+  flag.
 
 **The privilege.** The validator is not root and does not write `fips.d/` itself.
 It runs ONE single-purpose helper, with the npub validated by the helper's own

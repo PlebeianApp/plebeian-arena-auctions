@@ -354,14 +354,17 @@ func findPreRec(recs []preAdmissionRecord, npub string) int {
 	return -1
 }
 
-// fullMemberPorts is the port set a COMMITTED member's index implies — the mesh
-// HTTP/FROST port and the CometBFT p2p port for that index, exactly the ports a
-// hand-written `peer-<x>.nft` opens for a full member. It is derived from
-// committed state, never from a caller, and a roster entry with no usable index
-// is refused rather than guessed.
+// fullMemberPorts is the port set a validator INDEX implies — the mesh
+// HTTP/FROST port and the CometBFT p2p port that validator binds, exactly the
+// ports a hand-written `peer-<x>.nft` opens for a full member. It is the SAME
+// arithmetic the node binds its listeners with: httpPort(i)/p2pPort(i) over
+// i = index-1 (node.go), so the derived set and the listeners can never
+// diverge. At the promotion site it is called with THIS host's own index, so
+// the set it returns is this host's own listeners; a value with no usable
+// index is refused rather than guessed.
 func fullMemberPorts(index int) ([]int, error) {
 	if index < 1 {
-		return nil, fmt.Errorf("%w: the committed roster names index %d, so the full port set cannot be derived (refusing to guess)", ErrFIPSPreAdmissionRefused, index)
+		return nil, fmt.Errorf("%w: validator index %d names no slot, so the full port set cannot be derived (refusing to guess)", ErrFIPSPreAdmissionRefused, index)
 	}
 	return []int{httpPort(index - 1), p2pPort(index - 1)}, nil
 }
@@ -841,10 +844,22 @@ func (m *FIPSMesh) PreAdmissions() []FIPSPreAdmissionStatus {
 
 // promoteCommittedLocked is §10.2 item 4 and the ONLY path from a temporary
 // entry to a permanent one. It is called from Reconcile with COMMITTED Params
-// and the member's committed index; the ports come from that index, never from
-// the caller. A member with no pre-admission is untouched: the firewall
-// drop-in for a member who never ran a pre-admission stays operator-owned,
-// exactly as it is today.
+// and the member's committed index. A member with no pre-admission is untouched:
+// the firewall drop-in for a member who never ran a pre-admission stays
+// operator-owned, exactly as it is today.
+//
+// THE PORTS ARE THIS HOST'S OWN, NOT THE MEMBER'S. The drop-in the helper writes
+// is (THIS host, PEER source)-scoped — `ip6 saddr <peer-derived>/128 tcp dport
+// <port>` on this host — so its dports must be the ports THIS host listens on:
+// the mesh HTTP/FROST port and the CometBFT p2p port this host binds, derived
+// from THIS host's own validator index (m.LocalIndex), the same arithmetic the
+// node binds with. The MEMBER's index names the PEER's slots; using it here
+// opens ports this host has no listener on AND none of the ports the peer
+// dials, so the mesh HTTP/FROST and CometBFT p2p traffic the promotion exists to
+// carry never crosses — a SILENT block (a transport-level probe still reports
+// the session up, so nothing surfaces it). member.Index is therefore only a
+// VALIDITY CHECK: a member with no committed index has no committed slot, so the
+// promotion is refused rather than guessed.
 func (m *FIPSMesh) promoteCommittedLocked(member ValidatorKey) error {
 	recs, err := m.readPreFile()
 	if err != nil {
@@ -854,7 +869,14 @@ func (m *FIPSMesh) promoteCommittedLocked(member ValidatorKey) error {
 	if i < 0 {
 		return nil
 	}
-	ports, err := fullMemberPorts(member.Index)
+	if member.Index < 1 {
+		return fmt.Errorf("promote %s (%s): %w", member.Name, shortHex(member.Pubkey),
+			fmt.Errorf("%w: the committed roster names index %d, so the member's committed slot cannot be confirmed (refusing to guess)", ErrFIPSPreAdmissionRefused, member.Index))
+	}
+	// THIS host's own index, never the member's: the ports below are this host's
+	// listeners, keyed to the peer's source address. An unset local index is a
+	// refusal, never a default — a wrong port set blocks the chain silently.
+	ports, err := fullMemberPorts(m.LocalIndex)
 	if err != nil {
 		// A visible, named failure. The temporary entry is left BOUNDED (its
 		// window still closes it) rather than widened on a guess.
@@ -881,8 +903,8 @@ func (m *FIPSMesh) promoteCommittedLocked(member ValidatorKey) error {
 			log.Printf("fips admission: the committed fact promoted %s but its pairing intent %s could not be cleared: %v", member.FIPSNpub, intentID, err)
 		}
 	}
-	log.Printf("fips admission: the committed fact PROMOTED %s (%s) from the ceremony-only pre-admission to the FULL port set %v for committed index %d",
-		member.Name, member.FIPSNpub, ports, member.Index)
+	log.Printf("fips admission: the committed fact PROMOTED %s (%s) to the FULL port set %v — THIS host's own listeners for local index %d — for the committed member index %d",
+		member.Name, member.FIPSNpub, ports, m.LocalIndex, member.Index)
 	return nil
 }
 
@@ -901,6 +923,11 @@ type ceremonyPreAdmitOpts struct {
 	AllowPeer string
 	Sudo      bool
 	PreFile   string
+	// LocalIndex is THIS host's own 1-based validator number (the CLI's -i).
+	// It is carried onto the mesh so that a promotion deriving ports from the
+	// LOCAL index (never the member's) has a real value rather than a silent
+	// zero; see FIPSMesh.LocalIndex.
+	LocalIndex int
 	// IntentFile is the durable pairing-intent store the pre-admission's
 	// RENEWAL is decided from (pairintent.go). Empty disables renewal, and the
 	// entry is then one-shot exactly as it was before the ruling.
@@ -959,6 +986,7 @@ func startCeremonyPreAdmission(opts ceremonyPreAdmitOpts, npub, name, memberPubk
 	mesh.AllowPeer = opts.AllowPeer
 	mesh.Sudo = opts.Sudo
 	mesh.PreFile = opts.PreFile
+	mesh.LocalIndex = opts.LocalIndex
 	mesh.IntentFile = opts.IntentFile
 	mesh.RenewalWindow = opts.RenewalWindow
 	mesh.Run = opts.Run

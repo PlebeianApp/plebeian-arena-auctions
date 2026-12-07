@@ -299,12 +299,30 @@ func TestPairAcceptFormsABootableAppStateAndBothSidesWritePeers(t *testing.T) {
 	if p.Validators[1].Pubkey != request.RosterPubkey || p.Validators[1].Index != 2 {
 		t.Fatalf("roster[1] = %+v, want the requester at index 2", p.Validators[1])
 	}
+	// The FIPS npub is the ONLY value the admission path admits a member by
+	// (fipsadmission.go, committedFIPSMembership), so each committed member must
+	// carry its OWN: the announcer's on its entry, the requester's on its own.
+	// An empty or swapped identity is a chain whose mesh ports can never be
+	// promoted -- the pair would form a genesis it can never connect.
+	if p.Validators[0].FIPSNpub != h.aNpub {
+		t.Fatalf("roster[0].FIPSNpub = %q, want the announcer's own %q", p.Validators[0].FIPSNpub, h.aNpub)
+	}
+	if p.Validators[1].FIPSNpub != h.bNpub {
+		t.Fatalf("roster[1].FIPSNpub = %q, want the requester's own %q", p.Validators[1].FIPSNpub, h.bNpub)
+	}
 	if len(p.Cohorts) != 1 {
 		t.Fatalf("app_state carries %d cohorts, want the one the chain is born on", len(p.Cohorts))
 	}
 	c := p.Cohorts[0]
 	if c.ID != legacyCohortID || c.GroupKey != testGroupKey || c.Threshold != 2 || c.Max != 2 || len(c.Members) != 2 {
 		t.Fatalf("cohort = %+v, want %s 2-of-2 on the committed group key", c, legacyCohortID)
+	}
+	// The cohort is the same roster, so its members must carry the same OWN
+	// identities: a member named by a superseded cohort is withdrawn by the npub
+	// the cohort commits, so an empty one there is unwithdrawable.
+	if c.Members[0].FIPSNpub != h.aNpub || c.Members[1].FIPSNpub != h.bNpub {
+		t.Fatalf("cohort members carry npubs %q/%q, want %q/%q",
+			c.Members[0].FIPSNpub, c.Members[1].FIPSNpub, h.aNpub, h.bNpub)
 	}
 
 	// peers.txt must name the OTHER machine, id@host:port, in the one format the
@@ -329,6 +347,51 @@ func TestPairAcceptFormsABootableAppStateAndBothSidesWritePeers(t *testing.T) {
 	}
 	if _, err := parsePersistentPeersText(string(bPeers)); err != nil {
 		t.Fatalf("B's peers.txt is not CometBFT's format: %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 4. The committed roster carries each member's OWN FIPS npub, and a party
+//    without one is refused by name before anything is committed.
+
+// A party that carries no FIPS npub -- or a malformed one -- must be refused BY
+// NAME: ValidatorKey.FIPSNpub is the ONLY value the FIPS admission path admits a
+// member by, so a genesis that committed an empty identity would look fine and
+// never open a single port. This is the same guard every other party field gets.
+func TestBuildPairParamsRefusesAPartyWithoutAFIPSNpub(t *testing.T) {
+	base := func(aNpub, bNpub string) pairParamsIn {
+		return pairParamsIn{
+			MintURL: "http://mint.test", Keyset: testMintKeyset(),
+			GroupKey: testGroupKey, FrostPublic: pkpFor(t, testGroupKey, 2),
+			Parties: []PairParty{
+				{ConsensusPubkey: strings.Repeat("11", 32), RosterPubkey: strings.Repeat("a1", 32), Name: "validator-a", FIPSNpub: aNpub},
+				{ConsensusPubkey: strings.Repeat("22", 32), RosterPubkey: strings.Repeat("b2", 32), Name: "validator-b", FIPSNpub: bNpub},
+			},
+			Threshold: 2,
+		}
+	}
+	// The happy shape: both identities present and distinct.
+	if _, err := buildPairParams(base(testNpub(t), testNpub(t))); err != nil {
+		t.Fatalf("two usable npubs were refused: %v", err)
+	}
+	// Missing on either side: refused by name, never committed.
+	for name, in := range map[string]pairParamsIn{
+		"announcer": base("", testNpub(t)),
+		"requester": base(testNpub(t), ""),
+	} {
+		if _, err := buildPairParams(in); !errors.Is(err, ErrPairParamsMissing) || !strings.Contains(err.Error(), "pair_params_missing") {
+			t.Fatalf("%s with no fips npub: err = %v, want pair_params_missing", name, err)
+		}
+	}
+	// Malformed: refused by name.
+	if _, err := buildPairParams(base("npub1notarealidentity", testNpub(t))); !errors.Is(err, ErrPairParamsMissing) || !strings.Contains(err.Error(), "pair_params_missing") {
+		t.Fatalf("a malformed fips npub: err = %v, want pair_params_missing", err)
+	}
+	// The same identity on both members is the same defect: one of them can
+	// never be admitted, and the membership fact refuses a npub named twice.
+	dup := testNpub(t)
+	if _, err := buildPairParams(base(dup, dup)); !errors.Is(err, ErrPairParamsMissing) || !strings.Contains(err.Error(), "pair_params_missing") {
+		t.Fatalf("the same fips npub named twice: err = %v, want pair_params_missing", err)
 	}
 }
 

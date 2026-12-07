@@ -360,7 +360,10 @@ the fact PROMOTES the entry to FULL; the timer is cancelled
   cannot leave a port open.
 - **On failure:** revoked immediately, not at the timer.
 - **Promotion:** only the committed membership fact. It rewrites the drop-in with the
-  full port set the member's committed index implies, and clears the record.
+  full port set **this host itself binds** (mesh HTTP + CometBFT p2p, from this host's
+  `-i`), keyed to the peer's source address, and clears the record. The drop-in is
+  `(this host, peer source)`-scoped, so the dports are this host's listeners, never the
+  promoted member's index slots.
 - **What it does NOT do:** no `joined` status (only a probe after the fact sets that), no
   signing authority, no committed state, no entry in `fipsAdmission.members[]` — it shows
   under `fipsAdmission.preAdmissions[]`.

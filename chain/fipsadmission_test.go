@@ -122,6 +122,7 @@ func testMesh(t *testing.T, f *fakeFIPS) (*FIPSMesh, string) {
 	}
 	m := NewFIPSMesh(path, "fipsctl")
 	m.Run = f.run
+	m.LocalIndex = 1 // the test host is validator 1; promotion is never reached here (no PreFile)
 	return m, path
 }
 
@@ -535,6 +536,7 @@ func TestFIPSWriteFailureDoesNotWiden(t *testing.T) {
 	t.Cleanup(func() { _ = os.Chmod(dir, 0o755) })
 	m := NewFIPSMesh(path, "fipsctl")
 	m.Run = f.run
+	m.LocalIndex = 1 // the test host is validator 1 (no PreFile here, so no promotion)
 	member := ValidatorKey{Pubkey: strings.Repeat("99", 32), Name: "v9", Index: 1, FIPSNpub: npub}
 	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if !errors.Is(err, ErrFIPSACLWrite) {

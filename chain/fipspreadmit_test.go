@@ -242,12 +242,15 @@ func (d *dualRunner) run(name string, args ...string) ([]byte, error) {
 }
 
 // preAdmitMesh returns a FIPSMesh over the helper double and the mode double,
-// with a record file in the same temp dir.
+// with a record file in the same temp dir. LocalIndex is 1: the test host IS
+// validator 1, so a promotion must open THIS host's own listeners (7101/26656),
+// never a promoted member's index-N slots.
 func preAdmitMesh(t *testing.T, f *fakeFIPS, h *fakeAllowPeer) (*FIPSMesh, string) {
 	t.Helper()
 	m := NewFIPSMesh(h.acl, "fipsctl")
 	m.AllowPeer = "/usr/local/sbin/fips-allow-peer"
 	m.PreFile = filepath.Join(filepath.Dir(h.acl), "fips_preadmissions.json")
+	m.LocalIndex = 1
 	m.Run = (&dualRunner{fips: f, helper: h}).run
 	return m, h.acl
 }
@@ -467,20 +470,27 @@ func TestFIPSPreAdmitIsPromotedOnlyByTheCommittedFact(t *testing.T) {
 		t.Fatalf("pre-admissions = %+v, want the untouched entry", got)
 	}
 	// (c) THE FACT COMMITS: the committed roster names the npub at index 2, so
-	//     the temporary entry becomes FULL — the ports the committed index
-	//     implies — and the record is gone.
+	//     the temporary entry becomes FULL — and the ports are THIS HOST's own
+	//     listeners (local index 1), NOT the member's index-2 slots: the drop-in
+	//     is (this host, peer source)-scoped, so its dports are what THIS host
+	//     binds. The record is gone.
 	promoted := ValidatorKey{Pubkey: strings.Repeat("ab", 32), Name: "joiner", Index: 2, FIPSNpub: npub}
 	status, err := m.Reconcile(fipsParams(member, promoted), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile after the fact: %v", err)
 	}
-	want, err := fullMemberPorts(2)
+	want, err := fullMemberPorts(1) // THIS host's index, not the member's
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := reachablePorts(t, h, npub)
 	if strings.Trim(fmt.Sprint(got), "[]") != strings.Trim(fmt.Sprint(want), "[]") {
-		t.Fatalf("ports after the fact = %v, want the FULL set %v", got, want)
+		t.Fatalf("ports after the fact = %v, want THIS host's own set %v", got, want)
+	}
+	// A set derived from the MEMBER's index would be ports this host has no
+	// listener on — the silent chain-blocking defect this fixes.
+	if peerPorts, _ := fullMemberPorts(promoted.Index); len(peerPorts) > 0 && fmt.Sprint(got) == fmt.Sprint(peerPorts) {
+		t.Fatalf("the promoted set is the MEMBER's ports %v, not this host's %v", peerPorts, want)
 	}
 	joined := false
 	for _, st := range status {
@@ -771,9 +781,10 @@ func TestFIPSCeremonyPreAdmissionSurvivesAFailedAttemptAndEndsWithTheIntent(t *t
 		DKGAttempts: 1,
 		PreAdmit: ceremonyPreAdmitOpts{
 			Enabled: true, ACL: h.acl, FIPSCtl: "fipsctl",
-			AllowPeer: "/usr/local/sbin/fips-allow-peer",
-			PreFile:   filepath.Join(home, "config", "fips_preadmissions.json"),
-			Run:       (&dualRunner{fips: f, helper: h}).run,
+			AllowPeer:  "/usr/local/sbin/fips-allow-peer",
+			PreFile:    filepath.Join(home, "config", "fips_preadmissions.json"),
+			LocalIndex: 1,
+			Run:        (&dualRunner{fips: f, helper: h}).run,
 		},
 	}
 	req := &PendingPairRequest{
@@ -814,6 +825,7 @@ func TestFIPSCeremonyPreAdmissionSurvivesAFailedAttemptAndEndsWithTheIntent(t *t
 	mesh := NewFIPSMesh(h.acl, "fipsctl")
 	mesh.AllowPeer = "/usr/local/sbin/fips-allow-peer"
 	mesh.PreFile = opts.PreAdmit.PreFile
+	mesh.LocalIndex = 1
 	mesh.IntentFile = intentPath
 	mesh.Run = (&dualRunner{fips: f, helper: h}).run
 	out := mesh.ReapExpiredPreAdmissions(time.Now().Add(24 * time.Hour))
@@ -920,6 +932,8 @@ func TestFIPSPreAdmitCeremonyThenTheCommittedFactPromotes(t *testing.T) {
 	}
 
 	// STEPS 5-6: the membership fact commits (bPub, index 2, npub) and PROMOTES.
+	// The promoted ports are THIS host's OWN listeners (local index 1) keyed to
+	// the joiner's source address — NOT the joiner's index-2 slots.
 	member := ValidatorKey{Pubkey: aPub, Name: "v1", Index: 1, FIPSNpub: fipsTestNPub(t)}
 	f.probeOK[member.FIPSNpub] = true
 	joined := ValidatorKey{Pubkey: bPub, Name: "joiner", Index: 2, FIPSNpub: npub}
@@ -927,13 +941,16 @@ func TestFIPSPreAdmitCeremonyThenTheCommittedFactPromotes(t *testing.T) {
 	if err != nil {
 		t.Fatalf("reconcile after the fact: %v", err)
 	}
-	want, err := fullMemberPorts(2)
+	want, err := fullMemberPorts(1) // THIS host's index, not the member's
 	if err != nil {
 		t.Fatal(err)
 	}
 	got := reachablePorts(t, helper, npub)
 	if fmt.Sprint(got) != fmt.Sprint(want) {
-		t.Fatalf("ports after the fact = %v, want the full set %v", got, want)
+		t.Fatalf("ports after the fact = %v, want THIS host's own set %v", got, want)
+	}
+	if peerPorts, _ := fullMemberPorts(joined.Index); fmt.Sprint(got) == fmt.Sprint(peerPorts) {
+		t.Fatalf("the promoted set is the MEMBER's ports %v, not this host's %v", peerPorts, want)
 	}
 	isJoined := false
 	for _, st := range status {
@@ -1034,9 +1051,10 @@ func TestPairAcceptFailsWhenThePreAdmissionCannotBeCreated(t *testing.T) {
 		},
 		PreAdmit: ceremonyPreAdmitOpts{
 			Enabled: true, ACL: h.acl, FIPSCtl: "fipsctl",
-			AllowPeer: "/usr/local/sbin/fips-allow-peer",
-			PreFile:   filepath.Join(home, "config", "fips_preadmissions.json"),
-			Run:       (&dualRunner{fips: f, helper: h}).run,
+			AllowPeer:  "/usr/local/sbin/fips-allow-peer",
+			PreFile:    filepath.Join(home, "config", "fips_preadmissions.json"),
+			LocalIndex: 1,
+			Run:        (&dualRunner{fips: f, helper: h}).run,
 		},
 	}
 	req := &PendingPairRequest{
@@ -1091,9 +1109,10 @@ func TestPairRequestFailsWhenThePreAdmissionCannotBeCreated(t *testing.T) {
 		},
 		PreAdmit: ceremonyPreAdmitOpts{
 			Enabled: true, ACL: helper.acl, FIPSCtl: "fipsctl",
-			AllowPeer: "/usr/local/sbin/fips-allow-peer",
-			PreFile:   filepath.Join(h.bHome, "config", "fips_preadmissions.json"),
-			Run:       (&dualRunner{fips: fake, helper: helper}).run,
+			AllowPeer:  "/usr/local/sbin/fips-allow-peer",
+			PreFile:    filepath.Join(h.bHome, "config", "fips_preadmissions.json"),
+			LocalIndex: 2,
+			Run:        (&dualRunner{fips: fake, helper: helper}).run,
 		},
 	}, io.Discard, relay.publish, fetch)
 	if !errors.Is(err, ErrFIPSPreAdmissionUnusable) {

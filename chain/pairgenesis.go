@@ -96,14 +96,24 @@ var (
 
 // PairParty is one side of the joint genesis: its PUBLIC consensus key (64
 // lowercase hex, ed25519), its PUBLIC roster identity (64 lowercase hex,
-// secp256k1 x-only) and the operator label the genesis carries.
+// secp256k1 x-only), its PUBLIC FIPS mesh identity (the bech32 npub `fipsctl
+// pub` prints) and the operator label the genesis carries.
 type PairParty struct {
 	ConsensusPubkey string
 	// RosterPubkey is the Nostr identity the chain's Params roster commits, so a
 	// node can derive its participant index from committed state. Empty on the
 	// Stage B path, where no roster is formed.
 	RosterPubkey string
-	Name         string
+	// FIPSNpub is this party's OWN FIPS mesh identity, committed into the
+	// ValidatorKey the app_state roster carries. It is committed for the SAME
+	// reason the wire carries it: ValidatorKey.FIPSNpub is the ONLY value the
+	// validator's FIPS admission path admits a member by -- committedFIPSMembership
+	// reads the COMMITTED roster and never the pairing request (fipsadmission.go).
+	// A joint genesis that omits it commits an empty admit set, so no member is
+	// ever promoted and the chain's p2p/mesh ports stay dropped: the pair forms a
+	// chain it can never connect. The bech32 form is what the mesh ACL consumes.
+	FIPSNpub string
+	Name     string
 }
 
 // pairHomeKeyPath is where a validator's CometBFT private key lives.

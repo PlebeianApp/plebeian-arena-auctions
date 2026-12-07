@@ -950,8 +950,8 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 			return err
 		}
 		parties := []PairParty{
-			{ConsensusPubkey: announce.ConsensusPubkey, RosterPubkey: announce.RosterPubkey, Name: announce.ValidatorName},
-			{ConsensusPubkey: ownConsensus, RosterPubkey: NostrPubkeyHex(sk), Name: opts.ValidatorName},
+			{ConsensusPubkey: announce.ConsensusPubkey, RosterPubkey: announce.RosterPubkey, Name: announce.ValidatorName, FIPSNpub: announce.FIPSNpub},
+			{ConsensusPubkey: ownConsensus, RosterPubkey: NostrPubkeyHex(sk), Name: opts.ValidatorName, FIPSNpub: opts.FIPSNpub},
 		}
 		build = func(at int64) ([]byte, error) {
 			share, err := readPairShare(opts.Home, pairCohort)
@@ -1155,6 +1155,7 @@ func runPairResume(opts pairResumeOpts, out io.Writer) error {
 			mesh.AllowPeer = opts.PreAdmit.AllowPeer
 			mesh.Sudo = opts.PreAdmit.Sudo
 			mesh.PreFile = opts.PreAdmit.PreFile
+			mesh.LocalIndex = opts.PreAdmit.LocalIndex
 			mesh.IntentFile = path
 			mesh.Run = opts.PreAdmit.Run
 			if err := mesh.RevokePreAdmission(in.FIPSNpub, "the pairing intent was abandoned"); err != nil {
@@ -1308,9 +1309,15 @@ func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc, 
 		// from the -group-key/-frost-public hook `arena init` already uses) and
 		// the two-member cohort node.go reads at startup.
 		parties := []PairParty{
-			{ConsensusPubkey: ourConsensus, RosterPubkey: NostrPubkeyHex(sk), Name: row.ValidatorName},
+			// THIS MACHINE'S OWN npub. It is taken from the announce we
+			// published -- choosePairRequest refuses any announce not signed by
+			// our roster -- so it is the value the node VERIFIED and the
+			// requester already saw. Reading it from the wire rather than a
+			// fresh local flag is what makes the committed identity and the
+			// announced one impossible to disagree.
+			{ConsensusPubkey: ourConsensus, RosterPubkey: NostrPubkeyHex(sk), Name: row.ValidatorName, FIPSNpub: row.FIPSNpub},
 			// THE JOINER'S PUBLIC KEY, from the request the node verified.
-			{ConsensusPubkey: req.ConsensusPubkey, RosterPubkey: req.RosterPubkey, Name: req.ValidatorName},
+			{ConsensusPubkey: req.ConsensusPubkey, RosterPubkey: req.RosterPubkey, Name: req.ValidatorName, FIPSNpub: req.FIPSNpub},
 		}
 		var gen *types.GenesisDoc
 		switch {
@@ -1772,7 +1779,7 @@ func cmdPairRequest(args []string) {
 		KeepTrying: true,
 		Mint:       *mint, ChainID: *chainID,
 		IntentFile: resolvePairIntentFile(*home, *intentFile),
-		PreAdmit:   pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
+		PreAdmit:   pairPreAdmitOpts(*preAdmit, *idx, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
 	}, os.Stdout, publishJoinEvent, fetch)
 	if err != nil {
 		pairFatal("pair-request", err)
@@ -1847,7 +1854,7 @@ func cmdPairAccept(args []string) {
 		// THE OPERATOR-FACING PATH KEEPS TRYING — UP TO THE HORIZON.
 		KeepTrying: true,
 		IntentFile: resolvePairIntentFile(*home, *intentFile),
-		PreAdmit:   pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
+		PreAdmit:   pairPreAdmitOpts(*preAdmit, *idx, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
 	}, os.Stdout, publishJoinEvent, fetch)
 	if err != nil {
 		pairFatal("pair-accept", err)
@@ -1861,6 +1868,7 @@ func cmdPairAccept(args []string) {
 func cmdPairResume(args []string) {
 	fs := flag.NewFlagSet("pair-resume", flag.ExitOnError)
 	home := fs.String("home", "", "this validator's home (the intents live in <home>/config/)")
+	idx := fs.Int("i", 1, "this validator's number; carried onto the mesh so a promotion (if one is ever attempted from this client) derives ports from the LOCAL index, never a silent zero")
 	intentFile := fs.String("fips-pair-intents", "", "the durable record of LIVE PAIRING INTENTS (default <home>/config/pair_intents.json)")
 	abandon := fs.String("abandon", "", "END this intent id and revoke its port-scoped pre-admission now (the explicit abandonment the ruling allows; nothing else ends an intent but a completed pairing)")
 	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS peer ACL a revocation is written to (via the helper below)")
@@ -1874,7 +1882,7 @@ func cmdPairResume(args []string) {
 	}
 	err := runPairResume(pairResumeOpts{
 		Home: *home, IntentFile: resolvePairIntentFile(*home, *intentFile), Abandon: *abandon,
-		PreAdmit: pairPreAdmitOpts(true, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
+		PreAdmit: pairPreAdmitOpts(true, *idx, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
 		Out:      os.Stdout,
 	}, os.Stdout)
 	if err != nil {
@@ -1888,18 +1896,21 @@ func pairFatal(name string, err error) {
 }
 
 // pairPreAdmitOpts assembles the pre-admission configuration and resolves the
-// record file's default location. The record file is the DURABLE half of the
-// time box: the node on the same host reaps expired entries from it, so a
+// record file's default location. localIndex is THIS validator's own number (the
+// CLI's -i), carried so a promotion derives ports from the LOCAL index rather
+// than a silent zero. The record file is the DURABLE half of
+// the time box: the node on the same host reaps expired entries from it, so a
 // ceremony process that is killed cannot leave a port open. The INTENT file is
 // the other durable half: while an intent is live the entry is RENEWED instead
 // of revoked, so a pairing is not killed by a clock.
-func pairPreAdmitOpts(enabled bool, home, acl, fipsctl, allowPeer string, sudo bool, preFile, intentFile string) ceremonyPreAdmitOpts {
+func pairPreAdmitOpts(enabled bool, localIndex int, home, acl, fipsctl, allowPeer string, sudo bool, preFile, intentFile string) ceremonyPreAdmitOpts {
 	if preFile == "" && home != "" {
 		preFile = filepath.Join(home, "config", "fips_preadmissions.json")
 	}
 	return ceremonyPreAdmitOpts{
 		Enabled: enabled, ACL: acl, FIPSCtl: fipsctl,
 		AllowPeer: allowPeer, Sudo: sudo, PreFile: preFile,
+		LocalIndex: localIndex,
 		IntentFile: resolvePairIntentFile(home, intentFile),
 	}
 }
