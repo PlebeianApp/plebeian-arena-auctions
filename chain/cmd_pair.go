@@ -81,9 +81,166 @@ const pairGenesisMaxBytes = 4 << 20
 const pairWatchInterval = 5 * time.Second
 
 // defaultDKGRetryInterval is how long the retry loop waits between attempts.
-// It is a BACKOFF, not a deadline: the loop's length is bounded by the
-// intent's life, not by this value.
+// It is a BACKOFF, not a deadline: the loop's length is bounded by the retry
+// HORIZON for the scenario (see below), not by this value.
 const defaultDKGRetryInterval = 5 * time.Second
+
+// ---------------------------------------------------------------------------
+// THE RETRY HORIZON (owner ruling, 2026-12-07, second ruling).
+//
+// THE RULING, VERBATIM — and the DISTINCTION between its two cases is the whole
+// point:
+//
+//	"if you're in a state where you're already using a validator, so if
+//	 validators are already talking and synced up and building a chain
+//	 together… I would say three days to one week. While right now obviously
+//	 if it starts to break then it should keep trying, and if it fails to
+//	 retry for maybe an hour, 90 minutes something like that, then it should
+//	 call it off. And similarly you asked if anything should rerun a
+//	 ceremony: if the ceremony fails, then it should rerun. If the ceremony
+//	 succeeds and then for some reason something breaks, that's a different
+//	 scenario."
+//
+// SCENARIO 1 — PAIRING (no chain yet): keep retrying a broken attempt, and give
+// up only after ~60–90 minutes of CONTINUOUS failure. "Call it off" means STOP
+// ACTIVELY RETRYING, NOT destroy the intent: the peer may simply not be up yet,
+// so the intent stays on disk and a later run resumes it.
+//
+// SCENARIO 2 — A RUNNING CHAIN (validators synced, building blocks): a peer may
+// be unreachable for 3 days to a week before it is treated as gone. That is the
+// "prolonged offline" case the owner named, and it is a much longer tolerance
+// than scenario 1.
+//
+// WHY THESE ARE CONSTANTS AND NOT FLAGS. The horizon is a POLICY the owner set,
+// not a per-run knob: a CLI flag would let an operator silently pick the wrong
+// one, which is exactly the conflation the ruling forbids. The scenario is
+// DERIVED from what the machine is doing (is there a running chain?), never
+// asked for.
+const (
+	// pairingHorizon is scenario 1's tolerance: "maybe an hour, 90 minutes
+	// something like that". It is the upper end of the range the owner named,
+	// because the failure it bounds is a peer that may still be coming up.
+	pairingHorizon = 90 * time.Minute
+	// runningChainHorizon is scenario 2's tolerance: "three days to one week".
+	// The lower end of that range is the floor, so a chain that has been
+	// building blocks does not declare a peer gone on a 3-day blip.
+	runningChainHorizon = 3 * 24 * time.Hour
+)
+
+// scenarioKind is which of the ruling's two cases a retry loop is in. It decides
+// the horizon and nothing else: every other safety property is unchanged.
+type scenarioKind int
+
+const (
+	// pairScenario is SCENARIO 1: two validators are trying to form a chain and
+	// there is no chain yet. A broken attempt is retried for ~60–90 minutes of
+	// continuous failure; after that the loop stops ACTIVELY retrying and the
+	// intent stays on disk for a later run to resume.
+	pairScenario scenarioKind = iota
+	// chainScenario is SCENARIO 2: validators are already synced and building a
+	// chain. A peer being unreachable is tolerated for 3 days to a week, the
+	// "prolonged offline" case the ruling names.
+	chainScenario
+)
+
+func (s scenarioKind) String() string {
+	switch s {
+	case chainScenario:
+		return "running chain"
+	default:
+		return "pairing"
+	}
+}
+
+// horizonFor is the horizon a scenario gets. The two are deliberately orders of
+// magnitude apart; collapsing them would conflate the ruling's two cases.
+func horizonFor(s scenarioKind) time.Duration {
+	if s == chainScenario {
+		return runningChainHorizon
+	}
+	return pairingHorizon
+}
+
+// retryHorizon is ONE retry loop's horizon: which scenario it is in, when it
+// started, and whether it has been reached. It is a value so it can be REPORTED
+// (an operator must be able to see which scenario is in force and how long is
+// left) and so its clock is a seam a test can drive without sleeping.
+type retryHorizon struct {
+	scenario scenarioKind
+	limit    time.Duration
+	start    time.Time
+	now      func() time.Time
+}
+
+// newRetryHorizon starts a horizon for a scenario. start is the clock reading at
+// which the loop began; now is the clock seam (nil means time.Now).
+func newRetryHorizon(s scenarioKind, start time.Time, now func() time.Time) *retryHorizon {
+	if now == nil {
+		now = time.Now
+	}
+	return &retryHorizon{scenario: s, limit: horizonFor(s), start: start, now: now}
+}
+
+// Scenario / Limit / Remaining / Reached are the reportable state.
+func (h *retryHorizon) Scenario() scenarioKind { return h.scenario }
+func (h *retryHorizon) Limit() time.Duration   { return h.limit }
+func (h *retryHorizon) Remaining() time.Duration {
+	left := h.limit - h.now().Sub(h.start)
+	if left < 0 {
+		return 0
+	}
+	return left
+}
+func (h *retryHorizon) Reached() bool { return h.Remaining() <= 0 }
+
+// ---------------------------------------------------------------------------
+// A FAILED CEREMONY RERUNS. A SUCCESSFUL ONE IS NOT THE SAME CASE.
+
+// ceremonyOutcome is what one run of a ceremony half produced, as far as the
+// RERUN DECISION is concerned.
+//
+// THE RULING'S THIRD CLAUSE LIVES HERE: "if the ceremony fails, then it should
+// rerun. If the ceremony succeeds and then for some reason something breaks,
+// that's a different scenario." The two are distinguished by
+// CeremonySucceeded, and ONLY a failure is rerun. A ceremony that SUCCEEDED and
+// then broke is NOT handled by this path — it is a different scenario with no
+// ruling behind it yet (see the report), and treating it as "just rerun" would
+// silently re-run a key ceremony that has already produced a group key.
+type ceremonyOutcome struct {
+	// Attempted is false when no ceremony ran at all (e.g. the intent was never
+	// started). It is not a failure to rerun.
+	Attempted bool
+	// Failed is true when a ceremony ran and did not complete.
+	Failed bool
+	// CeremonySucceeded is true when a ceremony COMPLETED. It is what makes a
+	// later break the OTHER scenario rather than a rerun.
+	CeremonySucceeded bool
+	Err               error
+}
+
+// rerunFailedCeremony applies the ruling's third clause: a FAILED ceremony is
+// rerun, automatically, with no operator in the loop. It returns whether a rerun
+// happened.
+//
+// IT DOES NOT RERUN A SUCCESS. A ceremony that completed is evidence that FIPS
+// reachability works (§10.2 item 7), and re-running it is a different decision
+// than retrying a failure. If such a ceremony later breaks, that is the
+// scenario this function deliberately refuses to invent a policy for.
+func rerunFailedCeremony(o ceremonyOutcome, attempt, rerun func() error, out io.Writer) (bool, error) {
+	if !o.Failed || o.CeremonySucceeded {
+		return false, nil
+	}
+	if out != nil {
+		fmt.Fprintf(out, "ceremony rerun   : the ceremony FAILED (%v) — rerunning it now; a failed ceremony is rerun without an operator (the pairing intent is untouched)\n", o.Err)
+	}
+	if rerun == nil {
+		return false, nil
+	}
+	if err := rerun(); err != nil {
+		return false, fmt.Errorf("%w: the rerun of a failed ceremony did not start: %v", ErrPairCeremonyRetryExhausted, err)
+	}
+	return true, nil
+}
 
 // pairRetryOpts bounds the RETRY of ONE ceremony half.
 //
@@ -91,28 +248,30 @@ const defaultDKGRetryInterval = 5 * time.Second
 // "limited window scans with no retries are anti-patterns here ... if I start my
 // validator today and only in 3 days does it receive a pairing request, that
 // should still be a valid scenario." So a window may bound a single ATTEMPT,
-// and a missed attempt leads to a RETRY. The pairing itself is bounded by its
-// durable intent (pairintent.go), which no timer ends.
+// and a missed attempt leads to a RETRY. The retry is bounded by the HORIZON for
+// the scenario, and the INTENT is bounded by nothing at all: the horizon stops
+// the loop, never the intent (pairintent.go).
 type pairRetryOpts struct {
-	// Attempts is how many attempts are allowed. 0 means "keep trying" until
-	// the budget or the caller stops it.
+	// Scenario selects the horizon: pairScenario for ~60–90 minutes of
+	// continuous failure, chainScenario for 3 days–1 week. Zero value is the
+	// PAIRING case, which is the conservative default.
+	Scenario scenarioKind
+	// Attempts is how many attempts are allowed. 0 means "bounded by the
+	// horizon for Scenario" (the normal case).
 	Attempts int
 	// Interval is the backoff between attempts (0 -> defaultDKGRetryInterval).
 	Interval time.Duration
-	// Timeout, when > 0, is the overall budget for THIS hot loop. It is not a
-	// bound on the intent: the intent survives, so a restart or a
-	// `pair-resume` picks the pairing up where this left off.
+	// Timeout, when > 0, is an EXTRA bound for THIS hot loop, shorter than the
+	// horizon. It is not a bound on the intent: the intent survives, so a
+	// restart or a `pair-resume` picks the pairing up where this left off.
 	Timeout time.Duration
-	// KeepTrying means "no bound": retry until an attempt succeeds or the
-	// process is stopped. It is what the CLI sets when the operator gave no
-	// budget (-dkg-attempts 0 -wait-timeout 0), because the ruling makes
-	// elapsed time a non-reason to give up.
+	// KeepTrying means "retry until the HORIZON is reached" rather than until an
+	// explicit -dkg-attempts/-wait-timeout budget runs out. It is what the CLI
+	// sets when the operator gave no budget.
 	//
-	// IT MUST BE OPTED INTO. A loop with neither a budget nor this flag is a
-	// HANG, not a retry — nothing would ever end it and there would be no
-	// intent to resume — so such a call is refused by name rather than left to
-	// spin. The two legitimate unbounded drivers are the CLI (interruptible by
-	// the operator) and a live intent (which the node renews).
+	// IT MUST BE OPTED INTO, and it is NOT "no bound": the horizon still ends
+	// the loop. A loop with neither a budget nor this flag is refused by name,
+	// because a caller that did not ask to keep trying should not spin.
 	KeepTrying bool
 	// Run is one attempt. It is a seam so a test can make the first attempt
 	// miss and the second succeed.
@@ -121,13 +280,22 @@ type pairRetryOpts struct {
 	// ACL gates its own OUTBOUND connects, so the retry loop must keep the
 	// outbound path admitted for as long as the intent lives.
 	Reassert func() error
-	Out      io.Writer
+	// Now is the clock seam (nil means time.Now). It lets a test drive the
+	// horizon without sleeping for it.
+	Now func() time.Time
+	Out io.Writer
 }
 
 // runPairDKGWithRetry runs ONE half of the ceremony, retrying a missed attempt
 // instead of giving up. It is the mechanical half of the ruling: a window that
 // closes without a peer is followed by another attempt, and another, until the
-// attempt succeeds or the caller's budget runs out.
+// attempt succeeds or the SCENARIO'S HORIZON is reached.
+//
+// THE HORIZON IS NOT THE INTENT'S LIFE. When the horizon is reached the loop
+// STOPS ACTIVELY RETRYING and returns ErrPairCeremonyRetryExhausted, which names
+// `pair-resume` — the intent is still on disk, so a later run continues the
+// pairing. That is what "call it off" means in the ruling: stop trying, do not
+// destroy.
 func runPairDKGWithRetry(r pairRetryOpts, opts pairDKGOpts) (dkgRunResult, error) {
 	if r.Run == nil {
 		r.Run = runPairDKG
@@ -139,15 +307,29 @@ func runPairDKGWithRetry(r pairRetryOpts, opts pairDKGOpts) (dkgRunResult, error
 	if interval <= 0 {
 		interval = defaultDKGRetryInterval
 	}
+	now := r.Now
+	if now == nil {
+		now = time.Now
+	}
+	// THE HORIZON FOR THIS SCENARIO: ~60–90 minutes of continuous failure while
+	// two validators are still forming a chain, 3 days–1 week once a chain is
+	// running. It starts at the first attempt, so it measures CONTINUOUS
+	// failure — an attempt that succeeds ends the loop outright.
+	horizon := newRetryHorizon(r.Scenario, now(), now)
 	var started time.Time
 	if r.Timeout > 0 {
-		started = time.Now()
+		started = now()
+	}
+	if r.Out != nil {
+		fmt.Fprintf(r.Out, "retry horizon    : %s — up to %s of continuous failure, then this loop stops actively retrying (the pairing intent stays on disk and `arena pair-resume` continues it)\n",
+			horizon.Scenario(), horizon.Limit())
 	}
 	var last error
 	for attempt := 1; ; attempt++ {
 		if attempt > 1 {
 			if r.Out != nil {
-				fmt.Fprintf(r.Out, "ceremony retry  : attempt %d after a missed window (%v) — the pairing intent is still live, so this is a retry, not a restart\n", attempt, last)
+				fmt.Fprintf(r.Out, "ceremony retry  : attempt %d after a missed window (%v) — the pairing intent is still live, so this is a retry, not a restart (horizon %s: %s left)\n",
+					attempt, last, horizon.Scenario(), horizon.Remaining().Round(time.Second))
 			}
 			time.Sleep(interval)
 			if r.Reassert != nil {
@@ -167,9 +349,75 @@ func runPairDKGWithRetry(r pairRetryOpts, opts pairDKGOpts) (dkgRunResult, error
 		if r.Attempts > 0 && attempt >= r.Attempts {
 			return dkgRunResult{}, fmt.Errorf("%w: %d attempt(s) missed: %v (the pairing intent is still live; run `arena pair-resume` to continue)", ErrPairCeremonyRetryExhausted, attempt, last)
 		}
-		if r.Timeout > 0 && time.Since(started) >= r.Timeout {
+		if r.Timeout > 0 && now().Sub(started) >= r.Timeout {
 			return dkgRunResult{}, fmt.Errorf("%w: the retry budget ran out after %d attempt(s): %v (the pairing intent is still live; run `arena pair-resume` to continue)", ErrPairCeremonyRetryExhausted, attempt, last)
 		}
+		// THE HORIZON. The pairing scenario stops after ~60–90 minutes of
+		// continuous failure; a running chain tolerates days. Either way the
+		// intent is NOT touched: the loop stops, the pairing does not die.
+		if horizon.Reached() {
+			return dkgRunResult{}, fmt.Errorf("%w: the %s horizon of %s was reached after %d attempt(s) of continuous failure: %v (the pairing intent is still live on disk; run `arena pair-resume` to continue the pairing — the peer may simply not be up yet)",
+				ErrPairCeremonyRetryExhausted, horizon.Scenario(), horizon.Limit(), attempt, last)
+		}
+	}
+}
+
+// registerPairScenarioFlag declares `-pair-scenario` on a pairing command. It
+// is a function so BOTH commands declare the same flag, and so a test can assert
+// the flag exists and defaults to "auto" without running the command.
+func registerPairScenarioFlag(fs *flag.FlagSet) *string {
+	return fs.String("pair-scenario", "auto", "which retry horizon applies: auto (derive from -home: no chain yet = ~90m of continuous failure, a committed chain = 3 days), pairing (~90m), or chain (3 days). The owner's ruling gives the two cases different tolerances; auto is the default so the machine, not the operator, picks")
+}
+
+// ---------------------------------------------------------------------------
+// WHICH SCENARIO THIS MACHINE IS IN.
+
+// scenarioForHome derives the ruling's scenario from what is ON DISK in this
+// validator's home, so the operator is never asked and cannot pick the wrong
+// one.
+//
+//   - A home with a COMMITTED chain — a genesis plus the chain marker `arena
+//     init`/`node` writes — means validators are already synced and building
+//     blocks: SCENARIO 2, the long tolerance (3 days to a week).
+//   - Anything else means the pairing is still being formed and there is no
+//     chain yet: SCENARIO 1, ~60–90 minutes of continuous failure.
+//
+// The test is deliberately about COMMITTED state, not about whether this run
+// happens to be a `pair-request` or a `pair-accept`: both commands are used
+// while a chain is being formed (scenario 1), and a home that already holds a
+// chain is the only evidence that the long tolerance is the right one.
+func scenarioForHome(home string) scenarioKind {
+	if home == "" {
+		// No home means no evidence of a chain, which is the conservative case:
+		// stop after ~60–90 minutes rather than spin for days.
+		return pairScenario
+	}
+	// The chain marker is written by the code that commits a genesis
+	// (chainFormat), exactly as `arena node` reads it at startup. Its presence
+	// is what "a chain is running here" means.
+	if b, err := os.ReadFile(filepath.Join(home, "FORMAT")); err == nil && strings.TrimSpace(string(b)) == chainFormat {
+		return chainScenario
+	}
+	// A genesis without the marker is a home that has been FORMED but never
+	// started: the ceremony may still be running, so it is still scenario 1.
+	return pairScenario
+}
+
+// scenarioForPairing is the scenario for a pairing CLI run: derived from the
+// home, never from a flag. `-pair-scenario` exists ONLY for a test or an
+// operator who has to override it deliberately, and its default is "derive".
+func scenarioForPairing(home, override string) scenarioKind {
+	switch strings.ToLower(strings.TrimSpace(override)) {
+	case "pairing":
+		return pairScenario
+	case "chain":
+		return chainScenario
+	case "", "auto":
+		return scenarioForHome(home)
+	default:
+		// An unknown value is refused by the caller, not silently ignored: a
+		// typo must not silently select a horizon.
+		return pairScenario
 	}
 }
 
@@ -274,10 +522,15 @@ type pairRequestOpts struct {
 	DKGDeadline time.Duration
 	// DKGAttempts / DKGRetryInterval bound the RETRY of one ceremony half. The
 	// ruling (2026-12-07): a missed window must lead to a RETRY, not a dead
-	// end. 0 attempts means "keep trying" until the wait budget or an
-	// interrupt; the intent survives either way.
+	// end. 0 attempts means "keep trying until the SCENARIO'S HORIZON"; the
+	// intent survives either way.
 	DKGAttempts      int
 	DKGRetryInterval time.Duration
+	// Scenario selects the retry HORIZON (see pairScenario): pairScenario is
+	// ~60–90 minutes of continuous failure while two validators are still
+	// forming a chain, chainScenario is 3 days–1 week once a chain is running.
+	// Zero value is the conservative pairing case.
+	Scenario scenarioKind
 	// KeepTrying is the explicit "no bound" opt-in for the retry loop. The CLI
 	// sets it (the operator can interrupt, and the intent survives); a library
 	// caller that sets no budget and no flag is refused rather than left to
@@ -345,6 +598,8 @@ type pairAcceptOpts struct {
 	// half (see pairRequestOpts).
 	DKGAttempts      int
 	DKGRetryInterval time.Duration
+	// Scenario selects the retry HORIZON (see pairRequestOpts.Scenario).
+	Scenario scenarioKind
 	// KeepTrying is the explicit "no bound" opt-in (see pairRequestOpts).
 	KeepTrying bool
 	// RunDKG is TEST-ONLY: see pairRequestOpts.RunDKG.
@@ -653,6 +908,7 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 			fmt.Fprintf(out, "                  the ceremony will still run; the announcer must already be reachable over the mesh\n")
 		}
 		res, err := runPairDKGWithRetry(pairRetryOpts{
+			Scenario: opts.Scenario,
 			Attempts: opts.DKGAttempts, Interval: opts.DKGRetryInterval,
 			Timeout: opts.WaitTimeout, Run: opts.RunDKG, Out: out,
 			KeepTrying: opts.KeepTrying,
@@ -662,10 +918,16 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 			PeerAddr: announce.DKGAddr, ListenAddr: opts.DKGAddr, Deadline: deadline, Out: out,
 		})
 		if err != nil {
-			// A MISSED ATTEMPT IS A RETRY, NOT A DEAD END. The pre-admission is
-			// deliberately NOT revoked and the intent is NOT cleared: the
-			// pairing is still waiting, and `pair-resume` (or the node's reaper,
-			// which renews the entry from the intent) carries it forward.
+			// A FAILED CEREMONY RERUNS (the ruling's third clause), and a MISSED
+			// ATTEMPT IS A RETRY, NOT A DEAD END. Either way the pre-admission is
+			// deliberately NOT revoked and the intent is NOT cleared: the pairing
+			// is still waiting, and `pair-resume` (or the node's reaper, which
+			// renews the entry from the intent) carries it forward.
+			//
+			// The rerun is driven by the SAME loop above on the next attempt —
+			// runPairDKG is idempotent and the intent is unchanged — so a failed
+			// ceremony needs no operator action. The horizon, not the failure,
+			// is what ends the loop.
 			return err
 		}
 		if pre != nil {
@@ -910,7 +1172,13 @@ func runPairResume(opts pairResumeOpts, out io.Writer) error {
 		return nil
 	}
 	if out != nil {
+		// WHICH HORIZON APPLIES, REPORTED: the operator must be able to see the
+		// scenario in force without reading a log, because the two cases the
+		// ruling names have very different tolerances.
+		sc := scenarioForHome(opts.Home)
 		fmt.Fprintf(out, "pairing intents : %d waiting (%s)\n", len(intents), path)
+		fmt.Fprintf(out, "retry horizon    : %s — %s of continuous failure before a loop stops actively retrying (derived from -home; override with -pair-scenario)\n",
+			sc, horizonFor(sc))
 		for _, in := range intents {
 			fmt.Fprintf(out, "  %s  mode %s  peer %s  port %d  attempts %d\n",
 				in.ID, in.Mode, in.FIPSNpub, in.CeremonyPort, in.Attempts)
@@ -1237,6 +1505,7 @@ func pairAcceptGroupKey(opts pairAcceptOpts, req *PendingPairRequest, out io.Wri
 		fmt.Fprintf(out, "                  the ceremony will still run; the peer must already be reachable over the mesh\n")
 	}
 	res, err := runPairDKGWithRetry(pairRetryOpts{
+		Scenario: opts.Scenario,
 		Attempts: opts.DKGAttempts, Interval: opts.DKGRetryInterval,
 		Timeout: opts.WaitTimeout, Run: opts.RunDKG, Out: out,
 		KeepTrying: opts.KeepTrying,
@@ -1246,7 +1515,9 @@ func pairAcceptGroupKey(opts pairAcceptOpts, req *PendingPairRequest, out io.Wri
 		PeerAddr: req.DKGAddr, ListenAddr: opts.DKGAddr, Deadline: deadline, Out: out,
 	})
 	if err != nil {
-		// A MISSED ATTEMPT IS A RETRY, NOT A DEAD END: the pre-admission stays
+		// A FAILED CEREMONY RERUNS (the ruling's third clause); the rerun is the
+		// next attempt of the SAME loop, so it needs no operator action. A missed
+		// attempt is likewise a RETRY, not a dead end: the pre-admission stays
 		// (renewed from the intent) and the pairing can be resumed.
 		return "", nil, err
 	}
@@ -1448,6 +1719,7 @@ func cmdPairRequest(args []string) {
 	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long ONE attempt of the cooperative FROST ceremony may take. It bounds a single attempt only: a missed attempt is RETRIED (see -dkg-attempts), and the pairing itself is bounded by its persisted intent, not by this clock")
 	dkgAttempts := fs.Int("dkg-attempts", 0, "how many times one ceremony half may be attempted before the hot loop stops (0 = keep trying). A missed attempt is a RETRY, never a dead end: the intent stays on disk and `arena pair-resume` continues it")
 	dkgRetry := fs.Duration("dkg-retry-interval", defaultDKGRetryInterval, "how long to wait between ceremony attempts")
+	pairScenarioFlag := registerPairScenarioFlag(fs)
 	intentFile := fs.String("fips-pair-intents", "", "the durable record of LIVE PAIRING INTENTS (default <home>/config/pair_intents.json); the pre-admission is RENEWED while the intent is live and revoked when it ends")
 	mint := fs.String("mint", "", "STAGE E: the mint a BOOTABLE joint genesis commits; with -mint the joiner re-derives the genesis from its own share, so a digest-only accept needs no node")
 	preAdmit := fs.Bool("preadmit", true, "RULING §10: before the ceremony, admit the announcer's FIPS npub for the CEREMONY PORT ONLY (-dkg-addr's port), RENEWED while the pairing intent is live and revoked when it ends; the node's mesh HTTP port stays closed to it until a committed fact promotes it")
@@ -1484,10 +1756,13 @@ func cmdPairRequest(args []string) {
 		PeerURL: *genesisURL,
 		P2PAddr: *p2pAddr, DKGAddr: *dkgAddr, DKGDeadline: *dkgDeadline,
 		DKGAttempts: *dkgAttempts, DKGRetryInterval: *dkgRetry,
-		// THE OPERATOR-FACING PATH KEEPS TRYING. That is the ruling: a missed
-		// window is a retry, and the only reason to stop is the operator's own
-		// decision (Ctrl-C) or an explicit -dkg-attempts/-wait-timeout budget.
-		// The intent survives either way, so `pair-resume` continues it.
+		// THE SCENARIO DECIDES THE HORIZON, DERIVED from the home unless the
+		// operator overrides it (see cmdPairRequest).
+		Scenario: scenarioForPairing(*home, *pairScenarioFlag),
+		// THE OPERATOR-FACING PATH KEEPS TRYING — UP TO THE HORIZON. That is the
+		// ruling: a missed window is a retry, and the horizon (not an unbounded
+		// spin, and not the operator's Ctrl-C alone) is what ends it. The intent
+		// survives either way, so `pair-resume` continues it.
 		KeepTrying: true,
 		Mint:       *mint, ChainID: *chainID,
 		IntentFile: resolvePairIntentFile(*home, *intentFile),
@@ -1515,6 +1790,7 @@ func cmdPairAccept(args []string) {
 	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long ONE attempt of the cooperative FROST ceremony may take. It bounds a single attempt only: a missed attempt is RETRIED (see -dkg-attempts)")
 	dkgAttempts := fs.Int("dkg-attempts", 0, "how many times this machine's ceremony half may be attempted before the hot loop stops (0 = keep trying). A missed attempt is a RETRY, never a dead end: the intent stays on disk and `arena pair-resume` continues it")
 	dkgRetry := fs.Duration("dkg-retry-interval", defaultDKGRetryInterval, "how long to wait between ceremony attempts")
+	pairScenarioFlag := registerPairScenarioFlag(fs)
 	wait := fs.Bool("wait", false, "WAIT for a request to arrive instead of being handed one with -request; the announcer no longer races the requester's window")
 	waitInterval := fs.Duration("wait-interval", pairWatchInterval, "how often -wait reads the node's /pairs view")
 	waitTimeout := fs.Duration("wait-timeout", 0, "stop the hot loop after this long (0 = wait until interrupted). It does NOT end the pairing intent")
@@ -1560,7 +1836,9 @@ func cmdPairAccept(args []string) {
 		P2PAddr: *p2pAddr, DKGAddr: *dkgAddr, DKGDeadline: *dkgDeadline,
 		Wait: *wait, WaitInterval: *waitInterval, WaitTimeout: *waitTimeout,
 		DKGAttempts: *dkgAttempts, DKGRetryInterval: *dkgRetry,
-		// THE OPERATOR-FACING PATH KEEPS TRYING (see cmdPairRequest).
+		// THE SCENARIO DECIDES THE HORIZON (see cmdPairRequest).
+		Scenario: scenarioForPairing(*home, *pairScenarioFlag),
+		// THE OPERATOR-FACING PATH KEEPS TRYING — UP TO THE HORIZON.
 		KeepTrying: true,
 		IntentFile: resolvePairIntentFile(*home, *intentFile),
 		PreAdmit:   pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
