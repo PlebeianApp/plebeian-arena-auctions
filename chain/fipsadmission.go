@@ -52,6 +52,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"time"
 )
 
 var (
@@ -110,11 +111,25 @@ type FIPSMesh struct {
 	// inject a fake so no real fipsctl or root-owned file is touched.
 	Run func(name string, args ...string) ([]byte, error)
 
+	// AllowPeer is the single-purpose root helper (`fips-allow-peer`) that the
+	// PORT-SCOPED PRE-ADMISSION and its promotion/revocation go through; Sudo
+	// runs it as `sudo -n <helper> ...`. See fipspreadmit.go for the exact
+	// grant and the residual.
+	AllowPeer string
+	Sudo      bool
+	// PreFile is the durable record of TEMPORARY pre-admissions, and the file
+	// the expiry reaper reads. Empty means the pre-admission mechanism is
+	// unavailable, and a request for one is REFUSED rather than left unbounded.
+	PreFile string
+	// Now is the clock seam for the pre-admission window (nil = time.Now).
+	Now func() time.Time
+
 	mu        sync.Mutex
 	confirmed map[string]bool // npub -> a probe has succeeded this process
 	statuses  []FIPSAdmissionStatus
 	last      []FIPSAdmissionStatus
 	lastErr   string
+	preTimers map[string]*time.Timer
 }
 
 // NewFIPSMesh builds the node's ACL client. aclPath is peers.allow; fipsctl is
@@ -123,7 +138,7 @@ func NewFIPSMesh(aclPath, fipsctl string) *FIPSMesh {
 	if fipsctl == "" {
 		fipsctl = "fipsctl"
 	}
-	return &FIPSMesh{ACLPath: aclPath, FIPSCtl: fipsctl, confirmed: map[string]bool{}}
+	return &FIPSMesh{ACLPath: aclPath, FIPSCtl: fipsctl, confirmed: map[string]bool{}, preTimers: map[string]*time.Timer{}}
 }
 
 func (m *FIPSMesh) run(name string, args ...string) ([]byte, error) {
@@ -380,6 +395,13 @@ func (m *FIPSMesh) Reconcile(p Params) ([]FIPSAdmissionStatus, error) {
 			}
 		}
 	}
+	// A COMMITTED member that still carries a TEMPORARY pre-admission is a
+	// mutation too: the fact promotes it to the full port set (§10.2 item 4).
+	// Without this the idempotent path above would skip the promotion of a peer
+	// whose ACL line a pre-admission had already put there.
+	if !needMutation && m.promotionPendingLocked(want.admit) {
+		needMutation = true
+	}
 	if !needMutation && !needsProbe {
 		return m.reportLocked(want)
 	}
@@ -445,6 +467,23 @@ func (m *FIPSMesh) Reconcile(p Params) ([]FIPSAdmissionStatus, error) {
 			m.remember(nil, err)
 			return nil, err
 		}
+	}
+
+	// THE FACT PROMOTES (§10.2 item 4) — AND NOTHING ELSE DOES. This is the only
+	// call site, it is reached only with COMMITTED Params, and the ports are
+	// derived from the member's committed index. A member that never had a
+	// pre-admission is untouched: its firewall drop-in stays operator-owned, as
+	// it is today. A promotion that cannot be justified is a NAMED failure that
+	// leaves the temporary entry bounded rather than a wider one.
+	var promoteErr error
+	for _, mem := range want.admit {
+		if err := m.promoteCommittedLocked(mem); err != nil {
+			promoteErr = errors.Join(promoteErr, err)
+		}
+	}
+	if promoteErr != nil {
+		m.remember(nil, promoteErr)
+		return nil, promoteErr
 	}
 
 	statuses := map[string]*FIPSAdmissionStatus{}
@@ -657,8 +696,28 @@ func (m *FIPSMesh) Snapshot() map[string]any {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	out := map[string]any{"acl": m.ACLPath, "members": append([]FIPSAdmissionStatus(nil), m.last...)}
+	// TEMPORARY pre-admissions are reported in their OWN section, never in
+	// members[]: nothing that reads "members" can mistake a window for a join.
+	if pre := m.preAdmissionsLocked(); len(pre) > 0 {
+		out["preAdmissions"] = pre
+	}
 	if m.lastErr != "" {
 		out["error"] = m.lastErr
 	}
+	return out
+}
+
+// preAdmissionsLocked is PreAdmissions with the lock already held.
+func (m *FIPSMesh) preAdmissionsLocked() []FIPSPreAdmissionStatus {
+	recs, err := m.readPreFile()
+	if err != nil {
+		return []FIPSPreAdmissionStatus{{Error: err.Error()}}
+	}
+	now := m.now()
+	out := make([]FIPSPreAdmissionStatus, 0, len(recs))
+	for _, r := range recs {
+		out = append(out, r.status(now))
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ExpiresAt < out[j].ExpiresAt })
 	return out
 }

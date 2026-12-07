@@ -109,10 +109,16 @@ func testMesh(t *testing.T, f *fakeFIPS) (*FIPSMesh, string) {
 	return m, path
 }
 
+// readACL reads the ACL file's non-blank lines. A MISSING file is an empty ACL,
+// not an error: "nothing is admitted" is the state of a host that has never
+// admitted anyone, and several negatives assert exactly that.
 func readACL(t *testing.T, path string) []string {
 	t.Helper()
 	b, err := os.ReadFile(path)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		t.Fatal(err)
 	}
 	var out []string

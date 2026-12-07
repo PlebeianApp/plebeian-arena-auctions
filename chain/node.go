@@ -430,6 +430,9 @@ func cmdNode(args []string) {
 	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS mesh ACL the VALIDATOR admits committed members to; the only file this process writes (group fipsmesh, mode 0660). Every write is preceded and followed by a `fipsctl acl show` default-deny check")
 	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for `acl show` (read) and `probe` (handshake confirmation)")
 	fipsAdmission := fs.Bool("fips-admission", true, "admit each committed member's committed FIPS npub after the membership fact commits, and confirm the join with a probe (RULING-2026-12-06); a legacy roster with no committed FIPS identities is a no-op")
+	fipsAllowPeer := fs.String("fips-allow-peer", fipsAllowPeerDefault, "RULING §10: the single-purpose root helper the pre-admission/promotion/revocation go through; it writes the ACL entry and its port-scoped drop-in TOGETHER")
+	fipsSudo := fs.Bool("fips-sudo", true, "run the helper under `sudo -n` (the validator is not root)")
+	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY, port-scoped pre-admissions (default <home>/config/fips_preadmissions.json). The node REAPS expired entries from it, so a killed ceremony cannot leave a port open")
 	fs.Parse(args)
 	if *every < 0 || *retain < 0 {
 		log.Fatal("-snapshot-every and -retain-blocks must be >= 0")
@@ -496,6 +499,16 @@ func cmdNode(args []string) {
 		// reconciles it after every committed block, and the startup pass below
 		// covers a restart that happens after the fact already committed.
 		app.fips = NewFIPSMesh(*fipsACL, *fipsCtl)
+		// RULING §10: the SAME client carries the port-scoped pre-admission and
+		// its promotion, and the node is the long-lived half of the time box —
+		// the ceremony CLI may be killed, the record file and this reaper are
+		// what make "on expiry: revoke" true regardless.
+		app.fips.AllowPeer = *fipsAllowPeer
+		app.fips.Sudo = *fipsSudo
+		app.fips.PreFile = *fipsPreFile
+		if app.fips.PreFile == "" {
+			app.fips.PreFile = filepath.Join(home, "config", "fips_preadmissions.json")
+		}
 	}
 	// ADR 0003 §2: start from the newest verified snapshot, if any.
 	app.snap = &snapshotter{dir: snapshotDir(home), every: *every}
@@ -521,6 +534,10 @@ func cmdNode(args []string) {
 			p = gp
 		}
 		go reconcileFIPS(app.fips, p, "startup")
+		// THE TIME BOX'S LONG-LIVED HALF (§10.2 item 2). Any temporary entry
+		// whose window has closed is revoked here, whatever process created it
+		// and whether or not that process is still alive.
+		go app.fips.StartPreAdmissionReaper(15 * time.Second)
 	}
 	// The node's OWN share is selected by the chain's CURRENT cohort, read from
 	// COMMITTED state -- not from the genesis file, whose key goes stale the

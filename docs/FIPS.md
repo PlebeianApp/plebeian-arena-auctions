@@ -109,9 +109,10 @@ Two files decide who can reach this node over the mesh:
 **The ACL is not an operator step.** `peers.allow` is the file the **validator
 process** writes after the chain commits a membership fact; the admitted npub is
 the one the COMMITTED roster names (`Validators[].fipsNpub`, inside the admission
-digest), never one a pairing message supplies. Do not pre-open it and do not run
-`fips-allow-peer` for a joining validator — that helper admits an identity the
-chain has not accepted, which is the hole the ruling removes.
+digest), never one a pairing message supplies. Do not pre-open it (the one bounded
+exception is the port-scoped pre-admission below) — `fips-allow-peer` run by hand
+for a joining validator admits an identity the chain has not accepted, and stays
+the hole the ruling removes.
 
 The narrowest grant that works is group ownership plus mode `0660`:
 
@@ -146,6 +147,76 @@ The firewall drop-in (`fips.d/arena-frost.nft`, one `accept` per derived mesh
 address, default drop) is **operator-owned** and is not touched by the
 validator. Derive addresses with `fipsctl address <npub>`; never hand-compute
 them.
+
+## Port-scoped pre-admission for the ceremony (RULING §10 — Option B)
+
+**Why it exists.** The membership fact carries the ceremony's output
+(`frostPublic`), so the FROST ceremony must run BEFORE the fact commits, and the
+ceremony dials the peer over the mesh — a circle (§9.2 of the ruling). §10 breaks
+it the other way round from Option A: **establish the transport first, run the
+real ceremony over it, and let success be the evidence.** A ceremony run over the
+relay would commit a cohort key for a peer that has never demonstrated it can
+reach the mesh at all.
+
+**Why it is safe: port scoping, not ordering.** The ACL grants the **peer**;
+the drop-in grants **ports**. So the pre-admission writes the peer's npub to
+`peers.allow` and opens **only the ceremony port** (`-dkg-addr`'s port, e.g.
+7201) in `fips.d/peer-<x>.nft`. The node's mesh HTTP port (7101) stays **closed**
+to that peer, so `/state`, `/bid` (including the Cashu `Proofs`), `/status`,
+`/pairs`, `/joins` and `/frost/*` are unreachable from it; only `/dkg/*` on the
+ceremony listener is served, and that listener is a separate one
+(`runDKGSide` mounts it; `arena node` does not).
+
+**It is not admission.** A pre-admission grants no **joined** status, no signing
+authority and no committed state. It is reported in its own `/status` section —
+`fipsAdmission.preAdmissions[]` — never in `members[]`. The ceremony endpoints
+are identity-checked independently (`dkgAuth` in `dkgservice.go` requires a
+signed envelope: being able to reach the port is not an identity).
+
+**It is bounded, three ways.**
+
+- **Window.** Bounded by `-dkg-deadline` (default 3 min), hard-capped at 10 min.
+  On expiry the entry is revoked, by the in-process timer **and** by the node's
+  reaper, which reads `<home>/config/fips_preadmissions.json` — so a ceremony
+  process that is killed still cannot leave a port open.
+- **Failure.** A ceremony that does not complete revokes immediately, not at the
+  timer: `arena pair-accept` / `arena pair-request -wait` revoke on any error
+  path of the ceremony.
+- **Promotion.** When the committed membership fact lands, the committed roster's
+  member is seen by `Reconcile` with a pre-admission record, and the entry is
+  promoted to the **full** port set its committed index implies (mesh HTTP +
+  CometBFT p2p). Nothing else promotes: not a pairing request, not a flag.
+
+**The privilege.** The validator is not root and does not write `fips.d/` itself.
+It runs ONE single-purpose helper, with the npub validated by the helper's own
+`fipsctl address` call and ports restricted to 1..65535 integers:
+
+```
+# /etc/sudoers.d/arena-fips
+arena ALL=(root) NOPASSWD: /usr/local/sbin/fips-allow-peer *
+```
+
+The exact commands are `sudo -n /usr/local/sbin/fips-allow-peer <npub> <port>`
+(pre-admission), `... <npub> <p1> <p2>` (promotion) and `... --revoke <npub>`
+(revocation / expiry). Truthfully: a sudoers rule is **command-granular, not
+argument-granular**, so a *compromised* validator could call that one helper with
+a different npub or port. The committed-state guarantee is a property of the code
+path, not a sandbox — and the alternative (making `fips.d/` group-writable) would
+be strictly worse, because it would let the validator write any firewall rule.
+Either way the helper cannot reach `fips.yaml`, `fips.key`, `fips.nft` or the ACL
+**mode**.
+
+**Disable it** with `-preadmit=false` on `pair-accept` / `pair-request`. The
+mechanism is off in library callers (the zero option value), so nothing shells out
+unless the CLI asks.
+
+**Check it:**
+
+```bash
+cat /etc/fips/fips.d/peer-<x>.nft            # the ports open to that peer, and nothing else
+grep -F <npub> /etc/fips/peers.allow        # the ACL line
+curl -s <mesh>/status | jq .fipsAdmission.preAdmissions
+```
 
 ## Verify the loaded state, not the file
 

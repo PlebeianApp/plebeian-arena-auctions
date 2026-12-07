@@ -11,12 +11,12 @@ missing from `arena` help, the binary is older than this runbook — stop.
 ## 0. The order, and why it is this order
 
 ``` 
-request → approve → arena dkg (out-of-band) → the fact (carrying the round-2 set) → commit → VALIDATOR admits the committed npub (ACL) → handshake/probe confirms the join → repoint pickup
+request → approve → the ceremony (`arena dkg` / `pair-accept -dkg-addr`) over the MESH, behind a TEMPORARY port-scoped pre-admission for the ceremony port (§5.1) → the fact (carrying the round-2 set) → commit → VALIDATOR admits the committed npub (ACL) → handshake/probe confirms the join → repoint pickup
 ```
 
 Read the three consequences before starting:
 
-- **The ACL is opened by the VALIDATOR, AFTER the chain accepts — never by an operator before it.** There is no `fips-allow-peer` step in this runbook any more. The membership fact commits each member's FIPS npub (inside `Validators[].fipsNpub`, covered by the admission digest); on the block that commits it, every validator's `arena node` reconciles its own `peers.allow` from that committed roster (`fipsadmission.go`). A pairing request may *name* an npub, but only the committed fact authorises it. **Do not pre-open the ACL**: an identity the chain has not accepted is not admitted, and the daemon has no step for it.
+- **The ACL is opened by the VALIDATOR, AFTER the chain accepts — never by an operator before it.** There is no `fips-allow-peer` step in this runbook any more. The membership fact commits each member's FIPS npub (inside `Validators[].fipsNpub`, covered by the admission digest); on the block that commits it, every validator's `arena node` reconciles its own `peers.allow` from that committed roster (`fipsadmission.go`). A pairing request may *name* an npub, but only the committed fact authorises it. **Do not pre-open the ACL**: an identity the chain has not accepted is not admitted, and the daemon has no step for it. The ONE bounded exception is the ceremony's own port-scoped, time-boxed pre-admission (§5.1) — one port, minutes, revoked on failure, no joined status and no signing authority.
 - **The join is confirmed by a handshake, not assumed.** After the ACL entry is written the validator runs `fipsctl probe <npub>`. Only a positive probe sets **joined** in `/status` (`fipsAdmission.members[]`). A failed probe is a named `fips_admission_probe_failed`, the just-added entry is withdrawn, and the member is reported **not joined** — a silent success does not exist.
 - **`commit` and `repoint` are one transition, not two commands.** The membership fact's block materialises the pre-change set, appends the new cohort and repoints the top-level `Params` fields. The validators then pick the new cohort up **without a restart** (Item 3, all six surfaces). Nothing here restarts a node or re-runs the ceremony.
 - **The app half must be live BEFORE the fact lands.** The fact's block *is* the repoint, so an app that still pins to the old generation goes dark on terms the moment it commits. That app change is Item 7's and lives in the app repo (out of scope for this runbook) — but it is a **gate on step 7**, not a follow-up. Do not submit the fact without it.
@@ -33,7 +33,7 @@ Read the three consequences before starting:
 | 2 | publish the join request (1455) | joiner, over the relay | none |
 | 3a | propose ("admit this request") | one operator | none |
 | 3b | every validator approves the same request id (1456) | all validators | none |
-| 4 | `arena dkg` for the new cohort — **out-of-band, no FIPS ACL access** (§5) | all participants | none |
+| 4 | the ceremony for the new cohort, over the mesh, behind a **temporary port-scoped pre-admission** (§5.1, ITEM 6 §10) | all participants | none |
 | 5 | receipts exchanged and verified | all participants | none |
 | 6 | a validator submits the fact (1453) with the round-2 set | one validator | **commit + repoint, one transition** |
 | 7 | the repoint — **the app half must already be live** | app owners | (same block as 6) |
@@ -41,7 +41,7 @@ Read the three consequences before starting:
 | 9 | nodes pick the cohort up, no restart | all validators | none |
 | 10 | the app reads the new generation | app | none |
 
-Two cross-references worth knowing before step 4: `-mesh-peers` (§5.2) is the address table the FROST round dials, and it must name **every** machine in the new cohort — by identity, not by position. The DKG participant ids (`arena dkg -peer <i>:…`, §6) follow the **cohort's** member order, which is a different thing from the flag's order.
+Two cross-references worth knowing before step 4: `-mesh-peers` (§5.3) is the address table the FROST round dials, and it must name **every** machine in the new cohort — by identity, not by position. The DKG participant ids (`arena dkg -peer <i>:…`, §6) follow the **cohort's** member order, which is a different thing from the flag's order.
 
 ---
 
@@ -264,8 +264,14 @@ precondition.
 
 **There is no operator ACL step any more, and there is no loop to count.** The old
 `fips-allow-peer` instruction in this section was the security hole the ruling
-(2026-12-06) removes: it admitted an identity the chain had not accepted. Do not run it.
-Do not pre-open `peers.allow`.
+(2026-12-06) removes: it admitted an identity the chain had not accepted. Do not run it
+by hand. Do not pre-open `peers.allow`.
+
+**The ONE exception, and it is not this one:** the ceremony's own port-scoped,
+time-boxed pre-admission (§5.1) — created by `arena pair-accept` / `arena pair-request
+-wait`, for the ceremony port only, expiring in minutes, revoked on failure. It grants no
+joined status, no signing authority and no committed state. Everything below is the
+PERMANENT admission, and only the committed fact produces it.
 
 The admission is a consequence of the committed membership fact:
 
@@ -305,10 +311,53 @@ request cannot use it), not a sandbox against arbitrary code execution inside th
 a sandbox would require removing the npub from the validator entirely, which is not
 practical here.
 
-The firewall drop-in (`fips.d/peer-<hex>.nft`) is **operator-owned** and the validator never
-writes it: derive its address with `fipsctl address <npub>`, never by hand.
+The firewall drop-in (`fips.d/peer-<hex>.nft`) is **operator-owned** for permanent
+members: the validator never writes it, and a member admitted by the fact has whatever
+ports the operator's drop-in opens. Derive its address with `fipsctl address <npub>`,
+never by hand. The ONE case where the validator's helper writes a drop-in is the
+pre-admission below, and it writes exactly one port.
 
-### 5.1 If `/status` does not show the member joined
+### 5.1 The ceremony's port-scoped pre-admission (RULING §10 — Option B)
+
+The membership fact **contains** the ceremony's output, so the ceremony must run before
+the fact — and the ceremony dials the peer over the mesh (§9.2). The ruling resolves it
+by establishing the transport first and running the real ceremony over it, so a
+successful ceremony is itself the proof that FIPS reachability works.
+
+```
+pair-announce (relay)              no mesh
+pair-request  (relay)              no mesh
+pair-accept / pair-request -wait:  TEMPORARY, PORT-SCOPED pre-admission  ◄── this
+FROST ceremony over the MESH       its success PROVES the transport
+membership fact (1453) commits
+the fact PROMOTES the entry to FULL; the timer is cancelled
+  — or, if no fact lands, the entry is REVOKED at expiry
+```
+
+- **What is opened:** the peer's npub in `peers.allow`, and **only the ceremony port**
+  (`-dkg-addr`'s port) in `fips.d/peer-<hex>.nft`. The node's mesh HTTP port (7101)
+  stays **closed** to that peer, so `/state`, `/bid` (incl. Cashu `Proofs`), `/status`,
+  `/pairs` and `/frost/*` are unreachable during the window.
+- **How long:** bounded by `-dkg-deadline` (default 3 min), capped at 10 min. The
+  in-process timer revokes at expiry, and so does `arena node` (it reaps
+  `<home>/config/fips_preadmissions.json` every 15 s) — a killed ceremony process
+  cannot leave a port open.
+- **On failure:** revoked immediately, not at the timer.
+- **Promotion:** only the committed membership fact. It rewrites the drop-in with the
+  full port set the member's committed index implies, and clears the record.
+- **What it does NOT do:** no `joined` status (only a probe after the fact sets that), no
+  signing authority, no committed state, no entry in `fipsAdmission.members[]` — it shows
+  under `fipsAdmission.preAdmissions[]`.
+- **Turn it off:** `-preadmit=false`.
+
+Check it during the window and after:
+
+```bash
+cat /etc/fips/fips.d/peer-<hex>.nft              # one accept line per open port
+curl -s <mesh>/status | jq .fipsAdmission.preAdmissions
+```
+
+### 5.2 If `/status` does not show the member joined
 
 **DO NOT RESTART the FIPS daemon to make the ACL take.** The daemon re-reads
 `peers.allow` itself within ~2 s. Stop and read the named error, do not pre-open the ACL.
@@ -324,7 +373,7 @@ A node that restarts reconciles from its committed snapshot at startup, so a cra
 the write and the probe is retried without the next block. A legacy roster with **no**
 committed `fipsNpub` is a no-op — it is not an admission and not an error.
 
-### 5.2 The mesh address table: `-mesh-peers` is keyed by IDENTITY (Item 8)
+### 5.3 The mesh address table: `-mesh-peers` is keyed by IDENTITY (Item 8)
 
 `arena node` and `arena gateway` both take **`-mesh-peers`**: the mesh listeners of the validator
 set, comma-separated. It is the table every FROST round is dialled from, so it must name every
@@ -393,14 +442,24 @@ by identity — but the key material must match the cohort position.
 
 ## 6. The ceremony, and the receipts
 
-**The ceremony must run over a path that does NOT need the FIPS ACL** — acceptance has not
-happened yet, so the VALIDATOR has not admitted the joiner. The current `arena dkg` dials
-`-peer <host:port>` over the mesh, and that is the ordering inversion the ruling names: it
-would need the ACL open *before* the fact, which is forbidden. Until `arena dkg` grows a
-relay/Nostr transport, run its transport out-of-band (an operator-provisioned tunnel or a
-relay that is not the FIPS mesh). **Do not solve this by pre-opening `peers.allow`**; that
-is the hole, not the workaround. This limitation is stated rather than hidden: the mesh
-admission implemented here is correct, but the ceremony transport is not yet re-ordered.
+**The ceremony must run over the MESH, and the transport has to exist before it.** The
+membership fact carries the ceremony's output, so the ceremony comes first — and the
+ceremony dials the peer. RULING §10 resolves the circle the only way that also proves the
+transport: the accepting side takes a **temporary, port-scoped, time-boxed pre-admission**
+for the peer's npub on the ceremony port alone (§5.1), the real ceremony runs over the
+mesh, and its success is the evidence that FIPS reachability works. The pre-admission
+expires or is revoked on failure, and only the committed fact promotes it to a full entry.
+
+**The pairing flow does this for you:** `arena pair-accept -mint … -dkg-addr <ip:7201>`
+and `arena pair-request -wait … -dkg-addr <ip:7201>`. It needs the helper grant in §5.1
+and `-preadmit=false` turns it off.
+
+**`arena dkg` (the standalone CLI) does NOT pre-admit anything.** Its peer list is a
+command-line flag, and an npub typed on a command line is caller-supplied rather than the
+one the acceptor's own node verified on the relay — the defect class the ruling names. Use
+the pairing flow for a real join; if you drive `arena dkg` by hand, the mesh must already
+be open to every participant by other means, and **do not solve that by pre-opening
+`peers.allow`** — that is the hole, not the workaround.
 
 ```bash
 arena dkg -root /opt/arena/chain -id <n> -cohort cohort-<k> -max <new size> -min <quorum> \

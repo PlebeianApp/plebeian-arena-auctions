@@ -28,6 +28,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -143,6 +144,10 @@ type pairRequestOpts struct {
 	P2PAddr     string
 	DKGAddr     string
 	DKGDeadline time.Duration
+	// PreAdmit is RULING §10's port-scoped, time-boxed pre-admission for the
+	// ceremony (Option B). Zero value = disabled, which is what the unit tests
+	// use: nothing in this file shells out to a helper unless the CLI asks.
+	PreAdmit ceremonyPreAdmitOpts
 	// Mint, when set, makes the joiner re-derive the joint genesis from its own
 	// share and the mint, so a digest-only accept needs no node to serve it.
 	Mint     string
@@ -183,6 +188,9 @@ type pairAcceptOpts struct {
 	P2PAddr     string
 	DKGAddr     string
 	DKGDeadline time.Duration
+	// PreAdmit is RULING §10's port-scoped, time-boxed pre-admission for the
+	// ceremony (Option B). Zero value = disabled (the unit tests' case).
+	PreAdmit ceremonyPreAdmitOpts
 	// AllowEmptyAppState is TEST-ONLY: it lets a genesis be formed with `{}` app
 	// state, the Stage B shape. The CLI never sets it -- such a genesis cannot
 	// start a node.
@@ -428,12 +436,32 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 		if deadline <= 0 {
 			deadline = 3 * time.Minute
 		}
+		// RULING §10 — OPTION B, JOINER SIDE. The announcer's npub is admitted
+		// for THIS machine's ceremony port only, for the ceremony window: the
+		// mirror of the acceptor's pre-admission, and just as bounded. A failed
+		// ceremony revokes it immediately (the defer below).
+		pre, perr := startCeremonyPreAdmission(opts.PreAdmit, announce.FIPSNpub, announce.ValidatorName, announce.RosterPubkey,
+			"pair-request answered announce "+announce.AnnounceID, opts.DKGAddr, deadline, out)
+		if perr != nil {
+			fmt.Fprintf(out, "pre-admission   : NOT created (%v)\n", perr)
+			fmt.Fprintf(out, "                  the ceremony will still run; the announcer must already be reachable over the mesh\n")
+		}
+		ceremonyOK := false
+		defer func() {
+			if pre != nil && !ceremonyOK {
+				pre.Failed(out, "the ceremony did not complete")
+			}
+		}()
 		res, err := runPairDKG(pairDKGOpts{
 			Home: opts.Home, ID: 2, PeerID: 1, PeerNpub: announce.RosterPubkey,
 			PeerAddr: announce.DKGAddr, ListenAddr: opts.DKGAddr, Deadline: deadline, Out: out,
 		})
 		if err != nil {
 			return err
+		}
+		ceremonyOK = true
+		if pre != nil {
+			pre.Succeeded(fmt.Sprintf("cohort %s, spec hash %s, group key %s", pairCohort, shortHash(res.SpecHash), res.Final.GroupKey))
 		}
 		fmt.Fprintf(out, "FROST share written to %s, group key %s\n", res.SharePath, res.Final.GroupKey)
 	}
@@ -810,12 +838,35 @@ func pairAcceptGroupKey(opts pairAcceptOpts, req *PendingPairRequest, out io.Wri
 	if deadline <= 0 {
 		deadline = 3 * time.Minute
 	}
+	// RULING §10 — OPTION B, ACCEPTOR SIDE. The requester's npub is admitted for
+	// THIS machine's CEREMONY PORT ONLY, for the ceremony window, before the
+	// ceremony runs. It is revoked IMMEDIATELY if the ceremony fails (the defer
+	// below); if the ceremony succeeds it is kept — the transport proof — and
+	// bounded by the window until a committed fact promotes it.
+	// The node's own mesh HTTP port stays closed to that peer, so /state and
+	// /bid (incl. Cashu Proofs) are not reachable during the window.
+	pre, perr := startCeremonyPreAdmission(opts.PreAdmit, req.FIPSNpub, req.ValidatorName, req.RosterPubkey,
+		"pair-accept request "+req.RequestID, opts.DKGAddr, deadline, out)
+	if perr != nil {
+		fmt.Fprintf(out, "pre-admission   : NOT created (%v)\n", perr)
+		fmt.Fprintf(out, "                  the ceremony will still run; the peer must already be reachable over the mesh\n")
+	}
+	ceremonyOK := false
+	defer func() {
+		if pre != nil && !ceremonyOK {
+			pre.Failed(out, "the ceremony did not complete")
+		}
+	}()
 	res, err := runPairDKG(pairDKGOpts{
 		Home: opts.Home, ID: 1, PeerID: 2, PeerNpub: req.RosterPubkey,
 		PeerAddr: req.DKGAddr, ListenAddr: opts.DKGAddr, Deadline: deadline, Out: out,
 	})
 	if err != nil {
 		return "", nil, err
+	}
+	ceremonyOK = true
+	if pre != nil {
+		pre.Succeeded(fmt.Sprintf("cohort %s, spec hash %s, group key %s", pairCohort, shortHash(res.SpecHash), res.Final.GroupKey))
 	}
 	return res.Final.GroupKey, res.Final.PublicKeyP, nil
 }
@@ -996,6 +1047,12 @@ func cmdPairRequest(args []string) {
 	dkgAddr := fs.String("dkg-addr", "", "STAGE E: the host:port this machine's FROST ceremony listener binds; with -wait it runs the cooperative ceremony against the announcer's dkg_addr")
 	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long the cooperative FROST ceremony may take")
 	mint := fs.String("mint", "", "STAGE E: the mint a BOOTABLE joint genesis commits; with -mint the joiner re-derives the genesis from its own share, so a digest-only accept needs no node")
+	preAdmit := fs.Bool("preadmit", true, "RULING §10: before the ceremony, admit the announcer's FIPS npub for the CEREMONY PORT ONLY (-dkg-addr's port), time-boxed by -dkg-deadline and revoked on failure/expiry; the node's mesh HTTP port stays closed to it until a committed fact promotes it")
+	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS peer ACL the pre-admission is written to (via the helper below)")
+	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for the `acl show` default-deny check")
+	fipsAllowPeer := fs.String("fips-allow-peer", fipsAllowPeerDefault, "the single-purpose root helper that writes the ACL entry AND its port-scoped drop-in together")
+	fipsSudo := fs.Bool("fips-sudo", true, "run the helper under `sudo -n` (the validator is not root)")
+	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY pre-admissions (default <home>/config/fips_preadmissions.json); the node reaps expired entries from it")
 	chainID := fs.String("chain-id", pairChainID, "chain id of the joint genesis formed without -genesis")
 	pairsFrom := fs.String("pairs-from", "node", "read the pending pairing view from node (/pairs) or relay (the events the relay retains)")
 	fs.Parse(args)
@@ -1024,6 +1081,7 @@ func cmdPairRequest(args []string) {
 		PeerURL: *genesisURL,
 		P2PAddr: *p2pAddr, DKGAddr: *dkgAddr, DKGDeadline: *dkgDeadline,
 		Mint: *mint, ChainID: *chainID,
+		PreAdmit: pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile),
 	}, os.Stdout, publishJoinEvent, fetch)
 	if err != nil {
 		pairFatal("pair-request", err)
@@ -1045,6 +1103,12 @@ func cmdPairAccept(args []string) {
 	p2pAddr := fs.String("p2p-addr", "", "STAGE E: the host:port this machine's CometBFT p2p listener is dialled at; the accept names it so the joiner can write peers.txt")
 	dkgAddr := fs.String("dkg-addr", "", "STAGE E: the host:port this machine's FROST ceremony listener binds; with -mint and no -group-key it runs the cooperative ceremony against the requester's dkg_addr")
 	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long the cooperative FROST ceremony may take")
+	preAdmit := fs.Bool("preadmit", true, "RULING §10: before the ceremony, admit the requester's FIPS npub for the CEREMONY PORT ONLY (-dkg-addr's port), time-boxed by -dkg-deadline and revoked on failure/expiry; the node's mesh HTTP port stays closed to it until a committed fact promotes it")
+	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS peer ACL the pre-admission is written to (via the helper below)")
+	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for the `acl show` default-deny check")
+	fipsAllowPeer := fs.String("fips-allow-peer", fipsAllowPeerDefault, "the single-purpose root helper that writes the ACL entry AND its port-scoped drop-in together")
+	fipsSudo := fs.Bool("fips-sudo", true, "run the helper under `sudo -n` (the validator is not root)")
+	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY pre-admissions (default <home>/config/fips_preadmissions.json); the node reaps expired entries from it")
 	pairsFrom := fs.String("pairs-from", "node", "read the pending pairing view from node (/pairs) or relay (the events the relay retains)")
 	idx := fs.Int("i", 1, "validator number whose mesh listener holds the request")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the validator's mesh listener is reached at")
@@ -1075,6 +1139,7 @@ func cmdPairAccept(args []string) {
 		ChainID: *chainID, NodeURL: target, Relay: *relay, At: *at,
 		Mint: *mint, GroupKey: *groupKey, FrostPublicPath: *frostPublic,
 		P2PAddr: *p2pAddr, DKGAddr: *dkgAddr, DKGDeadline: *dkgDeadline,
+		PreAdmit: pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile),
 	}, os.Stdout, publishJoinEvent, fetch)
 	if err != nil {
 		pairFatal("pair-accept", err)
@@ -1084,4 +1149,18 @@ func cmdPairAccept(args []string) {
 func pairFatal(name string, err error) {
 	fmt.Fprintf(os.Stderr, "arena %s: %v\n", name, err)
 	os.Exit(1)
+}
+
+// pairPreAdmitOpts assembles the pre-admission configuration and resolves the
+// record file's default location. The record file is the DURABLE half of the
+// time box: the node on the same host reaps expired entries from it, so a
+// ceremony process that is killed cannot leave a port open.
+func pairPreAdmitOpts(enabled bool, home, acl, fipsctl, allowPeer string, sudo bool, preFile string) ceremonyPreAdmitOpts {
+	if preFile == "" && home != "" {
+		preFile = filepath.Join(home, "config", "fips_preadmissions.json")
+	}
+	return ceremonyPreAdmitOpts{
+		Enabled: enabled, ACL: acl, FIPSCtl: fipsctl,
+		AllowPeer: allowPeer, Sudo: sudo, PreFile: preFile,
+	}
 }
