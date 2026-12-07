@@ -5,12 +5,25 @@ package main
 // through.
 //
 // WHY THIS IS NOT THE JOIN LAYER. JOIN attaches a validator to an EXISTING
-// chain as a co-signer in a new cohort (joinrequest.go); it never makes anybody
-// a CometBFT validator. PAIR is the ratified bootstrap -- "start at 2-of-2; a
+// chain in a new cohort through a kind-1453 membership fact, which Stage F
+// (e3181f5) emits into the CometBFT validator set at consensusPower: a joiner
+// PRODUCES BLOCKS and signs, exactly like a founder (app.go:1711-1720 derives
+// ValidatorUpdates from Params.Validators, which the membership fact writes;
+// consensus.go:80-81 pins the one power). This comment used to say a joiner
+// "never makes anybody a CometBFT validator" -- that was true when it was
+// written (669f594, two hours before Stage F) and Stage F changed it without
+// updating this text. PAIR is the ratified bootstrap -- "start at 2-of-2; a
 // validator coming online first asks to be linked with another validator"
 // (OWNER-DECISIONS-2026-12-03.md:28,38) -- where two validators CREATE a chain
 // together. Nothing existed for it, so the kinds are new and the flow is
 // announce -> request -> accept.
+//
+// LEGACY GENESIS CAVEAT: on a pre-Stage-F genesis whose members carry no
+// ConsensusPubkey, a join fact that names no keys emits no update and the
+// joiner is a FROST co-signer only (consensus.go:310-314 takes the legacy
+// branch). checkConsensusBinding refuses that shape once the chain binds keys,
+// so it is migratable in the same fact -- but confirm the deployed genesis
+// before promising a third validator.
 //
 // RELAY-ONLY, LIKE THE JOIN LAYER. None of these kinds is a chain transaction:
 // they are absent from nostr.go's published kind map, absent from RelayKinds
