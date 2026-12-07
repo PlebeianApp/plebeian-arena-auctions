@@ -46,8 +46,19 @@
 #     a rule admitting fips0 is required, because ufw's `Default: deny (incoming)`
 #     drops every inbound SYN on fips0 before the fips table ever sees it
 #
-# It never REMEDIATES: it does not apply the ruleset, does not enable a systemd
-# unit and does not change the firewall — it names the remedy and exits non-zero.
+# WHAT IT APPLIES (writing a drop-in is not the same as opening a port):
+#   * the ruleset that INCLUDES the drop-in is applied — after the drop-in is
+#     written on the add path, and after it is removed on --revoke, so the
+#     change takes effect rather than waiting for a manual reload. It prefers
+#     `systemctl reload fips-firewall.service` when that unit is active, and
+#     falls back to `nft -f /etc/fips/fips.nft` when the baseline exists and
+#     loads. A written-but-unapplied drop-in is the exact silent no-op this
+#     helper exists to prevent, so if NEITHER path applies the call fails and
+#     names the command to run.
+#
+# It never ENABLES a systemd unit and never changes the firewall policy: the
+# `inet fips` precondition stays a REFUSAL (it does not auto-enable
+# fips-firewall.service), and ufw is only checked, never modified.
 #
 # WHAT IT CANNOT TOUCH: fips.yaml (allow_all / default_decision /
 # enforcement_active), fips.key, fips.pub, fips.nft, and any drop-in other than
@@ -65,10 +76,11 @@
 # shipped fragment is anchored, but the guarantee must not rest on either, so the
 # path is a constant now.
 #
-# The remaining overrides (FIPS_ACL, FIPS_DROPIN_DIR, FIPSCTL, NFT, UFW,
-# FIPS_IFACE) exist only so the helper — including its verification of the LIVE
-# kernel ruleset and the host firewall — can be tested against a scratch
-# directory and against fake `nft`/`ufw` binaries. They are inert under the
+# The remaining overrides (FIPS_ACL, FIPS_DROPIN_DIR, FIPSCTL, NFT, SYSTEMCTL,
+# UFW, FIPS_IFACE) exist only so the helper — including its application of the
+# ruleset and its verification of the LIVE kernel ruleset and the host firewall
+# — can be tested against a scratch directory and against fake
+# `nft`/`systemctl`/`ufw` binaries. They are inert under the
 # shipped rule (env_reset + an anchored argument match); a deployment that allows
 # `sudo -E` or `env_keep` for this helper would defeat them, which is why the
 # guide says to check the installed rule.
@@ -80,9 +92,11 @@ DROPIN_DIR="${FIPS_DROPIN_DIR:-/etc/fips/fips.d}"
 BASELINE="/etc/fips/fips.nft"
 FIPSCTL="${FIPSCTL:-fipsctl}"
 # The external commands and the mesh interface are overridable for the same
-# test-only reason as the paths above: a fake `nft`/`ufw` lets the post-write
-# verification be exercised without a kernel or a live firewall.
+# test-only reason as the paths above: a fake `nft`/`systemctl`/`ufw` lets the
+# ruleset application and the post-write verification be exercised without a
+# kernel or a live firewall.
 NFT="${NFT:-nft}"
+SYSTEMCTL="${SYSTEMCTL:-systemctl}"
 UFW="${UFW:-ufw}"
 FIPS_IFACE="${FIPS_IFACE:-fips0}"
 
@@ -93,6 +107,33 @@ die() {
 
 warn() {
   printf 'fips-allow-peer: warning: %s\n' "$1" >&2
+}
+
+# apply_ruleset makes the drop-in this invocation wrote — or removed — real in
+# the kernel. A file in fips.d/ is inert until the ruleset that includes it is
+# (re)applied, so without this step the write is a silent no-op: the port stays
+# closed and every status command still reads green. That is the defect this
+# helper exists to prevent, so "wrote a file but never applied it" is fatal.
+#
+# Two ways to apply it, in order:
+#   1. `systemctl reload fips-firewall.service`, when the unit is active. Its
+#      ExecReload re-applies the baseline AND its includes — the same thing a
+#      manual reload does.
+#   2. `nft -f /etc/fips/fips.nft`, when the baseline exists and nft loads it.
+#      (Reached when the unit is absent or inactive but the baseline is present.)
+# If neither applies, the rule is written but unapplied, so die naming the
+# command to run. This NEVER enables the unit: the `inet fips` precondition
+# above stays a refusal.
+apply_ruleset() {
+  if command -v "$SYSTEMCTL" >/dev/null 2>&1 && "$SYSTEMCTL" is-active fips-firewall >/dev/null 2>&1; then
+    "$SYSTEMCTL" reload fips-firewall.service >/dev/null 2>&1 ||
+      die "fips-firewall.service is active but could not be reloaded — the drop-in on disk is inert and the port stays closed; run: systemctl reload fips-firewall.service"
+    return 0
+  fi
+  if [ -e "$BASELINE" ] && command -v "$NFT" >/dev/null 2>&1 && "$NFT" -f "$BASELINE" >/dev/null 2>&1; then
+    return 0
+  fi
+  die "cannot apply the ruleset: fips-firewall.service is not active and '$NFT -f $BASELINE' did not load — the drop-in on disk is inert and the port stays closed; run: systemctl reload fips-firewall.service (or nft -f $BASELINE)"
 }
 
 # sync_file flushes a file's data to disk before it replaces the ACL, so a crash
@@ -203,6 +244,9 @@ main() {
       mv -f "$tmp" "$ACL"
     fi
     rm -f "$dropin"
+    # The removal is only real once the ruleset that included the drop-in is
+    # re-applied: otherwise the revoked port stays open in the kernel.
+    apply_ruleset
     printf 'fips-allow-peer: revoked %s (ACL line and %s)\n' "$npub" "$dropin"
     return 0
   fi
@@ -304,6 +348,13 @@ main() {
   else
     warn "cannot read $BASELINE: could not confirm it includes $DROPIN_DIR/*.nft (a drop-in it does not include never loads)"
   fi
+
+  # APPLY, THEN VERIFY. The drop-in is on disk but inert until the ruleset that
+  # includes it is (re)applied — a written-but-unapplied rule is the silent
+  # no-op this helper exists to prevent. So apply it HERE, before the live check
+  # below reads the kernel back; if it cannot be applied the call fails rather
+  # than leaving a file that looks like an open port.
+  apply_ruleset
 
   # POST-WRITE VERIFICATION — THE PORT MUST BE LIVE IN THE KERNEL, NOT JUST ON
   # DISK. The include warning above is a hint; this is the proof. A drop-in the
