@@ -244,7 +244,9 @@ func (d *dualRunner) run(name string, args ...string) ([]byte, error) {
 // preAdmitMesh returns a FIPSMesh over the helper double and the mode double,
 // with a record file in the same temp dir. LocalIndex is 1: the test host IS
 // validator 1, so a promotion must open THIS host's own listeners (7101/26656),
-// never a promoted member's index-N slots.
+// never a promoted member's index-N slots. Reconcile also drops the member whose
+// committed index equals LocalIndex (a node cannot probe itself), so a roster
+// fixture that means "a peer is admitted/promoted" MUST use an index other than 1.
 func preAdmitMesh(t *testing.T, f *fakeFIPS, h *fakeAllowPeer) (*FIPSMesh, string) {
 	t.Helper()
 	m := NewFIPSMesh(h.acl, "fipsctl")
@@ -327,7 +329,7 @@ func TestFIPSPreAdmitGrantsNoJoinAndNoSigningAuthority(t *testing.T) {
 	h := newFakeAllowPeer(t)
 	m, _ := preAdmitMesh(t, f, h)
 	npub := fipsTestNPub(t)
-	committed := ValidatorKey{Pubkey: strings.Repeat("11", 32), Name: "v1", Index: 1, FIPSNpub: fipsTestNPub(t)}
+	committed := ValidatorKey{Pubkey: strings.Repeat("11", 32), Name: "v1", Index: 2, FIPSNpub: fipsTestNPub(t)}
 	f.probeOK[committed.FIPSNpub] = true
 
 	if _, err := m.PreAdmitForCeremony(preAdmitReq(npub, 7201, 3*time.Minute)); err != nil {
@@ -931,12 +933,14 @@ func TestFIPSPreAdmitCeremonyThenTheCommittedFactPromotes(t *testing.T) {
 		t.Fatalf("the ceremony alone widened the entry: %v", ports)
 	}
 
-	// STEPS 5-6: the membership fact commits (bPub, index 2, npub) and PROMOTES.
+	// STEPS 5-6: the membership fact commits (bPub, index 3, npub) and PROMOTES.
 	// The promoted ports are THIS host's OWN listeners (local index 1) keyed to
-	// the joiner's source address — NOT the joiner's index-2 slots.
-	member := ValidatorKey{Pubkey: aPub, Name: "v1", Index: 1, FIPSNpub: fipsTestNPub(t)}
+	// the joiner's source address — NOT the joiner's index-3 slots. The
+	// pre-existing member is a PEER too, so its index is kept off the local
+	// index (a member whose index equals LocalIndex is this host and is dropped).
+	member := ValidatorKey{Pubkey: aPub, Name: "v1", Index: 2, FIPSNpub: fipsTestNPub(t)}
 	f.probeOK[member.FIPSNpub] = true
-	joined := ValidatorKey{Pubkey: bPub, Name: "joiner", Index: 2, FIPSNpub: npub}
+	joined := ValidatorKey{Pubkey: bPub, Name: "joiner", Index: 3, FIPSNpub: npub}
 	status, err := mesh.Reconcile(fipsParams(member, joined), mesh.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile after the fact: %v", err)

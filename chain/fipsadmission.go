@@ -483,6 +483,27 @@ func (m *FIPSMesh) Reconcile(p Params, gen uint64) ([]FIPSAdmissionStatus, error
 		m.beforeReconcileLock(gen)
 	}
 	want := committedFIPSMembership(p)
+	// NEVER ADMIT THIS NODE ITSELF. peers.allow is the OTHER roster members
+	// (docs/FIPS.md), and a node cannot open a FIPS session to itself: its own
+	// committed member must never be admitted, promoted or probed. Every
+	// admitted entry carries its committed Index, and LocalIndex is THIS host's
+	// own 1-based validator number, so mem.Index == m.LocalIndex identifies the
+	// local member. Without this the local npub was admitted and then, because
+	// its probe can only fail ("cannot probe this node"), withdrawn again on
+	// EVERY reconcile -- leaving needsProbe permanently true, a false
+	// "NOT joined" in the log and a joined:false row in /status. A process that
+	// never learned its own number (LocalIndex == 0) must not silently drop
+	// anything, so the set is left untouched in that case.
+	if m.LocalIndex > 0 {
+		kept := want.admit[:0]
+		for _, mem := range want.admit {
+			if mem.Index == m.LocalIndex {
+				continue
+			}
+			kept = append(kept, mem)
+		}
+		want.admit = kept
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	// THE ORDERING GUARD (adversarial review m2). A run whose token is BELOW the

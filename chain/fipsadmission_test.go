@@ -122,7 +122,10 @@ func testMesh(t *testing.T, f *fakeFIPS) (*FIPSMesh, string) {
 	}
 	m := NewFIPSMesh(path, "fipsctl")
 	m.Run = f.run
-	m.LocalIndex = 1 // the test host is validator 1; promotion is never reached here (no PreFile)
+	// The test host IS validator 1. Reconcile drops the member whose committed
+	// index equals LocalIndex (a node cannot probe itself), so a roster fixture
+	// that means "a peer is admitted" MUST give that peer an index other than 1.
+	m.LocalIndex = 1
 	return m, path
 }
 
@@ -239,7 +242,7 @@ func TestFIPSPairingRequestUsesCommittedNPubNotMessageNPub(t *testing.T) {
 	attacker := fipsTestNPub(t)
 	f.probeOK[committed] = true
 	m, path := testMesh(t, f)
-	member := ValidatorKey{Pubkey: strings.Repeat("11", 32), Name: "v1", Index: 1, FIPSNpub: committed}
+	member := ValidatorKey{Pubkey: strings.Repeat("11", 32), Name: "v1", Index: 2, FIPSNpub: committed}
 	req := PairRequest{RosterPubkey: member.Pubkey, FIPSPubkey: fipsTestKeyHex(t, attacker)}
 	got, err := m.AdmitPairRequest(req, fipsParams(member))
 	if err != nil {
@@ -267,7 +270,7 @@ func TestFIPSReconcileAdmitsAndConfirmsJoin(t *testing.T) {
 	npub := fipsTestNPub(t)
 	f.probeOK[npub] = true
 	m, path := testMesh(t, f)
-	member := ValidatorKey{Pubkey: strings.Repeat("22", 32), Name: "v2", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("22", 32), Name: "v2", Index: 2, FIPSNpub: npub}
 	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if err != nil {
 		t.Fatalf("reconcile: %v", err)
@@ -305,7 +308,7 @@ func TestFIPSReconcileIsIdempotent(t *testing.T) {
 	npub := fipsTestNPub(t)
 	f.probeOK[npub] = true
 	m, path := testMesh(t, f)
-	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 2, FIPSNpub: npub}
 	if _, err := m.Reconcile(fipsParams(member), m.nextReconcileGen()); err != nil {
 		t.Fatalf("first reconcile: %v", err)
 	}
@@ -328,7 +331,7 @@ func TestFIPSProbeFailureIsNamedAndRollsBack(t *testing.T) {
 	npub := fipsTestNPub(t)
 	// The fake refuses the probe: the member is admitted but never joined.
 	m, path := testMesh(t, f)
-	member := ValidatorKey{Pubkey: strings.Repeat("44", 32), Name: "v4", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("44", 32), Name: "v4", Index: 2, FIPSNpub: npub}
 	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if !errors.Is(err, ErrFIPSProbeFailed) {
 		t.Fatalf("err = %v, want ErrFIPSProbeFailed", err)
@@ -350,7 +353,7 @@ func TestFIPSDefaultDenyRefusedBeforeAnyWrite(t *testing.T) {
 	npub := fipsTestNPub(t)
 	f.probeOK[npub] = true
 	m, path := testMesh(t, f)
-	member := ValidatorKey{Pubkey: strings.Repeat("55", 32), Name: "v5", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("55", 32), Name: "v5", Index: 2, FIPSNpub: npub}
 	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if !errors.Is(err, ErrFIPSDefaultDenyViolated) {
 		t.Fatalf("err = %v, want ErrFIPSDefaultDenyViolated", err)
@@ -368,8 +371,8 @@ func TestFIPSRemovalWithdrawsCommittedNPub(t *testing.T) {
 	kept, removed := fipsTestNPub(t), fipsTestNPub(t)
 	f.probeOK[kept], f.probeOK[removed] = true, true
 	m, path := testMesh(t, f)
-	a := ValidatorKey{Pubkey: strings.Repeat("66", 32), Name: "a", Index: 1, FIPSNpub: kept}
-	b := ValidatorKey{Pubkey: strings.Repeat("77", 32), Name: "b", Index: 2, FIPSNpub: removed}
+	a := ValidatorKey{Pubkey: strings.Repeat("66", 32), Name: "a", Index: 2, FIPSNpub: kept}
+	b := ValidatorKey{Pubkey: strings.Repeat("77", 32), Name: "b", Index: 3, FIPSNpub: removed}
 	// The committed history: a cohort that had a AND b, and the current set
 	// (repointed) that has only a. b must be withdrawn.
 	key := newPoint(t)
@@ -450,7 +453,7 @@ func TestFIPSCommitTriggersAdmissionWithoutOperator(t *testing.T) {
 	npub := fipsTestNPub(t)
 	f.probeOK[npub] = true
 	mesh, path := testMesh(t, f)
-	member := ValidatorKey{Pubkey: strings.Repeat("cc", 32), Name: "v", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("cc", 32), Name: "v", Index: 2, FIPSNpub: npub}
 	a := NewApp()
 	a.st.Params = fipsParams(member)
 	a.fips = mesh
@@ -490,7 +493,7 @@ func TestFIPSReconcilePreservesOperatorLines(t *testing.T) {
 	if err := os.WriteFile(path, []byte("# operator note\nnpub1handwritten\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	member := ValidatorKey{Pubkey: strings.Repeat("aa", 32), Name: "v", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("aa", 32), Name: "v", Index: 2, FIPSNpub: npub}
 	if _, err := m.Reconcile(fipsParams(member), m.nextReconcileGen()); err != nil {
 		t.Fatalf("reconcile: %v", err)
 	}
@@ -537,7 +540,7 @@ func TestFIPSWriteFailureDoesNotWiden(t *testing.T) {
 	m := NewFIPSMesh(path, "fipsctl")
 	m.Run = f.run
 	m.LocalIndex = 1 // the test host is validator 1 (no PreFile here, so no promotion)
-	member := ValidatorKey{Pubkey: strings.Repeat("99", 32), Name: "v9", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("99", 32), Name: "v9", Index: 2, FIPSNpub: npub}
 	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if !errors.Is(err, ErrFIPSACLWrite) {
 		t.Fatalf("err = %v, want ErrFIPSACLWrite", err)
@@ -572,7 +575,7 @@ func TestFIPSProbePartialIsReachableNotWithdrawn(t *testing.T) {
 	npub := fipsTestNPub(t)
 	f.probePartial[npub] = true // reachable, but the RTT missed the budget
 	m, path := testMesh(t, f)
-	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 2, FIPSNpub: npub}
 
 	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
 	if err != nil {
@@ -596,7 +599,7 @@ func TestFIPSProbeFailedVerdictIsNotJoined(t *testing.T) {
 	f := newFakeFIPS()
 	npub := fipsTestNPub(t)
 	m, path := testMesh(t, f) // probeOK and probePartial both unset -> "failed"
-	member := ValidatorKey{Pubkey: strings.Repeat("44", 32), Name: "v4", Index: 1, FIPSNpub: npub}
+	member := ValidatorKey{Pubkey: strings.Repeat("44", 32), Name: "v4", Index: 2, FIPSNpub: npub}
 
 	// The failure surfaces as a RETURNED, NAMED error (that is the shape the
 	// existing rollback test pins), not as a status field -- so assert on the
@@ -610,6 +613,89 @@ func TestFIPSProbeFailedVerdictIsNotJoined(t *testing.T) {
 	}
 	if got := readACL(t, path); len(got) != 0 {
 		t.Fatalf("a failed probe must leave no entry, got %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// THE LOCAL MEMBER IS NEVER ADMITTED (self-admission defect).
+
+// TestFIPSReconcileNeverAdmitsProbesOrWritesTheLocalMember is the regression for
+// the self-admission defect. peers.allow is the OTHER roster members (docs/
+// FIPS.md), and a node cannot open a FIPS session to itself: `fipsctl probe
+// <own npub>` exits 1 with "cannot probe this node". Admitting the local member
+// therefore failed the probe on EVERY reconcile -- a permanently-true
+// needsProbe, a false "NOT joined" in the log, a joined:false row in /status,
+// and an npub written to the ACL and removed again within the same run. The
+// committed roster here names BOTH this node and a peer, so the local member
+// must be dropped before it can be admitted, promoted or probed.
+func TestFIPSReconcileNeverAdmitsProbesOrWritesTheLocalMember(t *testing.T) {
+	f := newFakeFIPS()
+	selfNPub := fipsTestNPub(t)
+	peerNPub := fipsTestNPub(t)
+	f.probeOK[peerNPub] = true
+	m, path := testMesh(t, f) // LocalIndex == 1: this host IS validator 1
+	self := ValidatorKey{Pubkey: strings.Repeat("01", 32), Name: "self", Index: 1, FIPSNpub: selfNPub}
+	peer := ValidatorKey{Pubkey: strings.Repeat("02", 32), Name: "peer", Index: 2, FIPSNpub: peerNPub}
+
+	status, err := m.Reconcile(fipsParams(self, peer), m.nextReconcileGen())
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	// Exactly the PEER is reported, admitted and joined; the local member is not.
+	if len(status) != 1 || status[0].NPub != peerNPub || !status[0].Admitted || !status[0].Joined {
+		t.Fatalf("status = %+v, want exactly the PEER admitted and joined", status)
+	}
+	got := readACL(t, path)
+	if len(got) != 1 || got[0] != peerNPub {
+		t.Fatalf("ACL = %v, want exactly the peer npub %s", got, peerNPub)
+	}
+	for _, e := range got {
+		if e == selfNPub {
+			t.Fatal("the LOCAL npub reached peers.allow")
+		}
+	}
+	// The local npub is NEVER probed -- `fipsctl probe <own npub>` can only fail.
+	probedPeer := false
+	for _, call := range f.calls {
+		if strings.Contains(call, selfNPub) {
+			t.Fatalf("the LOCAL npub was probed or written: %v", f.calls)
+		}
+		if strings.Contains(call, peerNPub) {
+			probedPeer = true
+		}
+	}
+	if !probedPeer {
+		t.Fatalf("the peer was never probed: %v", f.calls)
+	}
+}
+
+// TestFIPSReconcileWithUnknownLocalIndexDropsNothing pins the guard on the
+// self-exclusion: a process that never learned its own validator number
+// (LocalIndex == 0) must not silently drop anything. The member at index 0 is
+// admitted and probed exactly as before, because "index 0" does not identify
+// this host.
+func TestFIPSReconcileWithUnknownLocalIndexDropsNothing(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probeOK[npub] = true
+	path := filepath.Join(t.TempDir(), "peers.allow")
+	if err := os.WriteFile(path, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	m := NewFIPSMesh(path, "fipsctl")
+	m.Run = f.run
+	// LocalIndex is deliberately left at 0: this process never learned its own
+	// number, so the filter must not run at all.
+	member := ValidatorKey{Pubkey: strings.Repeat("03", 32), Name: "v0", Index: 0, FIPSNpub: npub}
+	status, err := m.Reconcile(fipsParams(member), m.nextReconcileGen())
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(status) != 1 || status[0].NPub != npub || !status[0].Admitted || !status[0].Joined {
+		t.Fatalf("status = %+v, want the index-0 member admitted and joined (nothing dropped)", status)
+	}
+	if got := readACL(t, path); len(got) != 1 || got[0] != npub {
+		t.Fatalf("ACL = %v, want [%s]", got, npub)
 	}
 }
 
@@ -636,8 +722,8 @@ func TestFIPSStaleReconcileCannotReAddWithdrawnNPub(t *testing.T) {
 	kept, removed := fipsTestNPub(t), fipsTestNPub(t)
 	f.probeOK[kept], f.probeOK[removed] = true, true
 	m, path := testMesh(t, f)
-	a := ValidatorKey{Pubkey: strings.Repeat("66", 32), Name: "a", Index: 1, FIPSNpub: kept}
-	b := ValidatorKey{Pubkey: strings.Repeat("77", 32), Name: "b", Index: 2, FIPSNpub: removed}
+	a := ValidatorKey{Pubkey: strings.Repeat("66", 32), Name: "a", Index: 2, FIPSNpub: kept}
+	b := ValidatorKey{Pubkey: strings.Repeat("77", 32), Name: "b", Index: 3, FIPSNpub: removed}
 	key := newPoint(t)
 	// Roster N (older): a and b. Roster N+1 (newer, committed): a only, so b is
 	// on the WITHDRAW list (a superseded cohort still names it).
