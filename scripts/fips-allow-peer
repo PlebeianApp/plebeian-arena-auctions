@@ -25,7 +25,10 @@
 # exactly these three shapes.
 #
 # WHAT IT WRITES, AND NOTHING ELSE:
-#   * the npub, APPENDED (never rewritten) to /etc/fips/peers.allow
+#   * the npub, ADDED to /etc/fips/peers.allow by an ATOMIC rewrite (a temp file
+#     in the SAME directory, then rename) — never an in-place append. The other
+#     peers' entries survive untouched, and the write cannot be refused by
+#     fs.protected_regular (see the note above main()).
 #   * exactly ONE drop-in per peer, /etc/fips/fips.d/peer-<hex>.nft, holding one
 #     `ip6 saddr <derived>/128 tcp dport <p> accept` line per port given
 #   * `--revoke` removes both, and touches no other peer's entry
@@ -39,16 +42,24 @@
 # neither file — and every port must be an integer in 1..65535. Nothing is ever
 # passed through a shell.
 #
-# THE ENVIRONMENT OVERRIDES below exist so the paths can be tested and so a host
-# that keeps FIPS somewhere else can be pointed at it. `sudo` resets the
-# environment by default (env_reset), so the unprivileged caller cannot set them
-# through the sudo rule this helper is installed under.
+# THE BASELINE PATH IS HARD-CODED. It used to be `${FIPS_NFT:-/etc/fips/fips.nft}`,
+# which made the helper's "cannot touch fips.nft" guarantee depend on the sudoers
+# rule being perfect: under a wildcard rule plus `sudo -E`/`env_keep` a caller
+# could redirect it. `sudo` resets the environment by default (env_reset), and the
+# shipped fragment is anchored, but the guarantee must not rest on either, so the
+# path is a constant now.
+#
+# The remaining overrides (FIPS_ACL, FIPS_DROPIN_DIR, FIPSCTL) exist only so the
+# helper can be tested against a scratch directory. They are inert under the
+# shipped rule (env_reset + an anchored argument match); a deployment that allows
+# `sudo -E` or `env_keep` for this helper would defeat them, which is why the
+# guide says to check the installed rule.
 
 set -euo pipefail
 
 ACL="${FIPS_ACL:-/etc/fips/peers.allow}"
 DROPIN_DIR="${FIPS_DROPIN_DIR:-/etc/fips/fips.d}"
-BASELINE="${FIPS_NFT:-/etc/fips/fips.nft}"
+BASELINE="/etc/fips/fips.nft"
 FIPSCTL="${FIPSCTL:-fipsctl}"
 
 die() {
@@ -58,6 +69,14 @@ die() {
 
 warn() {
   printf 'fips-allow-peer: warning: %s\n' "$1" >&2
+}
+
+# sync_file flushes a file's data to disk before it replaces the ACL, so a crash
+# cannot leave a truncated ACL behind. bash has no fsync builtin; coreutils
+# `sync -d <file>` (>= 8.24) fsyncs one file's data, and a plain `sync <file>` is
+# the fallback. A host with neither still gets the atomic rename.
+sync_file() {
+  sync -d -- "$1" 2>/dev/null || sync -- "$1" 2>/dev/null || true
 }
 
 usage() {
@@ -82,6 +101,19 @@ short_id() {
 
 main() {
   [ "$(id -u)" -eq 0 ] || die "must run as root (the sudoers rule runs it as root)"
+
+  # THE ADD PATH IS ATOMIC, AND IT HAS TO BE. The guide's §3.3.1 makes
+  # /etc/fips sticky + group-writable and gives peers.allow to the SERVICE USER,
+  # while this helper runs as ROOT. Under Debian/systemd's default
+  # fs.protected_regular=2 the kernel then refuses an O_CREAT open of a regular
+  # file the opener does not own inside a sticky directory — and the check has
+  # NO capability escape, so ROOT IS REFUSED TOO (fs/namei.c, may_create_in_sticky:
+  # "we don't own the file" -> -EACCES). A plain `>>` or `tee -a` therefore fails
+  # EACCES, every pre-admission and promotion dies, and the CLI only prints
+  # `pre-admission : NOT created (…)` and runs the ceremony anyway — so it
+  # surfaces later as an unreachable peer. Creating the temp file in the SAME
+  # directory and renaming it over the ACL never OPENS the target, so
+  # protected_regular does not apply and the write succeeds where `>>` failed.
 
   [ "$#" -ge 1 ] || { usage; exit 2; }
 
@@ -154,9 +186,32 @@ main() {
   [ -d "$DROPIN_DIR" ] || die "$DROPIN_DIR does not exist — is FIPS installed on this host?"
   [ -d "$(dirname "$ACL")" ] || die "$(dirname "$ACL") does not exist — is FIPS installed on this host?"
 
-  # APPEND, never rewrite: an entry for another peer must survive untouched.
+  # ATOMIC ADD — a temp file in the SAME directory, then a rename over the ACL.
+  # Never an in-place append: an entry for another peer must survive untouched,
+  # and (see the note at the top of main) an append is refused EACCES by
+  # fs.protected_regular=2 when this process does not own the ACL.
   if ! grep -qxF -- "$npub" "$ACL" 2>/dev/null; then
-    printf '%s\n' "$npub" >>"$ACL"
+    local atmp
+    atmp="$(mktemp "$(dirname "$ACL")/.peers.allow.XXXXXX")"
+    if [ -e "$ACL" ]; then
+      [ -r "$ACL" ] || { rm -f "$atmp"; die "cannot read $ACL"; }
+      cat -- "$ACL" >"$atmp" || { rm -f "$atmp"; die "cannot copy $ACL"; }
+    fi
+    printf '%s\n' "$npub" >>"$atmp"
+    sync_file "$atmp"
+    # Keep the ACL's owner, group and mode across the rename. The file MUST stay
+    # owned by the service user: the validator's own admission write replaces
+    # its OWN file in the sticky directory, so a root-owned ACL would start
+    # failing that write. (A first creation has no reference to copy: 0640 is
+    # the documented mode and §3.3.1 chowns the file to the service user.)
+    if [ -e "$ACL" ]; then
+      chown --reference="$ACL" "$atmp" 2>/dev/null || true
+      chmod --reference="$ACL" "$atmp" 2>/dev/null || chmod 0640 "$atmp"
+    else
+      chmod 0640 "$atmp"
+      warn "$ACL did not exist; created it 0640 — chown it to the service user (guide §3.3.1)"
+    fi
+    mv -f -- "$atmp" "$ACL" || { rm -f "$atmp"; die "cannot replace $ACL"; }
   fi
 
   # ONE drop-in per peer, rewritten in full so a promotion replaces the
