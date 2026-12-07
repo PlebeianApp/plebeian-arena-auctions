@@ -39,11 +39,34 @@ package main
 // message, no CLI flag and no request promotes anything; they can only ask for a
 // temporary, port-scoped entry, and only until the window closes.
 //
-// BOUNDED (§10.2 items 2 and 3). Every pre-admission carries an expiry, capped
-// by `fipsPreAdmissionCeiling` and normally the operator's `-dkg-deadline`. It is
-// revoked by: the in-process timer; the node's reaper (which reads the same
-// record file, so a killed CLI cannot leave an entry behind); the caller, on any
-// failure or abandonment; or promotion. There is no other outcome.
+// BOUNDED (§10.2 items 2 and 3), AND NOW INTENT-BOUND (owner ruling,
+// 2026-12-07). Every pre-admission carries an expiry, capped by
+// `fipsPreAdmissionCeiling`. It is revoked by: the intent ENDING (the record
+// file loses its live intent -- a completed pairing, or an explicit
+// abandonment); the in-process timer and the node's reaper (which both read the
+// same record file, so a killed CLI cannot leave an entry behind); or
+// promotion. There is no other outcome.
+//
+// WHY THE WINDOW IS NO LONGER THE PAIRING'S LIFE. The ruling: "these kind of
+// fragile designs - limited window scans with no retries are anti-patterns
+// here ... if I start my validator today and only in 3 days does it receive a
+// pairing request, that should still be a valid scenario." An entry that was
+// REVOKED at expiry dropped the link mid-negotiation, and because a node's own
+// ACL gates its OWN OUTBOUND connects, losing it made the peer unreachable in
+// both directions -- a live FIPS link died to a timer. So the window is now a
+// bound on ONE renewal cycle, not on the pairing:
+//
+//   - an entry with a LIVE INTENT (`Intent` names a record in the intent store)
+//     is RENEWED when its window closes, for as long as the intent lives;
+//   - an entry whose intent is gone, or which was never bound to one, is
+//     revoked exactly as before.
+//
+// WHAT KEEPS RENEWAL SAFE. It is still PORT-SCOPED (the ceremony port only,
+// never the node's mesh HTTP port), still TIED TO A LIVE INTENT (the store is
+// read from DISK, so a bug or a stale process cannot renew anything), and still
+// REVOKED WHEN THE INTENT ENDS. The intent store has no expiry field, so
+// elapsed time is never a reason to give up; the only ends are a completed
+// pairing and an explicit abandonment.
 //
 // THE PRIVILEGE (§8). The validator is not root and does not touch `fips.d/`
 // itself. It invokes ONE single-purpose helper — `/usr/local/sbin/fips-allow-peer`
@@ -94,9 +117,12 @@ var (
 	ErrFIPSPreAdmissionWrite = errors.New("fips_preadmission_write")
 )
 
-// fipsPreAdmissionCeiling is the hard cap on the window. `-dkg-deadline`
-// (default 3 min) is the normal bound; the ceiling exists so that no caller —
-// flag, request or bug — can turn the temporary entry into a permanent one.
+// fipsPreAdmissionCeiling is the hard cap on ONE renewal cycle. It is no
+// longer a cap on the pairing: an entry bound to a live intent is RENEWED when
+// this window closes, for as long as the intent lives (see the file comment).
+// The ceiling still exists so that no caller -- flag, request or bug -- can
+// grant a SINGLE window longer than this, and so a renewal is always a visible,
+// repeated act rather than one unbounded grant.
 const fipsPreAdmissionCeiling = 10 * time.Minute
 
 // fipsAllowPeerDefault is the single-purpose root helper (see the file comment
@@ -118,8 +144,15 @@ type PreAdmissionRequest struct {
 	// Port is the LOCAL ceremony port — this side's `-dkg-addr`, never the
 	// peer's. It is the only port opened.
 	Port int
-	// Window is how long the entry lives. Zero means the default; anything over
-	// fipsPreAdmissionCeiling is refused.
+	// Intent names the durable pairing intent this entry belongs to (see
+	// pairintent.go). It is what makes the entry RENEWABLE: while a record with
+	// this id is in the intent store, the window is refreshed instead of the
+	// entry being revoked. Empty means "not bound to an intent", and the entry
+	// is time-boxed exactly as it was before the ruling.
+	Intent string
+	// Window is how long ONE renewal cycle lives. Zero means the renewal window
+	// (`fipsPreAdmissionCeiling`) when Intent is set, and the historical 3
+	// minutes when it is not. Anything over fipsPreAdmissionCeiling is refused.
 	Window time.Duration
 	// Why is the reason recorded alongside the entry, e.g. the pairing request
 	// id, so the temporary entry is attributable after the fact.
@@ -142,8 +175,15 @@ type FIPSPreAdmissionStatus struct {
 	CeremonySucceeded bool   `json:"ceremonySucceeded"`
 	Revoked           bool   `json:"revoked,omitempty"`
 	Promoted          bool   `json:"promoted,omitempty"`
-	Reason            string `json:"reason,omitempty"`
-	Error             string `json:"error,omitempty"`
+	// Intent is the pairing intent this entry is bound to, and Renewed reports
+	// that a window boundary was crossed WITH a live intent, so the entry was
+	// refreshed rather than revoked. A renewed entry is NOT a member, NOT
+	// joined and NOT promoted: it is the same temporary, port-scoped entry with
+	// a later expiry.
+	Intent  string `json:"intent,omitempty"`
+	Renewed bool   `json:"renewed,omitempty"`
+	Reason  string `json:"reason,omitempty"`
+	Error   string `json:"error,omitempty"`
 }
 
 // preAdmissionRecord is the durable form. It is written BEFORE the ACL entry so
@@ -157,7 +197,10 @@ type preAdmissionRecord struct {
 	CreatedAt    int64  `json:"createdAt"`
 	ExpiresAt    int64  `json:"expiresAt"`
 	Ceremony     bool   `json:"ceremonySucceeded,omitempty"`
-	Why          string `json:"why,omitempty"`
+	// Intent is the durable pairing intent this entry belongs to; see
+	// pairintent.go. It is what the reaper consults before it revokes.
+	Intent string `json:"intent,omitempty"`
+	Why    string `json:"why,omitempty"`
 }
 
 type preAdmissionFile struct {
@@ -173,7 +216,7 @@ func (r preAdmissionRecord) status(now time.Time) FIPSPreAdmissionStatus {
 	return FIPSPreAdmissionStatus{
 		NPub: r.NPub, Name: r.Name, MemberPubkey: r.MemberPubkey, Port: r.Port,
 		CreatedAt: r.CreatedAt, ExpiresAt: r.ExpiresAt, RemainingSeconds: rem,
-		CeremonySucceeded: r.Ceremony, Reason: r.Why,
+		CeremonySucceeded: r.Ceremony, Reason: r.Why, Intent: r.Intent,
 	}
 }
 
@@ -346,7 +389,14 @@ func (m *FIPSMesh) PreAdmitForCeremony(req PreAdmissionRequest) (FIPSPreAdmissio
 	}
 	window := req.Window
 	if window <= 0 {
-		window = 3 * time.Minute
+		// AN INTENT-BOUND ENTRY GETS THE RENEWAL WINDOW, not the historical 3
+		// minutes: the window bounds ONE cycle, and the reaper refreshes it for
+		// as long as the intent lives. An unbound entry keeps the old default.
+		if req.Intent != "" {
+			window = m.renewalWindow()
+		} else {
+			window = 3 * time.Minute
+		}
 	}
 	if m.PreFile == "" {
 		return FIPSPreAdmissionStatus{}, fmt.Errorf("%w: no record file configured (-fips-preadmissions): a pre-admission that cannot be reaped is not bounded, so it is refused", ErrFIPSPreAdmissionRefused)
@@ -380,6 +430,7 @@ func (m *FIPSMesh) PreAdmitForCeremony(req PreAdmissionRequest) (FIPSPreAdmissio
 	rec := preAdmissionRecord{
 		NPub: req.NPub, Name: req.Name, MemberPubkey: req.MemberPubkey, Port: req.Port,
 		CreatedAt: now.Unix(), ExpiresAt: now.Add(window).Unix(), Why: req.Why,
+		Intent: req.Intent,
 	}
 	if i := findPreRec(recs, req.NPub); i >= 0 {
 		// Re-pre-admitting the same peer REFRESHES the window rather than
@@ -415,7 +466,7 @@ func (m *FIPSMesh) PreAdmitForCeremony(req PreAdmissionRequest) (FIPSPreAdmissio
 		return FIPSPreAdmissionStatus{NPub: req.NPub, Name: req.Name, Port: req.Port, Error: err.Error()}, err
 	}
 
-	m.armPreTimer(req.NPub, window)
+	m.armPreTimer(req.NPub, req.Intent, window)
 	log.Printf("fips pre-admission: %s (%s) admitted for the CEREMONY PORT %d ONLY, expiring in %s (%s) — port %d stays closed until a committed fact promotes it",
 		req.Name, req.NPub, req.Port, window, req.Why, httpPort(0))
 	st := rec.status(now)
@@ -423,46 +474,133 @@ func (m *FIPSMesh) PreAdmitForCeremony(req PreAdmissionRequest) (FIPSPreAdmissio
 	return st, nil
 }
 
-// armPreTimer schedules the expiry revocation. The timer is a convenience and
-// not the only bound: the record file is what a restart (and the node's reaper)
-// reads.
-func (m *FIPSMesh) armPreTimer(npub string, window time.Duration) {
+// armPreTimer schedules the window boundary. The timer is a convenience and
+// not the only bound: the record file and the intent store are what a restart
+// (and the node's reaper) read.
+//
+// IT RENEWS, IT DOES NOT KILL. When the window closes and the entry's intent is
+// still live, the entry is REFRESHED and the timer re-armed; the old behaviour
+// (revoke unconditionally) is exactly the anti-pattern the ruling names, because
+// it dropped a live link to a timer.
+func (m *FIPSMesh) armPreTimer(npub, intent string, window time.Duration) {
 	if m.preTimers == nil {
 		m.preTimers = map[string]*time.Timer{}
 	}
 	if t, ok := m.preTimers[npub]; ok && t != nil {
 		t.Stop()
 	}
-	m.preTimers[npub] = time.AfterFunc(window, func() {
-		if err := m.RevokePreAdmission(npub, "the window expired"); err != nil {
-			log.Printf("fips pre-admission: revoking the expired entry for %s failed: %v", npub, err)
-			return
-		}
-		log.Printf("fips pre-admission: %s EXPIRED — the temporary entry was revoked (no committed fact landed in the window)", npub)
-	})
+	m.preTimers[npub] = time.AfterFunc(window, func() { m.onPreWindowElapsed(npub, intent) })
 }
 
-// RevokePreAdmission removes a TEMPORARY entry now, without waiting for the
-// timer: a failed or abandoned ceremony must not keep a port open. It is
-// deliberately NOT gated on the default-deny check — removal never widens the
-// mesh, and refusing to remove because the mode check failed would leave the
-// peer admitted. It acts ONLY on npubs that carry a record, so it can never
-// withdraw a committed member's entry.
-func (m *FIPSMesh) RevokePreAdmission(npub, why string) error {
+// onPreWindowElapsed is one window boundary crossing, from the in-process
+// timer. It is a thin wrapper over the SAME decision the reaper makes, so the
+// timer and the durable path can never disagree.
+func (m *FIPSMesh) onPreWindowElapsed(npub, intent string) {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	recs, err := m.readPreFile()
 	if err != nil {
-		return err
+		m.mu.Unlock()
+		log.Printf("fips pre-admission: cannot read the record file: %v", err)
+		return
 	}
 	i := findPreRec(recs, npub)
 	if i < 0 {
-		// Not a pre-admission: nothing of ours to remove. Never touch the ACL
-		// for an npub we did not put there.
+		m.mu.Unlock()
+		return
+	}
+	live, err := m.intentLiveness()
+	if err != nil {
+		// UNREADABLE STORE: do NOT destroy the entry. A transient read failure
+		// must not end a live pairing; the record stays as it is and the next
+		// boundary (or the reaper) resolves it.
+		m.mu.Unlock()
+		log.Printf("fips pre-admission: cannot read the intent store, leaving %s as it is: %v", npub, err)
+		return
+	}
+	if intent != "" && live[intent] {
+		st, ok := m.renewLocked(recs, i, m.now())
+		m.mu.Unlock()
+		if ok {
+			log.Printf("fips pre-admission: %s RENEWED to %s — the pairing intent %s is still live, so the ceremony port stays open",
+				npub, time.Unix(st.ExpiresAt, 0).UTC().Format(time.RFC3339), intent)
+			return
+		}
+		return
+	}
+	err = m.revokeLocked(recs, i, "the window expired")
+	m.mu.Unlock()
+	if err != nil {
+		log.Printf("fips pre-admission: revoking the expired entry for %s failed: %v", npub, err)
+		return
+	}
+	log.Printf("fips pre-admission: %s EXPIRED — the temporary entry was revoked (no live pairing intent and no committed fact)", npub)
+}
+
+// renewalWindow is the window ONE renewal grants.
+func (m *FIPSMesh) renewalWindow() time.Duration {
+	if m.RenewalWindow > 0 {
+		return m.RenewalWindow
+	}
+	return fipsPreAdmissionCeiling
+}
+
+// intentLiveness reads the set of live intent ids FROM DISK. An empty
+// IntentFile means "renewal is disabled", reported as an empty set (never an
+// error), so every entry keeps the historical time-boxed behaviour.
+func (m *FIPSMesh) intentLiveness() (map[string]bool, error) {
+	if m.IntentFile == "" {
+		return map[string]bool{}, nil
+	}
+	return readLivePairIntents(m.IntentFile)
+}
+
+// intentStorePresent reports whether the intent store file exists AT ALL. It is
+// what lets the reaper tell two very different states apart:
+//
+//   - the file EXISTS and does not list the intent: the pairing ENDED, so the
+//     entry goes now;
+//   - the file does NOT exist: either nothing has ever been recorded here, or
+//     this host is not looking at the file the CLI wrote. The second case is an
+//     operator misconfiguration, and destroying a live pairing because of it
+//     would be exactly the fragility the ruling removes, so the entry is left
+//     alone and expires on its own window instead.
+//
+// removePairIntent always writes the (possibly empty) file, so "the pairing
+// ended" is never mistaken for "the store is missing".
+func (m *FIPSMesh) intentStorePresent() bool {
+	if m.IntentFile == "" {
+		return false
+	}
+	_, err := os.Stat(m.IntentFile)
+	return err == nil
+}
+
+// renewLocked refreshes one entry's window and re-arms its timer. It returns
+// the status the caller reports. Renewal opens nothing new and promotes
+// nothing: it moves ExpiresAt forward and nothing else.
+func (m *FIPSMesh) renewLocked(recs []preAdmissionRecord, i int, now time.Time) (FIPSPreAdmissionStatus, bool) {
+	if i < 0 || i >= len(recs) {
+		return FIPSPreAdmissionStatus{}, false
+	}
+	recs[i].ExpiresAt = now.Add(m.renewalWindow()).Unix()
+	if err := m.writePreFile(recs); err != nil {
+		log.Printf("fips pre-admission: cannot renew %s: %v", recs[i].NPub, err)
+		return FIPSPreAdmissionStatus{}, false
+	}
+	st := recs[i].status(now)
+	st.Renewed = true
+	m.armPreTimer(recs[i].NPub, recs[i].Intent, m.renewalWindow())
+	return st, true
+}
+
+// revokeLocked is RevokePreAdmission's body, for callers that already hold mu.
+func (m *FIPSMesh) revokeLocked(recs []preAdmissionRecord, i int, why string) error {
+	if i < 0 || i >= len(recs) {
 		return nil
 	}
-	recs = append(recs[:i], recs[i+1:]...)
-	if err := m.writePreFile(recs); err != nil {
+	npub := recs[i].NPub
+	keep := append(recs[:i:i], recs[i+1:]...)
+	if err := m.writePreFile(keep); err != nil {
 		return err
 	}
 	if t, ok := m.preTimers[npub]; ok && t != nil {
@@ -479,10 +617,57 @@ func (m *FIPSMesh) RevokePreAdmission(npub, why string) error {
 	return nil
 }
 
-// ReapExpiredPreAdmissions revokes every entry whose window has closed. It is
-// what makes "on expiry: revoke" true even when the process that created the
-// entry is gone: any process on the host (the node, at startup and on a tick)
-// can run it, because the records are on disk.
+// RevokePreAdmission removes a TEMPORARY entry now, without waiting for the
+// timer: an abandoned intent must not keep a port open. It is deliberately NOT
+// gated on the default-deny check — removal never widens the mesh, and refusing
+// to remove because the mode check failed would leave the peer admitted. It
+// acts ONLY on npubs that carry a record, so it can never withdraw a committed
+// member's entry.
+func (m *FIPSMesh) RevokePreAdmission(npub, why string) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recs, err := m.readPreFile()
+	if err != nil {
+		return err
+	}
+	i := findPreRec(recs, npub)
+	if i < 0 {
+		// Not a pre-admission: nothing of ours to remove. Never touch the ACL
+		// for an npub we did not put there.
+		return nil
+	}
+	return m.revokeLocked(recs, i, why)
+}
+
+// PreAdmissionFor reports one entry, so a caller can see the intent it is bound
+// to and whether it is still open.
+func (m *FIPSMesh) PreAdmissionFor(npub string) (FIPSPreAdmissionStatus, bool) {
+	if m == nil || m.PreFile == "" {
+		return FIPSPreAdmissionStatus{}, false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	recs, err := m.readPreFile()
+	if err != nil {
+		return FIPSPreAdmissionStatus{}, false
+	}
+	i := findPreRec(recs, npub)
+	if i < 0 {
+		return FIPSPreAdmissionStatus{}, false
+	}
+	return recs[i].status(m.now()), true
+}
+
+// ReapExpiredPreAdmissions is the window boundary for every entry, whatever
+// process wrote it. It is what makes "on expiry: revoke" true even when the
+// process that created the entry is gone: any process on the host (the node, at
+// startup and on a tick) can run it, because the records are on disk.
+//
+// AND IT IS WHAT MAKES THE RULING TRUE. An entry bound to a LIVE INTENT is
+// RENEWED rather than revoked — the pairing keeps trying across minutes, hours
+// and days — and an entry whose intent is gone is revoked exactly as before.
+// The liveness is read from DISK, so a restart, a different process and a
+// different clock all reach the same decision.
 func (m *FIPSMesh) ReapExpiredPreAdmissions(now time.Time) []FIPSPreAdmissionStatus {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -491,11 +676,64 @@ func (m *FIPSMesh) ReapExpiredPreAdmissions(now time.Time) []FIPSPreAdmissionSta
 		log.Printf("fips pre-admission: cannot read the record file: %v", err)
 		return nil
 	}
+	live, liveErr := m.intentLiveness()
+	storePresent := m.intentStorePresent()
+	if liveErr != nil {
+		// FAIL SOFT, NOT CLOSED-ON-A-GUESS. An unreadable intent store is
+		// operator-broken state, and revoking every intent-bound entry on a
+		// transient read error would drop live pairings — the exact failure the
+		// ruling removes. Such entries are left exactly as they are: not
+		// renewed (so nothing widens) and not revoked (so nothing is destroyed
+		// on a guess). Unbound entries are still reaped normally.
+		log.Printf("fips pre-admission: cannot read the intent store, leaving intent-bound entries alone: %v", liveErr)
+	}
 	var out []FIPSPreAdmissionStatus
 	var keep []preAdmissionRecord
 	for _, r := range recs {
+		// THE INTENT IS WHAT KEEPS THE ENTRY ALIVE, SO AN ENTRY WHOSE INTENT
+		// HAS ENDED GOES NOW — it does not wait for the window. That is the
+		// "revoked when the intent ends" half of the ruling, and it is what
+		// stops an abandoned pairing from leaving a port open for a whole
+		// renewal cycle. It is gated on the STORE EXISTING (intentStorePresent)
+		// so a host pointed at the wrong file does not destroy a live pairing.
+		if r.Intent != "" && liveErr == nil && storePresent && !live[r.Intent] {
+			st := r.status(now)
+			st.Revoked = true
+			if err := m.runHelper(r.NPub, nil, true); err != nil {
+				st.Error = err.Error()
+				keep = append(keep, r)
+				log.Printf("fips pre-admission: the intent %s for %s ended but the entry could not be revoked: %v", r.Intent, r.NPub, err)
+				out = append(out, st)
+				continue
+			}
+			if t, ok := m.preTimers[r.NPub]; ok && t != nil {
+				t.Stop()
+				delete(m.preTimers, r.NPub)
+			}
+			log.Printf("fips pre-admission: %s revoked — its pairing intent %s ended", r.NPub, r.Intent)
+			out = append(out, st)
+			continue
+		}
+		if r.Intent != "" && liveErr != nil {
+			// UNREADABLE STORE: do not destroy the entry on a guess.
+			keep = append(keep, r)
+			continue
+		}
 		if time.Unix(r.ExpiresAt, 0).After(now) {
 			keep = append(keep, r)
+			continue
+		}
+		if r.Intent != "" && live[r.Intent] {
+			// RENEW: the intent is live, so the window moves and the entry
+			// stays. Nothing else about the entry changes.
+			rec := r
+			rec.ExpiresAt = now.Add(m.renewalWindow()).Unix()
+			keep = append(keep, rec)
+			st := rec.status(now)
+			st.Renewed = true
+			m.armPreTimer(rec.NPub, rec.Intent, m.renewalWindow())
+			log.Printf("fips pre-admission: %s RENEWED — the pairing intent %s is still live", r.NPub, r.Intent)
+			out = append(out, st)
 			continue
 		}
 		st := r.status(now)
@@ -513,7 +751,7 @@ func (m *FIPSMesh) ReapExpiredPreAdmissions(now time.Time) []FIPSPreAdmissionSta
 			t.Stop()
 			delete(m.preTimers, r.NPub)
 		}
-		log.Printf("fips pre-admission: %s EXPIRED — revoked (no committed fact landed in the window)", r.NPub)
+		log.Printf("fips pre-admission: %s EXPIRED — revoked (no live pairing intent and no committed fact)", r.NPub)
 		out = append(out, st)
 	}
 	if len(out) > 0 {
@@ -524,9 +762,12 @@ func (m *FIPSMesh) ReapExpiredPreAdmissions(now time.Time) []FIPSPreAdmissionSta
 	return out
 }
 
-// StartPreAdmissionReaper enforces expiry for as long as this process lives. The
-// node calls it so a killed ceremony CLI cannot leave a port open: the record is
-// on disk, and this loop is the long-lived half of the bound.
+// StartPreAdmissionReaper enforces expiry — and renewal — for as long as this
+// process lives. The node calls it so a killed ceremony CLI cannot leave a port
+// open: the record is on disk, and this loop is the long-lived half of the
+// bound. It is ALSO the long-lived half of the RULING: a validator that is
+// waiting for a peer to appear has its port-scoped admission renewed here,
+// every tick, by a process that never ran the pairing command.
 func (m *FIPSMesh) StartPreAdmissionReaper(interval time.Duration) {
 	if m == nil || m.PreFile == "" {
 		return
@@ -614,6 +855,7 @@ func (m *FIPSMesh) promoteCommittedLocked(member ValidatorKey) error {
 	if err := m.runHelper(member.FIPSNpub, ports, false); err != nil {
 		return fmt.Errorf("promote %s (%s): %w", member.Name, shortHex(member.Pubkey), err)
 	}
+	intentID := recs[i].Intent
 	recs = append(recs[:i], recs[i+1:]...)
 	if err := m.writePreFile(recs); err != nil {
 		return err
@@ -621,6 +863,15 @@ func (m *FIPSMesh) promoteCommittedLocked(member ValidatorKey) error {
 	if t, ok := m.preTimers[member.FIPSNpub]; ok && t != nil {
 		t.Stop()
 		delete(m.preTimers, member.FIPSNpub)
+	}
+	// THE PAIRING COMPLETED: the intent has done its work, so it ends here.
+	// This — and an explicit `pair-abandon` — are the ONLY two things that end
+	// an intent. Nothing time-based does, which is what makes "a request issued
+	// now and answered in 3 days" a valid scenario.
+	if intentID != "" && m.IntentFile != "" {
+		if err := removePairIntent(m.IntentFile, intentID); err != nil {
+			log.Printf("fips admission: the committed fact promoted %s but its pairing intent %s could not be cleared: %v", member.FIPSNpub, intentID, err)
+		}
 	}
 	log.Printf("fips admission: the committed fact PROMOTED %s (%s) from the ceremony-only pre-admission to the FULL port set %v for committed index %d",
 		member.Name, member.FIPSNpub, ports, member.Index)
@@ -642,6 +893,13 @@ type ceremonyPreAdmitOpts struct {
 	AllowPeer string
 	Sudo      bool
 	PreFile   string
+	// IntentFile is the durable pairing-intent store the pre-admission's
+	// RENEWAL is decided from (pairintent.go). Empty disables renewal, and the
+	// entry is then one-shot exactly as it was before the ruling.
+	IntentFile string
+	// RenewalWindow is the window one renewal grants; zero means
+	// fipsPreAdmissionCeiling.
+	RenewalWindow time.Duration
 	// Run is TEST-ONLY, like pairAcceptOpts.AllowEmptyAppState: it lets a test
 	// drive the caller end to end without executing a root helper. Production
 	// leaves it nil (exec.Command).
@@ -649,10 +907,17 @@ type ceremonyPreAdmitOpts struct {
 }
 
 // ceremonyPreAdmission is one live pre-admission held by the process running the
-// ceremony. Failed() revokes it; Succeeded() records the transport proof.
+// ceremony. Failed() revokes it; Succeeded() records the transport proof;
+// Reassert() re-establishes it before a retry, so the outbound path stays
+// admitted for as long as the intent lives.
 type ceremonyPreAdmission struct {
-	mesh *FIPSMesh
-	npub string
+	mesh   *FIPSMesh
+	npub   string
+	name   string
+	member string
+	port   int
+	intent string
+	window time.Duration
 }
 
 // startCeremonyPreAdmission admits the PEER's npub for THIS machine's ceremony
@@ -661,12 +926,17 @@ type ceremonyPreAdmission struct {
 // mechanism is disabled. listenAddr is this side's own `-dkg-addr`: the port
 // opened is always this host's listener, never one a message names.
 //
+// intent is the DURABLE pairing intent this entry belongs to (pairintent.go).
+// It is what makes the entry renewable: the node's reaper refreshes the window
+// while the intent is live, so the admission does not expire mid-negotiation
+// and the peer does not become unreachable because a timer fired.
+//
 // The identity admitted is the one the caller's own node ALREADY VERIFIED on the
 // relay: a signer-bound pairing message resolved from `/pairs` (not a value
 // copied out of a chat message). It is still a request, not an authorisation —
 // which is exactly why what it can produce is one port, for minutes, with no
 // joined status and no signing authority.
-func startCeremonyPreAdmission(opts ceremonyPreAdmitOpts, npub, name, memberPubkey, why, listenAddr string, window time.Duration, out io.Writer) (*ceremonyPreAdmission, error) {
+func startCeremonyPreAdmission(opts ceremonyPreAdmitOpts, npub, name, memberPubkey, why, intent, listenAddr string, window time.Duration, out io.Writer) (*ceremonyPreAdmission, error) {
 	if !opts.Enabled {
 		return nil, nil
 	}
@@ -681,24 +951,48 @@ func startCeremonyPreAdmission(opts ceremonyPreAdmitOpts, npub, name, memberPubk
 	mesh.AllowPeer = opts.AllowPeer
 	mesh.Sudo = opts.Sudo
 	mesh.PreFile = opts.PreFile
+	mesh.IntentFile = opts.IntentFile
+	mesh.RenewalWindow = opts.RenewalWindow
 	mesh.Run = opts.Run
 	st, err := mesh.PreAdmitForCeremony(PreAdmissionRequest{
 		NPub: npub, Name: name, MemberPubkey: memberPubkey,
-		Port: port, Window: window, Why: why,
+		Port: port, Window: window, Why: why, Intent: intent,
 	})
 	if err != nil {
 		return nil, err
 	}
 	if out != nil {
-		fmt.Fprintf(out, "pre-admission   : %s (%s) for the CEREMONY PORT %d ONLY, expiring at %s\n",
-			name, npub, st.Port, time.Unix(st.ExpiresAt, 0).UTC().Format(time.RFC3339))
+		fmt.Fprintf(out, "pre-admission   : %s (%s) for the CEREMONY PORT %d ONLY, renewed while intent %s is live (next window ends %s)\n",
+			name, npub, st.Port, intent, time.Unix(st.ExpiresAt, 0).UTC().Format(time.RFC3339))
 		fmt.Fprintf(out, "                  the node's mesh HTTP port stays CLOSED to it; only a committed membership fact promotes it to a full entry\n")
 	}
-	return &ceremonyPreAdmission{mesh: mesh, npub: npub}, nil
+	return &ceremonyPreAdmission{mesh: mesh, npub: npub, name: name, member: memberPubkey, port: port, intent: intent, window: window}, nil
 }
 
-// Failed revokes the entry NOW — a ceremony that did not complete must not leave
-// a port open, and must not wait for the timer.
+// Reassert re-establishes the entry before a RETRY. It is the retry loop's half
+// of the ruling: a node's own ACL gates its own OUTBOUND connects, so a missed
+// attempt must not leave the outbound path un-admitted. The call is idempotent
+// — the helper adds the npub once and rewrites the one per-peer drop-in — so a
+// retry never stacks entries and never widens the port set.
+func (c *ceremonyPreAdmission) Reassert(out io.Writer) error {
+	if c == nil || c.mesh == nil {
+		return nil
+	}
+	_, err := c.mesh.PreAdmitForCeremony(PreAdmissionRequest{
+		NPub: c.npub, Name: c.name, MemberPubkey: c.member,
+		Port: c.port, Window: c.window, Intent: c.intent,
+		Why: "retry for " + c.intent,
+	})
+	if err != nil && out != nil {
+		fmt.Fprintf(out, "pre-admission   : RE-ASSERT FAILED for %s (%v) — the retry will continue; the entry is still renewed while the intent lives\n", c.npub, err)
+	}
+	return err
+}
+
+// Failed revokes the entry NOW — an ABANDONED pairing must not leave a port
+// open. It is NOT called when a single attempt misses: a missed attempt is a
+// retry, not an abandonment (see the ruling), and the entry is renewed while the
+// intent lives.
 func (c *ceremonyPreAdmission) Failed(out io.Writer, why string) {
 	if c == nil || c.mesh == nil {
 		return

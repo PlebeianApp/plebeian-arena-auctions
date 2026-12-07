@@ -63,6 +63,11 @@ var (
 	// genesis against this digest, so publishing a wrong one would make the
 	// genesis unverifiable -- refused before the accept is built.
 	ErrPairGenesisHashMismatch = errors.New("pair_genesis_hash_mismatch")
+	// ErrPairCeremonyRetryExhausted: the bounded retry of ONE ceremony half ran
+	// out of attempts or out of its hot-loop budget. The PAIRING is not over:
+	// the intent is still on disk, so a later `pair-resume` continues it. The
+	// name says "attempt", not "pairing", on purpose.
+	ErrPairCeremonyRetryExhausted = errors.New("pair_ceremony_retry_exhausted")
 )
 
 // pairGenesisMaxBytes bounds the genesis an accept may name. Stage B either
@@ -74,6 +79,124 @@ const pairGenesisMaxBytes = 4 << 20
 
 // pairWatchInterval is how often `pair-announce -watch` reads /pairs.
 const pairWatchInterval = 5 * time.Second
+
+// defaultDKGRetryInterval is how long the retry loop waits between attempts.
+// It is a BACKOFF, not a deadline: the loop's length is bounded by the
+// intent's life, not by this value.
+const defaultDKGRetryInterval = 5 * time.Second
+
+// pairRetryOpts bounds the RETRY of ONE ceremony half.
+//
+// WHY IT IS NOT A BOUND ON THE PAIRING. The ruling (owner, 2026-12-07):
+// "limited window scans with no retries are anti-patterns here ... if I start my
+// validator today and only in 3 days does it receive a pairing request, that
+// should still be a valid scenario." So a window may bound a single ATTEMPT,
+// and a missed attempt leads to a RETRY. The pairing itself is bounded by its
+// durable intent (pairintent.go), which no timer ends.
+type pairRetryOpts struct {
+	// Attempts is how many attempts are allowed. 0 means "keep trying" until
+	// the budget or the caller stops it.
+	Attempts int
+	// Interval is the backoff between attempts (0 -> defaultDKGRetryInterval).
+	Interval time.Duration
+	// Timeout, when > 0, is the overall budget for THIS hot loop. It is not a
+	// bound on the intent: the intent survives, so a restart or a
+	// `pair-resume` picks the pairing up where this left off.
+	Timeout time.Duration
+	// KeepTrying means "no bound": retry until an attempt succeeds or the
+	// process is stopped. It is what the CLI sets when the operator gave no
+	// budget (-dkg-attempts 0 -wait-timeout 0), because the ruling makes
+	// elapsed time a non-reason to give up.
+	//
+	// IT MUST BE OPTED INTO. A loop with neither a budget nor this flag is a
+	// HANG, not a retry — nothing would ever end it and there would be no
+	// intent to resume — so such a call is refused by name rather than left to
+	// spin. The two legitimate unbounded drivers are the CLI (interruptible by
+	// the operator) and a live intent (which the node renews).
+	KeepTrying bool
+	// Run is one attempt. It is a seam so a test can make the first attempt
+	// miss and the second succeed.
+	Run func(pairDKGOpts) (dkgRunResult, error)
+	// Reassert re-establishes the pre-admission before each RETRY: a node's own
+	// ACL gates its own OUTBOUND connects, so the retry loop must keep the
+	// outbound path admitted for as long as the intent lives.
+	Reassert func() error
+	Out      io.Writer
+}
+
+// runPairDKGWithRetry runs ONE half of the ceremony, retrying a missed attempt
+// instead of giving up. It is the mechanical half of the ruling: a window that
+// closes without a peer is followed by another attempt, and another, until the
+// attempt succeeds or the caller's budget runs out.
+func runPairDKGWithRetry(r pairRetryOpts, opts pairDKGOpts) (dkgRunResult, error) {
+	if r.Run == nil {
+		r.Run = runPairDKG
+	}
+	if !r.KeepTrying && r.Attempts <= 0 && r.Timeout <= 0 {
+		return dkgRunResult{}, fmt.Errorf("%w: a retry loop needs -dkg-attempts, -wait-timeout, or KeepTrying: a loop with no bound at all is a hang, not a retry", ErrPairCeremonyRetryExhausted)
+	}
+	interval := r.Interval
+	if interval <= 0 {
+		interval = defaultDKGRetryInterval
+	}
+	var started time.Time
+	if r.Timeout > 0 {
+		started = time.Now()
+	}
+	var last error
+	for attempt := 1; ; attempt++ {
+		if attempt > 1 {
+			if r.Out != nil {
+				fmt.Fprintf(r.Out, "ceremony retry  : attempt %d after a missed window (%v) — the pairing intent is still live, so this is a retry, not a restart\n", attempt, last)
+			}
+			time.Sleep(interval)
+			if r.Reassert != nil {
+				if err := r.Reassert(); err != nil && r.Out != nil {
+					fmt.Fprintf(r.Out, "ceremony retry  : the pre-admission could not be re-asserted: %v\n", err)
+				}
+			}
+		}
+		res, err := r.Run(opts)
+		if err == nil {
+			if r.Out != nil && attempt > 1 {
+				fmt.Fprintf(r.Out, "ceremony retry  : attempt %d succeeded\n", attempt)
+			}
+			return res, nil
+		}
+		last = err
+		if r.Attempts > 0 && attempt >= r.Attempts {
+			return dkgRunResult{}, fmt.Errorf("%w: %d attempt(s) missed: %v (the pairing intent is still live; run `arena pair-resume` to continue)", ErrPairCeremonyRetryExhausted, attempt, last)
+		}
+		if r.Timeout > 0 && time.Since(started) >= r.Timeout {
+			return dkgRunResult{}, fmt.Errorf("%w: the retry budget ran out after %d attempt(s): %v (the pairing intent is still live; run `arena pair-resume` to continue)", ErrPairCeremonyRetryExhausted, attempt, last)
+		}
+	}
+}
+
+// pairIntentForCeremony records the durable intent a ceremony half belongs to.
+// It is written BEFORE the pre-admission, so the entry always has a live intent
+// to renew it — and it is written before the attempt, so a process that dies
+// mid-ceremony leaves the pairing resumable rather than lost.
+func pairIntentForCeremony(path string, in pairIntent) (string, error) {
+	if path == "" {
+		return "", nil
+	}
+	got, err := upsertPairIntent(path, in)
+	if err != nil {
+		return "", fmt.Errorf("%w: %v", ErrPairPayloadInvalid, err)
+	}
+	return got.ID, nil
+}
+
+// pairIntentCeremonyPort is the local ceremony port an intent records: the same
+// port the pre-admission opens, never a wider set.
+func pairIntentCeremonyPort(addr string) int {
+	p, err := ceremonyPort(addr)
+	if err != nil {
+		return 0
+	}
+	return p
+}
 
 // defaultPairRelay is the programme's relay, named once so the pairing CLI and
 // the join CLI cannot drift. It is a VALUE, not a security decision: the relay
@@ -108,6 +231,11 @@ type pairAnnounceOpts struct {
 	// peers.txt and run its side of the DKG.
 	P2PAddr string
 	DKGAddr string
+	// IntentFile is the durable pairing-intent store (pairintent.go). With
+	// -watch it records the WAITING intent, so a validator that has announced
+	// and is waiting for a request survives a restart and is renewed by the
+	// node's reaper.
+	IntentFile string
 }
 
 type pairRequestOpts struct {
@@ -144,6 +272,24 @@ type pairRequestOpts struct {
 	P2PAddr     string
 	DKGAddr     string
 	DKGDeadline time.Duration
+	// DKGAttempts / DKGRetryInterval bound the RETRY of one ceremony half. The
+	// ruling (2026-12-07): a missed window must lead to a RETRY, not a dead
+	// end. 0 attempts means "keep trying" until the wait budget or an
+	// interrupt; the intent survives either way.
+	DKGAttempts      int
+	DKGRetryInterval time.Duration
+	// KeepTrying is the explicit "no bound" opt-in for the retry loop. The CLI
+	// sets it (the operator can interrupt, and the intent survives); a library
+	// caller that sets no budget and no flag is refused rather than left to
+	// spin (see pairRetryOpts.KeepTrying).
+	KeepTrying bool
+	// RunDKG is TEST-ONLY, like PreAdmit.Run: it lets a test make the first
+	// attempt miss and the second succeed. Production leaves it nil (runPairDKG).
+	RunDKG func(pairDKGOpts) (dkgRunResult, error)
+	// IntentFile is the durable pairing-intent store this command writes before
+	// it does anything (pairintent.go). Empty disables the intent, and the
+	// pre-admission is then one-shot exactly as it was before the ruling.
+	IntentFile string
 	// PreAdmit is RULING §10's port-scoped, time-boxed pre-admission for the
 	// ceremony (Option B). Zero value = disabled, which is what the unit tests
 	// use: nothing in this file shells out to a helper unless the CLI asks.
@@ -188,6 +334,23 @@ type pairAcceptOpts struct {
 	P2PAddr     string
 	DKGAddr     string
 	DKGDeadline time.Duration
+	// Wait makes the command WAIT for a request to arrive instead of being
+	// handed one, so the announcer no longer races the requester's window. It
+	// is what the ruling asks for: "a validator that starts fresh can still
+	// pair with a peer that has been waiting".
+	Wait         bool
+	WaitInterval time.Duration
+	WaitTimeout  time.Duration
+	// DKGAttempts / DKGRetryInterval bound the RETRY of this machine's ceremony
+	// half (see pairRequestOpts).
+	DKGAttempts      int
+	DKGRetryInterval time.Duration
+	// KeepTrying is the explicit "no bound" opt-in (see pairRequestOpts).
+	KeepTrying bool
+	// RunDKG is TEST-ONLY: see pairRequestOpts.RunDKG.
+	RunDKG func(pairDKGOpts) (dkgRunResult, error)
+	// IntentFile is the durable pairing-intent store (pairintent.go).
+	IntentFile string
 	// PreAdmit is RULING §10's port-scoped, time-boxed pre-admission for the
 	// ceremony (Option B). Zero value = disabled (the unit tests' case).
 	PreAdmit ceremonyPreAdmitOpts
@@ -292,6 +455,23 @@ func runPairAnnounce(opts pairAnnounceOpts, out io.Writer, publish pairPublishFu
 	if fetch == nil {
 		fetch = httpPendingPairsFetch
 	}
+	// THE WAITING INTENT IS PERSISTED BEFORE WE START WAITING. A validator that
+	// announced and is waiting for a peer has an intent, and that intent is what
+	// survives a restart and what the node's reaper renews. There is no peer npub
+	// yet (no request has arrived), so this record carries the announce only; the
+	// accept path fills in the counterparty when a request lands.
+	intentID := pairIntentID(pairIntentAnnounce, announce.ID)
+	if _, err := pairIntentForCeremony(opts.IntentFile, pairIntent{
+		ID: intentID, Mode: pairIntentAnnounce,
+		RosterPubkey: announce.RosterPubkey, AnnounceID: announce.ID,
+		CeremonyPort: pairIntentCeremonyPort(opts.DKGAddr),
+		NodeURL:      opts.NodeURL, Relay: opts.Relay,
+	}); err != nil {
+		return err
+	}
+	if opts.IntentFile != "" {
+		fmt.Fprintf(out, "pairing intent  : %s recorded — waiting for a request; it is renewed for as long as it lives and survives a restart\n", intentID)
+	}
 	fmt.Fprintf(out, "watching %s for pair requests (Ctrl-C to stop)\n", opts.NodeURL)
 	return watchPairs(context.Background(), opts.NodeURL, pairWatchInterval, out, fetch)
 }
@@ -337,6 +517,7 @@ func watchPairs(ctx context.Context, nodeURL string, interval time.Duration, out
 // a kind-1458 request naming it. The request's roster_pubkey is this machine's
 // signing key, and the builder derives it -- there is no flag for it.
 func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc, fetch pairPendingFetch) error {
+	opts.resolveIntentFile()
 	sk, err := loadJoinKey(opts.KeyPath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPairKeyUnreadable, err)
@@ -425,6 +606,7 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 	// cohorts/<cohort>/frost_key.json; only public packages cross the wire. The
 	// request is already published, so the announcer can already be running its
 	// side; the pushes retry until both listeners are up.
+	intentID := ""
 	if opts.DKGAddr != "" {
 		if announce.DKGAddr == "" {
 			return fmt.Errorf("%w: the announcer %s does not name a dkg_addr: pass -dkg-addr on both sides", ErrPairBootFieldsMissing, announce.ValidatorName)
@@ -432,34 +614,60 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 		if announce.NodeID == "" || announce.P2PAddr == "" {
 			return fmt.Errorf("%w: the announcer %s does not name a node id / p2p address: it could never be dialled", ErrPairBootFieldsMissing, announce.ValidatorName)
 		}
+		// THE PER-ATTEMPT BOUND. -dkg-deadline bounds ONE attempt; it is NOT the
+		// pairing's window (that was the anti-pattern: the whole pairing died
+		// when this clock ran out).
 		deadline := opts.DKGDeadline
 		if deadline <= 0 {
 			deadline = 3 * time.Minute
 		}
+		// The announcer's npub, from the node's VERIFIED pending view.
+		peerNpub := announce.FIPSNpub
+		if peerNpub == "" {
+			return fmt.Errorf("%w: the announce names no usable fips_pubkey", ErrPairPayloadInvalid)
+		}
+		// THE INTENT IS PERSISTED BEFORE THE CEREMONY RUNS. It is what makes the
+		// retry path a property of the DISK rather than of this process: the
+		// node's reaper renews the pre-admission from it, and `pair-resume`
+		// continues the pairing after a restart.
+		intentID = pairIntentID(pairIntentRequest, request.ID)
+		if _, err := pairIntentForCeremony(opts.IntentFile, pairIntent{
+			ID: intentID, Mode: pairIntentRequest,
+			RosterPubkey: request.RosterPubkey, FIPSNpub: peerNpub,
+			PeerName: announce.ValidatorName, PeerRoster: announce.RosterPubkey,
+			AnnounceID: announce.AnnounceID, RequestID: request.ID,
+			CeremonyPort: pairIntentCeremonyPort(opts.DKGAddr),
+			NodeURL:      opts.NodeURL, Relay: opts.Relay, GenesisURL: opts.PeerURL,
+		}); err != nil {
+			return err
+		}
 		// RULING §10 — OPTION B, JOINER SIDE. The announcer's npub is admitted
-		// for THIS machine's ceremony port only, for the ceremony window: the
-		// mirror of the acceptor's pre-admission, and just as bounded. A failed
-		// ceremony revokes it immediately (the defer below).
-		pre, perr := startCeremonyPreAdmission(opts.PreAdmit, announce.FIPSNpub, announce.ValidatorName, announce.RosterPubkey,
-			"pair-request answered announce "+announce.AnnounceID, opts.DKGAddr, deadline, out)
+		// for THIS machine's ceremony port only, for the renewal window: the
+		// mirror of the acceptor's pre-admission, and just as bounded. It is
+		// RENEWED while the intent lives (a missed attempt is not an
+		// abandonment), and revoked when the intent ends.
+		pre, perr := startCeremonyPreAdmission(opts.PreAdmit, peerNpub, announce.ValidatorName, announce.RosterPubkey,
+			"pair-request answered announce "+announce.AnnounceID, intentID, opts.DKGAddr, 0, out)
 		if perr != nil {
 			fmt.Fprintf(out, "pre-admission   : NOT created (%v)\n", perr)
 			fmt.Fprintf(out, "                  the ceremony will still run; the announcer must already be reachable over the mesh\n")
 		}
-		ceremonyOK := false
-		defer func() {
-			if pre != nil && !ceremonyOK {
-				pre.Failed(out, "the ceremony did not complete")
-			}
-		}()
-		res, err := runPairDKG(pairDKGOpts{
+		res, err := runPairDKGWithRetry(pairRetryOpts{
+			Attempts: opts.DKGAttempts, Interval: opts.DKGRetryInterval,
+			Timeout: opts.WaitTimeout, Run: opts.RunDKG, Out: out,
+			KeepTrying: opts.KeepTrying,
+			Reassert:   func() error { return pre.Reassert(out) },
+		}, pairDKGOpts{
 			Home: opts.Home, ID: 2, PeerID: 1, PeerNpub: announce.RosterPubkey,
 			PeerAddr: announce.DKGAddr, ListenAddr: opts.DKGAddr, Deadline: deadline, Out: out,
 		})
 		if err != nil {
+			// A MISSED ATTEMPT IS A RETRY, NOT A DEAD END. The pre-admission is
+			// deliberately NOT revoked and the intent is NOT cleared: the
+			// pairing is still waiting, and `pair-resume` (or the node's reaper,
+			// which renews the entry from the intent) carries it forward.
 			return err
 		}
-		ceremonyOK = true
 		if pre != nil {
 			pre.Succeeded(fmt.Sprintf("cohort %s, spec hash %s, group key %s", pairCohort, shortHash(res.SpecHash), res.Final.GroupKey))
 		}
@@ -541,6 +749,14 @@ func runPairRequest(opts pairRequestOpts, out io.Writer, publish pairPublishFunc
 		}
 		fmt.Fprintf(out, "peers.txt updated with %s@%s\n", acc.NodeID, acc.P2PAddr)
 	}
+	if intentID != "" {
+		// THE INTENT OUTLIVES THE CEREMONY, ON PURPOSE. The pre-admission is
+		// the TRANSPORT PROOF and must stay open until a committed membership
+		// fact promotes it (or an operator abandons it) — so the intent that
+		// keeps it renewed stays too. It is cleared by promotion, or by
+		// `arena pair-abandon`. Nothing else ends it, and no timer does.
+		fmt.Fprintf(out, "pairing intent  : %s stays live until the committed fact promotes the peer (or `arena pair-abandon -intent %s`)\n", intentID, intentID)
+	}
 	return nil
 }
 
@@ -575,6 +791,138 @@ func chooseAnnounce(rows []PendingPair, respondTo string) (*PendingPair, error) 
 	return &candidates[0], nil
 }
 
+// waitForPairRequest polls the node's pending view until a REQUEST addressed to
+// one of OUR OWN announces appears. It is what replaces "be told an id and
+// start inside the requester's window": the announcer waits, and a request that
+// arrives minutes or days later is still answered.
+//
+// The request must sit under an announce THIS validator signed (row.RosterPubkey
+// == ourRoster). A request made to somebody else's identity is not ours to
+// accept, and waiting for one would be a way to accept a pairing we are not
+// party to.
+func waitForPairRequest(ctx context.Context, nodeURL, ourRoster string, interval, timeout time.Duration, fetch pairPendingFetch) (*PendingPair, *PendingPairRequest, error) {
+	if interval <= 0 {
+		interval = pairWatchInterval
+	}
+	if fetch == nil {
+		fetch = httpPendingPairsFetch
+	}
+	var deadline time.Time
+	if timeout > 0 {
+		deadline = time.Now().Add(timeout)
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+	for {
+		rows, err := fetch(ctx, nodeURL)
+		if err != nil {
+			return nil, nil, err
+		}
+		for i := range rows {
+			row := &rows[i]
+			if row.RosterPubkey != ourRoster {
+				continue
+			}
+			for j := range row.Requests {
+				return row, &row.Requests[j], nil
+			}
+		}
+		if !deadline.IsZero() && time.Now().After(deadline) {
+			return nil, nil, fmt.Errorf("%w: no pairing request has arrived for this validator (the announce stays live; re-run with -wait to keep waiting)", ErrPairPendingUnavailable)
+		}
+		select {
+		case <-ctx.Done():
+			return nil, nil, ctx.Err()
+		case <-ticker.C:
+		}
+	}
+}
+
+// pairResumeOpts is the operator surface for a RESTARTED validator: what is
+// still waiting, and how to end one.
+type pairResumeOpts struct {
+	Home string
+	// IntentFile overrides the default <home>/config/pair_intents.json.
+	IntentFile string
+	// Abandon, when set, ENDS that intent and revokes its pre-admission now.
+	// It is the explicit abandonment the ruling names as one of the only two
+	// legitimate ends of an intent (the other is a completed pairing).
+	Abandon string
+	// PreAdmit is the pre-admission configuration, so an abandonment can close
+	// the port it opened.
+	PreAdmit ceremonyPreAdmitOpts
+	Out      io.Writer
+}
+
+// runPairResume reads the PERSISTED intents and reports what is still waiting.
+// This is the command a validator runs after a restart: the intent is on disk,
+// so the pairing it started is not lost, and `-abandon` is how it is ended.
+//
+// It deliberately does NOT re-run the ceremony: the two live commands
+// (`pair-request -wait`, `pair-accept -wait`) are the ones that do that, and
+// they RESUME the same intent record rather than creating a second one. What
+// this command proves — and what makes the ruling's "answer it in 3 days"
+// scenario true — is that the intent, and therefore the pairing, outlives the
+// process that started it.
+func runPairResume(opts pairResumeOpts, out io.Writer) error {
+	path := opts.IntentFile
+	if path == "" {
+		path = pairIntentPath(opts.Home)
+	}
+	if path == "" {
+		return fmt.Errorf("%w: -home or -fips-pair-intents is required (the intents live beside the pre-admission record file)", ErrPairPayloadInvalid)
+	}
+	if opts.Abandon != "" {
+		if _, ok := findPairIntent(path, opts.Abandon); !ok {
+			return fmt.Errorf("%w: no pairing intent %q is recorded", ErrPairPayloadInvalid, opts.Abandon)
+		}
+		in, _ := findPairIntent(path, opts.Abandon)
+		if err := removePairIntent(path, opts.Abandon); err != nil {
+			return err
+		}
+		if out != nil {
+			fmt.Fprintf(out, "pairing intent  : %s ended (abandoned)\n", opts.Abandon)
+		}
+		// And its port-scoped admission goes with it: an intent that has ended
+		// must not leave a port open.
+		if in.FIPSNpub != "" && opts.PreAdmit.PreFile != "" {
+			mesh := NewFIPSMesh(opts.PreAdmit.ACL, opts.PreAdmit.FIPSCtl)
+			mesh.AllowPeer = opts.PreAdmit.AllowPeer
+			mesh.Sudo = opts.PreAdmit.Sudo
+			mesh.PreFile = opts.PreAdmit.PreFile
+			mesh.IntentFile = path
+			mesh.Run = opts.PreAdmit.Run
+			if err := mesh.RevokePreAdmission(in.FIPSNpub, "the pairing intent was abandoned"); err != nil {
+				if out != nil {
+					fmt.Fprintf(out, "pre-admission   : REVOKE FAILED for %s (%v) — the node's reaper revokes it at the next window\n", in.FIPSNpub, err)
+				}
+			} else if out != nil {
+				fmt.Fprintf(out, "pre-admission   : %s revoked — nothing was left open\n", in.FIPSNpub)
+			}
+		}
+		return nil
+	}
+	intents := PairIntents(path)
+	if len(intents) == 0 {
+		if out != nil {
+			fmt.Fprintf(out, "pairing intents : none waiting (%s)\n", path)
+		}
+		return nil
+	}
+	if out != nil {
+		fmt.Fprintf(out, "pairing intents : %d waiting (%s)\n", len(intents), path)
+		for _, in := range intents {
+			fmt.Fprintf(out, "  %s  mode %s  peer %s  port %d  attempts %d\n",
+				in.ID, in.Mode, in.FIPSNpub, in.CeremonyPort, in.Attempts)
+			if in.LastError != "" {
+				fmt.Fprintf(out, "    last error  : %s\n", in.LastError)
+			}
+			fmt.Fprintf(out, "    resume with : arena pair-%s -wait ... (the same command RESUMES this intent)\n", in.Mode)
+		}
+	}
+	return nil
+}
+
 // runPairAccept accepts one request.  In Stage A it names the digest of a
 // genesis the operator already built.  With -form-genesis it is STAGE B: the
 // initiator reads the request from its node's pending view, takes the joiner's
@@ -583,9 +931,33 @@ func chooseAnnounce(rows []PendingPair, respondTo string) (*PendingPair, error) 
 // when the bytes fit pairGenesisInlineMaxBytes, otherwise digest-only with the
 // bytes served by the node at /pair/genesis.
 func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc, fetch pairPendingFetch) error {
+	opts.resolveIntentFile()
 	sk, err := loadJoinKey(opts.KeyPath)
 	if err != nil {
 		return fmt.Errorf("%w: %v", ErrPairKeyUnreadable, err)
+	}
+	// THE ANNOUNCER NO LONGER RACES A CLOCK. Without -request the command WAITS
+	// for a request to arrive, instead of the operator having to be told an id
+	// and start inside the requester's window (the 3-minute race that killed a
+	// real two-machine run). With neither -request nor -wait an id is still
+	// required: the change is a WAIT, not a licence to guess.
+	if strings.TrimSpace(opts.RequestID) == "" {
+		if !opts.Wait {
+			return fmt.Errorf("%w: -request is required, or -wait to wait for a request to arrive", ErrPairPayloadInvalid)
+		}
+		if opts.NodeURL == "" {
+			return fmt.Errorf("%w: -wait needs -url (the node whose /pairs view holds the request)", ErrPairPendingUnavailable)
+		}
+		if fetch == nil {
+			fetch = httpPendingPairsFetch
+		}
+		row, req, err := waitForPairRequest(context.Background(), opts.NodeURL, NostrPubkeyHex(sk), opts.WaitInterval, opts.WaitTimeout, fetch)
+		if err != nil {
+			return err
+		}
+		opts.RequestID = req.RequestID
+		fmt.Fprintf(out, "pair request    : %s from %s (%s) answered announce %s\n",
+			req.RequestID, req.ValidatorName, req.FIPSNpub, row.AnnounceID)
 	}
 	if !lowerHex(opts.RequestID, 64) {
 		return fmt.Errorf("%w: -request is required and must be a 64-hex request id", ErrPairPayloadInvalid)
@@ -794,6 +1166,7 @@ func runPairAccept(opts pairAcceptOpts, out io.Writer, publish pairPublishFunc, 
 // A genesis with NO group key cannot be started at all: node.go's
 // loadShareForCohort finds no share.
 func pairAcceptGroupKey(opts pairAcceptOpts, req *PendingPairRequest, out io.Writer) (string, json.RawMessage, error) {
+	opts.resolveIntentFile()
 	if opts.GroupKey != "" || opts.FrostPublicPath != "" || len(opts.FrostPublic) > 0 {
 		if opts.GroupKey == "" || (opts.FrostPublicPath == "" && len(opts.FrostPublic) == 0) {
 			return "", nil, fmt.Errorf("%w: -group-key and -frost-public go together", ErrPairParamsMissing)
@@ -838,37 +1211,62 @@ func pairAcceptGroupKey(opts pairAcceptOpts, req *PendingPairRequest, out io.Wri
 	if deadline <= 0 {
 		deadline = 3 * time.Minute
 	}
+	intentID := pairAcceptIntentID(req)
+	if _, err := pairIntentForCeremony(opts.IntentFile, pairIntent{
+		ID: intentID, Mode: pairIntentAnnounce,
+		RosterPubkey: req.RespondsTo, FIPSNpub: req.FIPSNpub,
+		PeerName: req.ValidatorName, PeerRoster: req.RosterPubkey,
+		AnnounceID: req.RespondsTo, RequestID: req.RequestID,
+		CeremonyPort: pairIntentCeremonyPort(opts.DKGAddr),
+		NodeURL:      opts.NodeURL, Relay: opts.Relay,
+	}); err != nil {
+		return "", nil, err
+	}
 	// RULING §10 — OPTION B, ACCEPTOR SIDE. The requester's npub is admitted for
-	// THIS machine's CEREMONY PORT ONLY, for the ceremony window, before the
-	// ceremony runs. It is revoked IMMEDIATELY if the ceremony fails (the defer
-	// below); if the ceremony succeeds it is kept — the transport proof — and
-	// bounded by the window until a committed fact promotes it.
+	// THIS machine's CEREMONY PORT ONLY, for the renewal window, before the
+	// ceremony runs. It is RENEWED while the intent lives — a missed attempt is
+	// a retry, not an abandonment — and it is kept after success, because the
+	// ceremony over the mesh IS the transport proof that a committed fact may
+	// later promote.
 	// The node's own mesh HTTP port stays closed to that peer, so /state and
 	// /bid (incl. Cashu Proofs) are not reachable during the window.
 	pre, perr := startCeremonyPreAdmission(opts.PreAdmit, req.FIPSNpub, req.ValidatorName, req.RosterPubkey,
-		"pair-accept request "+req.RequestID, opts.DKGAddr, deadline, out)
+		"pair-accept request "+req.RequestID, intentID, opts.DKGAddr, 0, out)
 	if perr != nil {
 		fmt.Fprintf(out, "pre-admission   : NOT created (%v)\n", perr)
 		fmt.Fprintf(out, "                  the ceremony will still run; the peer must already be reachable over the mesh\n")
 	}
-	ceremonyOK := false
-	defer func() {
-		if pre != nil && !ceremonyOK {
-			pre.Failed(out, "the ceremony did not complete")
-		}
-	}()
-	res, err := runPairDKG(pairDKGOpts{
+	res, err := runPairDKGWithRetry(pairRetryOpts{
+		Attempts: opts.DKGAttempts, Interval: opts.DKGRetryInterval,
+		Timeout: opts.WaitTimeout, Run: opts.RunDKG, Out: out,
+		KeepTrying: opts.KeepTrying,
+		Reassert:   func() error { return pre.Reassert(out) },
+	}, pairDKGOpts{
 		Home: opts.Home, ID: 1, PeerID: 2, PeerNpub: req.RosterPubkey,
 		PeerAddr: req.DKGAddr, ListenAddr: opts.DKGAddr, Deadline: deadline, Out: out,
 	})
 	if err != nil {
+		// A MISSED ATTEMPT IS A RETRY, NOT A DEAD END: the pre-admission stays
+		// (renewed from the intent) and the pairing can be resumed.
 		return "", nil, err
 	}
-	ceremonyOK = true
 	if pre != nil {
 		pre.Succeeded(fmt.Sprintf("cohort %s, spec hash %s, group key %s", pairCohort, shortHash(res.SpecHash), res.Final.GroupKey))
 	}
 	return res.Final.GroupKey, res.Final.PublicKeyP, nil
+}
+
+// pairAcceptIntentID is the stable id of the ACCEPTOR's intent for one request.
+// It is derived from the ANNOUNCE the request answers, which is the id both
+// sides already hold — so the intent a `pair-announce -watch` recorded and the
+// intent the accept path records are the same record, and the peer npub learned
+// at accept time fills in the one that was waiting.
+func pairAcceptIntentID(req *PendingPairRequest) string {
+	base := strings.TrimSpace(req.RespondsTo)
+	if base == "" {
+		base = strings.TrimSpace(req.RequestID)
+	}
+	return pairIntentID(pairIntentAnnounce, base)
 }
 
 // pairGenesisDigest resolves the digest an accept names: the file's own hash
@@ -996,6 +1394,7 @@ func cmdPairAnnounce(args []string) {
 	at := fs.Int64("at", 0, "unix seconds for the event (default: now)")
 	watch := fs.Bool("watch", false, "after publishing, poll the node's /pairs view for requests")
 	pairsFrom := fs.String("pairs-from", "node", "read the pending pairing view from node (/pairs) or relay (the events the relay retains)")
+	intentFile := fs.String("fips-pair-intents", "", "the durable record of LIVE PAIRING INTENTS (default <home>/config/pair_intents.json); with -watch the announce's waiting intent is recorded here, and the node renews the pre-admission from it")
 	fs.Parse(args)
 	if *key == "" || *fipsNpub == "" || *name == "" {
 		pairFatal("pair-announce", fmt.Errorf("%w: -key, -fips-npub and -name are required", ErrPairKeyUnreadable))
@@ -1019,6 +1418,7 @@ func cmdPairAnnounce(args []string) {
 		ConsensusKeyFile: *consensusFile, Home: *home, ValidatorName: *name,
 		Relay: *relay, NodeURL: target, At: *at, Watch: *watch,
 		P2PAddr: *p2pAddr, DKGAddr: *dkgAddr,
+		IntentFile: resolvePairIntentFile(*home, *intentFile),
 	}, os.Stdout, publishJoinEvent, fetch)
 	if err != nil {
 		pairFatal("pair-announce", err)
@@ -1045,14 +1445,17 @@ func cmdPairRequest(args []string) {
 	genesisURL := fs.String("genesis-url", "", "the ANNOUNCER's node URL, which serves /pair/genesis when the genesis is too large to inline (default: -url)")
 	p2pAddr := fs.String("p2p-addr", "", "STAGE E: the host:port this machine's CometBFT p2p listener is dialled at, so the announcer can name it in peers.txt")
 	dkgAddr := fs.String("dkg-addr", "", "STAGE E: the host:port this machine's FROST ceremony listener binds; with -wait it runs the cooperative ceremony against the announcer's dkg_addr")
-	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long the cooperative FROST ceremony may take")
+	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long ONE attempt of the cooperative FROST ceremony may take. It bounds a single attempt only: a missed attempt is RETRIED (see -dkg-attempts), and the pairing itself is bounded by its persisted intent, not by this clock")
+	dkgAttempts := fs.Int("dkg-attempts", 0, "how many times one ceremony half may be attempted before the hot loop stops (0 = keep trying). A missed attempt is a RETRY, never a dead end: the intent stays on disk and `arena pair-resume` continues it")
+	dkgRetry := fs.Duration("dkg-retry-interval", defaultDKGRetryInterval, "how long to wait between ceremony attempts")
+	intentFile := fs.String("fips-pair-intents", "", "the durable record of LIVE PAIRING INTENTS (default <home>/config/pair_intents.json); the pre-admission is RENEWED while the intent is live and revoked when it ends")
 	mint := fs.String("mint", "", "STAGE E: the mint a BOOTABLE joint genesis commits; with -mint the joiner re-derives the genesis from its own share, so a digest-only accept needs no node")
-	preAdmit := fs.Bool("preadmit", true, "RULING §10: before the ceremony, admit the announcer's FIPS npub for the CEREMONY PORT ONLY (-dkg-addr's port), time-boxed by -dkg-deadline and revoked on failure/expiry; the node's mesh HTTP port stays closed to it until a committed fact promotes it")
+	preAdmit := fs.Bool("preadmit", true, "RULING §10: before the ceremony, admit the announcer's FIPS npub for the CEREMONY PORT ONLY (-dkg-addr's port), RENEWED while the pairing intent is live and revoked when it ends; the node's mesh HTTP port stays closed to it until a committed fact promotes it")
 	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS peer ACL the pre-admission is written to (via the helper below)")
 	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for the `acl show` default-deny check")
 	fipsAllowPeer := fs.String("fips-allow-peer", fipsAllowPeerDefault, "the single-purpose root helper that writes the ACL entry AND its port-scoped drop-in together")
 	fipsSudo := fs.Bool("fips-sudo", true, "run the helper under `sudo -n` (the validator is not root)")
-	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY pre-admissions (default <home>/config/fips_preadmissions.json); the node reaps expired entries from it")
+	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY pre-admissions (default <home>/config/fips_preadmissions.json); the node renews or reaps entries from it")
 	chainID := fs.String("chain-id", pairChainID, "chain id of the joint genesis formed without -genesis")
 	pairsFrom := fs.String("pairs-from", "node", "read the pending pairing view from node (/pairs) or relay (the events the relay retains)")
 	fs.Parse(args)
@@ -1080,8 +1483,15 @@ func cmdPairRequest(args []string) {
 		Wait: *wait, WaitInterval: *waitInterval, WaitTimeout: *waitTimeout,
 		PeerURL: *genesisURL,
 		P2PAddr: *p2pAddr, DKGAddr: *dkgAddr, DKGDeadline: *dkgDeadline,
-		Mint: *mint, ChainID: *chainID,
-		PreAdmit: pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile),
+		DKGAttempts: *dkgAttempts, DKGRetryInterval: *dkgRetry,
+		// THE OPERATOR-FACING PATH KEEPS TRYING. That is the ruling: a missed
+		// window is a retry, and the only reason to stop is the operator's own
+		// decision (Ctrl-C) or an explicit -dkg-attempts/-wait-timeout budget.
+		// The intent survives either way, so `pair-resume` continues it.
+		KeepTrying: true,
+		Mint:       *mint, ChainID: *chainID,
+		IntentFile: resolvePairIntentFile(*home, *intentFile),
+		PreAdmit:   pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
 	}, os.Stdout, publishJoinEvent, fetch)
 	if err != nil {
 		pairFatal("pair-request", err)
@@ -1102,13 +1512,19 @@ func cmdPairAccept(args []string) {
 	frostPublic := fs.String("frost-public", "", "STAGE E: the cohort's public key package JSON, with -group-key (the same hook `arena init` uses)")
 	p2pAddr := fs.String("p2p-addr", "", "STAGE E: the host:port this machine's CometBFT p2p listener is dialled at; the accept names it so the joiner can write peers.txt")
 	dkgAddr := fs.String("dkg-addr", "", "STAGE E: the host:port this machine's FROST ceremony listener binds; with -mint and no -group-key it runs the cooperative ceremony against the requester's dkg_addr")
-	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long the cooperative FROST ceremony may take")
-	preAdmit := fs.Bool("preadmit", true, "RULING §10: before the ceremony, admit the requester's FIPS npub for the CEREMONY PORT ONLY (-dkg-addr's port), time-boxed by -dkg-deadline and revoked on failure/expiry; the node's mesh HTTP port stays closed to it until a committed fact promotes it")
+	dkgDeadline := fs.Duration("dkg-deadline", 3*time.Minute, "how long ONE attempt of the cooperative FROST ceremony may take. It bounds a single attempt only: a missed attempt is RETRIED (see -dkg-attempts)")
+	dkgAttempts := fs.Int("dkg-attempts", 0, "how many times this machine's ceremony half may be attempted before the hot loop stops (0 = keep trying). A missed attempt is a RETRY, never a dead end: the intent stays on disk and `arena pair-resume` continues it")
+	dkgRetry := fs.Duration("dkg-retry-interval", defaultDKGRetryInterval, "how long to wait between ceremony attempts")
+	wait := fs.Bool("wait", false, "WAIT for a request to arrive instead of being handed one with -request; the announcer no longer races the requester's window")
+	waitInterval := fs.Duration("wait-interval", pairWatchInterval, "how often -wait reads the node's /pairs view")
+	waitTimeout := fs.Duration("wait-timeout", 0, "stop the hot loop after this long (0 = wait until interrupted). It does NOT end the pairing intent")
+	intentFile := fs.String("fips-pair-intents", "", "the durable record of LIVE PAIRING INTENTS (default <home>/config/pair_intents.json); the pre-admission is RENEWED while the intent is live and revoked when it ends")
+	preAdmit := fs.Bool("preadmit", true, "RULING §10: before the ceremony, admit the requester's FIPS npub for the CEREMONY PORT ONLY (-dkg-addr's port), RENEWED while the pairing intent is live and revoked when it ends; the node's mesh HTTP port stays closed to it until a committed fact promotes it")
 	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS peer ACL the pre-admission is written to (via the helper below)")
 	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for the `acl show` default-deny check")
 	fipsAllowPeer := fs.String("fips-allow-peer", fipsAllowPeerDefault, "the single-purpose root helper that writes the ACL entry AND its port-scoped drop-in together")
 	fipsSudo := fs.Bool("fips-sudo", true, "run the helper under `sudo -n` (the validator is not root)")
-	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY pre-admissions (default <home>/config/fips_preadmissions.json); the node reaps expired entries from it")
+	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY pre-admissions (default <home>/config/fips_preadmissions.json); the node renews or reaps entries from it")
 	pairsFrom := fs.String("pairs-from", "node", "read the pending pairing view from node (/pairs) or relay (the events the relay retains)")
 	idx := fs.Int("i", 1, "validator number whose mesh listener holds the request")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the validator's mesh listener is reached at")
@@ -1116,8 +1532,11 @@ func cmdPairAccept(args []string) {
 	relay := fs.String("relay", defaultPairRelay, "relay to publish the accept to")
 	at := fs.Int64("at", 0, "unix seconds for the event (default: now)")
 	fs.Parse(args)
-	if *key == "" || *request == "" {
-		pairFatal("pair-accept", fmt.Errorf("%w: -key and -request are required", ErrPairKeyUnreadable))
+	if *key == "" {
+		pairFatal("pair-accept", fmt.Errorf("%w: -key is required", ErrPairKeyUnreadable))
+	}
+	if *request == "" && !*wait {
+		pairFatal("pair-accept", fmt.Errorf("%w: -request is required, or -wait to wait for a request to arrive", ErrPairPayloadInvalid))
 	}
 	target := *nodeURL
 	if target == "" {
@@ -1139,10 +1558,43 @@ func cmdPairAccept(args []string) {
 		ChainID: *chainID, NodeURL: target, Relay: *relay, At: *at,
 		Mint: *mint, GroupKey: *groupKey, FrostPublicPath: *frostPublic,
 		P2PAddr: *p2pAddr, DKGAddr: *dkgAddr, DKGDeadline: *dkgDeadline,
-		PreAdmit: pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile),
+		Wait: *wait, WaitInterval: *waitInterval, WaitTimeout: *waitTimeout,
+		DKGAttempts: *dkgAttempts, DKGRetryInterval: *dkgRetry,
+		// THE OPERATOR-FACING PATH KEEPS TRYING (see cmdPairRequest).
+		KeepTrying: true,
+		IntentFile: resolvePairIntentFile(*home, *intentFile),
+		PreAdmit:   pairPreAdmitOpts(*preAdmit, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
 	}, os.Stdout, publishJoinEvent, fetch)
 	if err != nil {
 		pairFatal("pair-accept", err)
+	}
+}
+
+// cmdPairResume is the operator surface for a RESTARTED validator: what is
+// still waiting, and how to end one. It is the command that makes the ruling's
+// "start my validator today, answer it in 3 days" scenario operational — the
+// intent is on disk, so the pairing is not lost with the process.
+func cmdPairResume(args []string) {
+	fs := flag.NewFlagSet("pair-resume", flag.ExitOnError)
+	home := fs.String("home", "", "this validator's home (the intents live in <home>/config/)")
+	intentFile := fs.String("fips-pair-intents", "", "the durable record of LIVE PAIRING INTENTS (default <home>/config/pair_intents.json)")
+	abandon := fs.String("abandon", "", "END this intent id and revoke its port-scoped pre-admission now (the explicit abandonment the ruling allows; nothing else ends an intent but a completed pairing)")
+	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS peer ACL a revocation is written to (via the helper below)")
+	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for the `acl show` default-deny check")
+	fipsAllowPeer := fs.String("fips-allow-peer", fipsAllowPeerDefault, "the single-purpose root helper")
+	fipsSudo := fs.Bool("fips-sudo", true, "run the helper under `sudo -n` (the validator is not root)")
+	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY pre-admissions (default <home>/config/fips_preadmissions.json)")
+	fs.Parse(args)
+	if *home == "" && *intentFile == "" {
+		pairFatal("pair-resume", fmt.Errorf("%w: -home (or -fips-pair-intents) is required", ErrPairPayloadInvalid))
+	}
+	err := runPairResume(pairResumeOpts{
+		Home: *home, IntentFile: resolvePairIntentFile(*home, *intentFile), Abandon: *abandon,
+		PreAdmit: pairPreAdmitOpts(true, *home, *fipsACL, *fipsCtl, *fipsAllowPeer, *fipsSudo, *fipsPreFile, *intentFile),
+		Out:      os.Stdout,
+	}, os.Stdout)
+	if err != nil {
+		pairFatal("pair-resume", err)
 	}
 }
 
@@ -1154,13 +1606,51 @@ func pairFatal(name string, err error) {
 // pairPreAdmitOpts assembles the pre-admission configuration and resolves the
 // record file's default location. The record file is the DURABLE half of the
 // time box: the node on the same host reaps expired entries from it, so a
-// ceremony process that is killed cannot leave a port open.
-func pairPreAdmitOpts(enabled bool, home, acl, fipsctl, allowPeer string, sudo bool, preFile string) ceremonyPreAdmitOpts {
+// ceremony process that is killed cannot leave a port open. The INTENT file is
+// the other durable half: while an intent is live the entry is RENEWED instead
+// of revoked, so a pairing is not killed by a clock.
+func pairPreAdmitOpts(enabled bool, home, acl, fipsctl, allowPeer string, sudo bool, preFile, intentFile string) ceremonyPreAdmitOpts {
 	if preFile == "" && home != "" {
 		preFile = filepath.Join(home, "config", "fips_preadmissions.json")
 	}
 	return ceremonyPreAdmitOpts{
 		Enabled: enabled, ACL: acl, FIPSCtl: fipsctl,
 		AllowPeer: allowPeer, Sudo: sudo, PreFile: preFile,
+		IntentFile: resolvePairIntentFile(home, intentFile),
+	}
+}
+
+// resolvePairIntentFile resolves the intent store's location: the explicit flag wins,
+// otherwise it sits beside the pre-admission record file in the home, which is
+// the same file the node reads. It is deliberately NOT defaulted when there is
+// no home: an intent that nothing can read would be a renewal that never
+// happens, so the CLI requires -home (or -fips-pair-intents) for the pairing
+// flow, exactly as it already does for the record file.
+func resolvePairIntentFile(home, explicit string) string {
+	if explicit != "" {
+		return explicit
+	}
+	return pairIntentPath(home)
+}
+
+// resolveIntentFile fills in the intent store's default location from -home, so
+// a caller that set -home gets the renewal mechanism without also having to
+// pass -fips-pair-intents. It is the reason a library caller (and every unit
+// test with a home) gets an intent-bound, renewable pre-admission by default.
+func (o *pairRequestOpts) resolveIntentFile() {
+	if o.IntentFile == "" {
+		o.IntentFile = pairIntentPath(o.Home)
+	}
+	if o.PreAdmit.IntentFile == "" {
+		o.PreAdmit.IntentFile = o.IntentFile
+	}
+}
+
+func (o *pairAcceptOpts) resolveIntentFile() {
+	if o.IntentFile == "" {
+		o.IntentFile = pairIntentPath(o.Home)
+	}
+	if o.PreAdmit.IntentFile == "" {
+		o.PreAdmit.IntentFile = o.IntentFile
 	}
 }

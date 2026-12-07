@@ -148,6 +148,15 @@ type FIPSMesh struct {
 	// the expiry reaper reads. Empty means the pre-admission mechanism is
 	// unavailable, and a request for one is REFUSED rather than left unbounded.
 	PreFile string
+	// IntentFile is the durable record of LIVE PAIRING INTENTS (pairintent.go).
+	// It is what makes an intent-bound pre-admission RENEWABLE instead of
+	// one-shot: the reaper renews an entry whose intent is still in this file
+	// and revokes one whose intent is gone. Empty disables renewal, and every
+	// entry keeps the historical time-boxed behaviour.
+	IntentFile string
+	// RenewalWindow is the window one RENEWAL grants. Zero means
+	// fipsPreAdmissionCeiling. It bounds a single cycle, never the pairing.
+	RenewalWindow time.Duration
 	// Now is the clock seam for the pre-admission window (nil = time.Now).
 	Now func() time.Time
 

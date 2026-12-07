@@ -748,16 +748,26 @@ func postSigned(t *testing.T, url, route string, sk *btcec.PrivateKey, participa
 
 // ---------------------------------------------------------------------------
 // The CALLER side: the pairing CLI is what runs the ceremony, so this is where
-// "a failed ceremony revokes immediately" has to be true in practice, not only
-// in the mechanism.
+// "a missed attempt is a RETRY, not a dead end" has to be true in practice, and
+// where "an ended intent revokes" has to be true too.
+//
+// CHANGED BY THE OWNER'S RULING (2026-12-07). This test used to assert that a
+// FAILED ceremony revokes the pre-admission immediately. That is exactly the
+// anti-pattern the ruling names: the requester waited 10 minutes, the announcer
+// accepted 4 minutes after the request, and the whole pairing died because the
+// two windows did not overlap. A missed ATTEMPT is now a retry, and the entry
+// is revoked when the INTENT ends — which is what this test asserts instead.
 
-func TestFIPSCeremonyPreAdmissionRevokedWhenTheAcceptCeremonyFails(t *testing.T) {
+func TestFIPSCeremonyPreAdmissionSurvivesAFailedAttemptAndEndsWithTheIntent(t *testing.T) {
 	f := newFakeFIPS()
 	h := newFakeAllowPeer(t)
 	npub := fipsTestNPub(t)
 	home := t.TempDir()
 	opts := pairAcceptOpts{
 		Home: home, DKGAddr: "127.0.0.1:7201", DKGDeadline: time.Minute,
+		// ONE attempt, so the failure is deterministic and the test is fast.
+		// The unbounded "keep trying" mode is the CLI's, not this test's.
+		DKGAttempts: 1,
 		PreAdmit: ceremonyPreAdmitOpts{
 			Enabled: true, ACL: h.acl, FIPSCtl: "fipsctl",
 			AllowPeer: "/usr/local/sbin/fips-allow-peer",
@@ -765,27 +775,55 @@ func TestFIPSCeremonyPreAdmissionRevokedWhenTheAcceptCeremonyFails(t *testing.T)
 			Run:       (&dualRunner{fips: f, helper: h}).run,
 		},
 	}
-	req := &PendingPairRequest{RequestID: strings.Repeat("cd", 32), RosterPubkey: strings.Repeat("ab", 32), FIPSNpub: npub, ValidatorName: "joiner", DKGAddr: "127.0.0.1:7202"}
+	req := &PendingPairRequest{
+		RequestID: strings.Repeat("cd", 32), RosterPubkey: strings.Repeat("ab", 32),
+		FIPSNpub: npub, ValidatorName: "joiner", DKGAddr: "127.0.0.1:7202",
+		RespondsTo: strings.Repeat("ef", 32),
+	}
 	// The ceremony cannot complete here (no verdict key in the home), which is
-	// exactly the failure path: the pre-admission must be revoked, immediately.
+	// exactly the failure path: ONE missed attempt.
 	if _, _, err := pairAcceptGroupKey(opts, req, io.Discard); err == nil {
 		t.Fatal("the ceremony was expected to fail in this test")
 	}
 	calls := helperCalls(h)
-	if len(calls) != 2 {
-		t.Fatalf("helper calls = %v, want a pre-admission and then a revoke", calls)
+	if len(calls) != 1 {
+		t.Fatalf("helper calls = %v, want ONLY the pre-admission: a missed attempt must not revoke", calls)
 	}
 	if calls[0][len(calls[0])-1] != "7201" {
 		t.Fatalf("the pre-admission was not scoped to the ceremony port: %v", calls[0])
 	}
-	if calls[1][1] != "--revoke" || calls[1][2] != npub {
-		t.Fatalf("a failed ceremony did not revoke: %v", calls[1])
+	if ports := reachablePorts(t, h, npub); len(ports) != 1 || ports[0] != 7201 {
+		t.Fatalf("ports after a missed attempt = %v, want exactly [7201]: the retry needs the outbound path admitted", ports)
+	}
+	if got := readACL(t, h.acl); len(got) != 1 {
+		t.Fatalf("a missed attempt changed the ACL: %v", got)
+	}
+	// THE INTENT IS WHAT KEEPS IT OPEN, and ending the intent is what closes it.
+	// Nothing time-based does — that is the whole ruling.
+	intentID := pairAcceptIntentID(req)
+	// The store path is resolved from -home inside the command, so the test
+	// reads the same default the node does.
+	intentPath := pairIntentPath(home)
+	if _, ok := findPairIntent(intentPath, intentID); !ok {
+		t.Fatalf("the missed attempt did not persist the intent %q, so nothing can resume it", intentID)
+	}
+	if err := removePairIntent(intentPath, intentID); err != nil {
+		t.Fatalf("end the intent: %v", err)
+	}
+	mesh := NewFIPSMesh(h.acl, "fipsctl")
+	mesh.AllowPeer = "/usr/local/sbin/fips-allow-peer"
+	mesh.PreFile = opts.PreAdmit.PreFile
+	mesh.IntentFile = intentPath
+	mesh.Run = (&dualRunner{fips: f, helper: h}).run
+	out := mesh.ReapExpiredPreAdmissions(time.Now().Add(24 * time.Hour))
+	if len(out) != 1 || !out[0].Revoked {
+		t.Fatalf("ending the intent did not revoke the entry: %+v", out)
 	}
 	if ports := reachablePorts(t, h, npub); len(ports) != 0 {
-		t.Fatalf("a failed ceremony left ports open: %v", ports)
+		t.Fatalf("an ended intent left ports open: %v", ports)
 	}
 	if got := readACL(t, h.acl); len(got) != 0 {
-		t.Fatalf("a failed ceremony left the npub admitted: %v", got)
+		t.Fatalf("an ended intent left the npub admitted: %v", got)
 	}
 }
 

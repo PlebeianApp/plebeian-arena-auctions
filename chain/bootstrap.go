@@ -37,6 +37,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/btcsuite/btcd/btcec/v2"
@@ -92,13 +93,32 @@ type bootstrapOpts struct {
 	FIPSBinary string // installed FIPS binary to probe (empty: probe PATH, warn if absent)
 	Relay      string // relay for advert/dm
 	Peers      []string
-	DryRun     bool
-	Force      bool
+	// UDPExternal, when set, is THIS host's public udp endpoint (`host:port`).
+	// It is written as `transports.udp.external_addr` TOGETHER WITH
+	// `transports.udp.public: true`, because FIPS ignores external_addr unless
+	// public is true — writing one without the other silently advertises `nat`
+	// and reintroduces the NAT-traversal loop this flag exists to remove.
+	UDPExternal string
+	DryRun      bool
+	Force       bool
 }
 
 type bootstrapPeer struct {
 	Alias string
 	Npub  string
+	// Addr is the peer's OWN udp endpoint, when the operator knows it
+	// (`alias=npub@host:port`). Empty means the peer's endpoint is discovered
+	// over Nostr, which is rendered as `addr: "nat"` — the FIPS convention for
+	// "traverse NAT to find it".
+	//
+	// WHY THIS EXISTS (measured on the first real two-machine run): a peer that
+	// is PUBLIC advertises a concrete udp endpoint, NOT `udp:nat`, so rendering
+	// it as `nat` made this node retry NAT traversal against it every 10s and
+	// log `advert does not contain udp:nat endpoint` forever. It still worked
+	// (the fallback is via_nostr), so the fault was noise, not loss — but a
+	// loop that says "failed" every ten seconds trains an operator to ignore
+	// the log. Declaring the endpoint removes the loop.
+	Addr string
 }
 
 type bootstrapFile struct {
@@ -292,7 +312,7 @@ func planBootstrap(opts bootstrapOpts) (*bootstrapPlan, error) {
 
 	// The config. An existing file that differs is DRIFT unless -force.
 	configPath := filepath.Join(opts.ConfigRoot, "fips.yaml")
-	config := renderFIPSConfig(peers, opts.Relay)
+	config := renderFIPSConfig(peers, opts.Relay, opts.UDPExternal)
 	action := "create"
 	if existing, err := os.ReadFile(configPath); err == nil {
 		if bytes.Equal(existing, config) {
@@ -341,15 +361,25 @@ func planBootstrap(opts bootstrapOpts) (*bootstrapPlan, error) {
 	return plan, nil
 }
 
-// parseBootstrapPeer reads `npub` or `alias=npub`. The alias is cosmetic (it is
-// what `fipsctl show` prints) and is restricted to characters that cannot
-// change the YAML shape.
+// parseBootstrapPeer reads `npub`, `alias=npub`, or either with a `@host:port`
+// endpoint (`alias=npub@203.0.113.7:2121`). The alias is cosmetic (it is what
+// `fipsctl show` prints) and is restricted to characters that cannot change the
+// YAML shape; the endpoint, when given, is the peer's OWN udp address, and is
+// restricted to a shape that cannot break out of the quoted YAML scalar.
 func parseBootstrapPeer(raw string, index int) (bootstrapPeer, error) {
 	alias := fmt.Sprintf("peer-%d", index+1)
 	npub := strings.TrimSpace(raw)
 	if i := strings.IndexByte(npub, '='); i > 0 {
 		alias = strings.TrimSpace(npub[:i])
 		npub = strings.TrimSpace(npub[i+1:])
+	}
+	addr := ""
+	if i := strings.IndexByte(npub, '@'); i > 0 {
+		addr = strings.TrimSpace(npub[i+1:])
+		npub = strings.TrimSpace(npub[:i])
+		if err := validateBootstrapAddr(addr); err != nil {
+			return bootstrapPeer{}, fmt.Errorf("%w: %s: %v", ErrBootstrapBadPeer, raw, err)
+		}
 	}
 	if _, err := decodeFIPSPubkey(npub); err != nil {
 		return bootstrapPeer{}, fmt.Errorf("%w: %s: %v", ErrBootstrapBadPeer, raw, err)
@@ -363,13 +393,49 @@ func parseBootstrapPeer(raw string, index int) (bootstrapPeer, error) {
 	if alias == "" {
 		return bootstrapPeer{}, fmt.Errorf("%w: empty alias in %q", ErrBootstrapBadPeer, raw)
 	}
-	return bootstrapPeer{Alias: alias, Npub: npub}, nil
+	return bootstrapPeer{Alias: alias, Npub: npub, Addr: addr}, nil
+}
+
+// validateBootstrapAddr accepts `host:port` where host is an IPv4 literal, a
+// bracketed IPv6 literal or a DNS name, and port is 1..65535. It exists so a
+// peer address cannot inject anything into the YAML scalar it is written as,
+// and so a typo is refused by name instead of producing an unreachable peer.
+func validateBootstrapAddr(addr string) error {
+	if addr == "" {
+		return errors.New("empty endpoint after '@'")
+	}
+	for _, r := range addr {
+		ok := (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') ||
+			r == '.' || r == '-' || r == ':' || r == '[' || r == ']'
+		if !ok {
+			return fmt.Errorf("endpoint %q may only contain letters, digits, '.', '-', ':' and '[]'", addr)
+		}
+	}
+	i := strings.LastIndexByte(addr, ':')
+	if i < 0 {
+		return fmt.Errorf("endpoint %q is not host:port", addr)
+	}
+	p, err := strconv.Atoi(addr[i+1:])
+	if err != nil || p < 1 || p > 65535 {
+		return fmt.Errorf("endpoint %q names no usable port", addr)
+	}
+	if strings.TrimSpace(addr[:i]) == "" {
+		return fmt.Errorf("endpoint %q names no host", addr)
+	}
+	return nil
 }
 
 // renderFIPSConfig is the ONE generator of fips.yaml. Its bytes are compared on
 // every run, so it must be deterministic: peers in the operator's -peer order,
 // no timestamps, no map iteration.
-func renderFIPSConfig(peers []bootstrapPeer, relay string) []byte {
+//
+// udpExternal, when non-empty, writes `public: true` AND `external_addr`
+// TOGETHER. That pairing is mandatory, not stylistic: FIPS ignores
+// external_addr unless public is true, so writing the address alone would leave
+// the node advertising `nat` while the operator believes they declared a public
+// endpoint — a silent misconfiguration that shows up later as a NAT-traversal
+// loop against a peer that is, in fact, reachable.
+func renderFIPSConfig(peers []bootstrapPeer, relay, udpExternal string) []byte {
 	var b strings.Builder
 	b.WriteString("# FIPS node config — generated by `arena bootstrap`.\n")
 	b.WriteString("# Re-running with the same flags is a no-op; an edited file is refused, not reverted.\n")
@@ -393,6 +459,15 @@ func renderFIPSConfig(peers []bootstrapPeer, relay string) []byte {
 	b.WriteString("dns:\n  enabled: true\n")
 	b.WriteString("transports:\n")
 	b.WriteString("  udp:\n    bind_addr: \"0.0.0.0:2121\"\n    advertise_on_nostr: true\n")
+	if udpExternal != "" {
+		// BOTH TOGETHER. `external_addr` without `public: true` is IGNORED by
+		// FIPS, so the node would advertise `nat` and this node's own peers
+		// would keep trying NAT traversal against an address that is public.
+		b.WriteString("    # This host's public udp endpoint. `public: true` is REQUIRED:\n")
+		b.WriteString("    # FIPS ignores external_addr without it, and the node silently advertises `nat`.\n")
+		b.WriteString("    public: true\n")
+		fmt.Fprintf(&b, "    external_addr: %q\n", udpExternal)
+	}
 	b.WriteString("  tcp:\n    bind_addr: \"0.0.0.0:8443\"\n    advertise_on_nostr: true\n")
 	if len(peers) == 0 {
 		b.WriteString("peers: []\n")
@@ -405,7 +480,19 @@ func renderFIPSConfig(peers []bootstrapPeer, relay string) []byte {
 		b.WriteString("    via_nostr: true\n")
 		b.WriteString("    addresses:\n")
 		b.WriteString("      - transport: udp\n")
-		b.WriteString("        addr: \"nat\"\n")
+		if p.Addr != "" {
+			// THE PEER'S OWN ENDPOINT. Declaring it stops this node retrying
+			// NAT traversal against a peer that is public (measured: a
+			// `NAT traversal failed … advert does not contain udp:nat endpoint`
+			// loop every 10s, which fell back to via_nostr and still worked,
+			// so it was noise — but noise an operator learns to ignore).
+			fmt.Fprintf(&b, "        addr: %q\n", p.Addr)
+		} else {
+			// `nat` is the FIPS convention for "the endpoint is discovered over
+			// Nostr, then traversed". Pass `<alias>=<npub>@<host:port>` to
+			// declare a public peer instead and drop the traversal attempts.
+			b.WriteString("        addr: \"nat\"\n")
+		}
 		b.WriteString("    connect_policy: auto_connect\n")
 	}
 	return []byte(b.String())
@@ -556,6 +643,7 @@ func cmdBootstrap(args []string) {
 	frostSrc := fs.String("frost", "", "arena-frost binary to install beside it (default: ARENA_FROST, else beside this executable)")
 	fipsBin := fs.String("fips", "", "installed fips binary to probe for fips-overlay-v1 (default: PATH; absent is a warning)")
 	relay := fs.String("relay", defaultJoinRelay, "relay for advert_relays and dm_relays")
+	udpExternal := fs.String("udp-external", "", "this host's public udp endpoint (host:port), written as transports.udp.external_addr TOGETHER WITH transports.udp.public: true; FIPS ignores the address without public, so both are set or neither is. Omit on a host behind NAT")
 	dryRun := fs.Bool("dry-run", false, "print what would be written and write nothing")
 	force := fs.Bool("force", false, "replace an edited fips.yaml (never an identity)")
 	var peers multiFlag
@@ -581,7 +669,7 @@ func cmdBootstrap(args []string) {
 	err := runBootstrap(bootstrapOpts{
 		Root: *root, ConfigRoot: *configRoot,
 		ArenaPath: arenaPath, FrostPath: frostPath, FIPSBinary: *fipsBin,
-		Relay: *relay, Peers: peers, DryRun: *dryRun, Force: *force,
+		Relay: *relay, Peers: peers, UDPExternal: *udpExternal, DryRun: *dryRun, Force: *force,
 	}, os.Stdout)
 	if err != nil {
 		joinFatal("bootstrap", err)

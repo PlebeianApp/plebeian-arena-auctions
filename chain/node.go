@@ -432,7 +432,8 @@ func cmdNode(args []string) {
 	fipsAdmission := fs.Bool("fips-admission", true, "admit each committed member's committed FIPS npub after the membership fact commits, and confirm the join with a probe (RULING-2026-12-06); a legacy roster with no committed FIPS identities is a no-op")
 	fipsAllowPeer := fs.String("fips-allow-peer", fipsAllowPeerDefault, "RULING §10: the single-purpose root helper the pre-admission/promotion/revocation go through; it writes the ACL entry and its port-scoped drop-in TOGETHER")
 	fipsSudo := fs.Bool("fips-sudo", true, "run the helper under `sudo -n` (the validator is not root)")
-	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY, port-scoped pre-admissions (default <home>/config/fips_preadmissions.json). The node REAPS expired entries from it, so a killed ceremony cannot leave a port open")
+	fipsPreFile := fs.String("fips-preadmissions", "", "the durable record of TEMPORARY, port-scoped pre-admissions (default <home>/config/fips_preadmissions.json). The node RENEWS an entry whose pairing intent is still live and REAPS one whose intent has ended, so a killed ceremony cannot leave a port open and a waiting pairing is not killed by a clock")
+	fipsPairIntents := fs.String("fips-pair-intents", "", "the durable record of LIVE PAIRING INTENTS (default <home>/config/pair_intents.json). It is what makes a pre-admission RENEWABLE rather than one-shot: while an intent is live its port-scoped entry is refreshed, and when the intent ends the entry is revoked")
 	fs.Parse(args)
 	if *every < 0 || *retain < 0 {
 		log.Fatal("-snapshot-every and -retain-blocks must be >= 0")
@@ -508,6 +509,15 @@ func cmdNode(args []string) {
 		app.fips.PreFile = *fipsPreFile
 		if app.fips.PreFile == "" {
 			app.fips.PreFile = filepath.Join(home, "config", "fips_preadmissions.json")
+		}
+		// THE INTENT STORE IS THE OTHER DURABLE HALF (owner ruling, 2026-12-07).
+		// The reaper reads it from disk on every tick, so a pre-admission bound
+		// to a LIVE pairing intent is RENEWED instead of revoked: a validator
+		// that is waiting for a peer keeps its ceremony port open across
+		// minutes, hours and days, and a restart does not lose the wait.
+		app.fips.IntentFile = *fipsPairIntents
+		if app.fips.IntentFile == "" {
+			app.fips.IntentFile = pairIntentPath(home)
 		}
 	}
 	// ADR 0003 §2: start from the newest verified snapshot, if any.
