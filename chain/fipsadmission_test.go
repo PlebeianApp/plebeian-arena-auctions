@@ -59,17 +59,21 @@ func fipsTestKeyHex(t *testing.T, npub string) string {
 // `probe` from a per-npub verdict, and records every invocation so a test can
 // assert that a refusal did not even try to write.
 type fakeFIPS struct {
-	allowAll     bool
-	defaultDeny  string
-	enforce      bool
-	probeOK      map[string]bool
+	allowAll    bool
+	defaultDeny string
+	enforce     bool
+	probeOK     map[string]bool
+	// probePartial marks a peer that IS reachable but whose round-trip missed
+	// fipsctl's budget: the tool exits NON-ZERO with "overall":"partial". It is
+	// the case that used to be mis-read as a failure (see probe()).
+	probePartial map[string]bool
 	allowEntries []string
 	calls        []string
 	showErr      error
 }
 
 func newFakeFIPS() *fakeFIPS {
-	return &fakeFIPS{defaultDeny: "deny", enforce: true, probeOK: map[string]bool{}}
+	return &fakeFIPS{defaultDeny: "deny", enforce: true, probeOK: map[string]bool{}, probePartial: map[string]bool{}}
 }
 
 func (f *fakeFIPS) run(name string, args ...string) ([]byte, error) {
@@ -87,12 +91,23 @@ func (f *fakeFIPS) run(name string, args ...string) ([]byte, error) {
 			"enforcement_active": f.enforce,
 		})
 	}
-	// `fipsctl probe <npub>`: args = ["probe", npub].
-	if len(args) == 2 && args[0] == "probe" {
-		if f.probeOK[args[1]] {
-			return []byte("ok"), nil
+	// `fipsctl probe --json <npub>`: args = ["probe", "--json", npub].
+	//
+	// The code reads the JSON form because the TOOL'S EXIT CODE DOES NOT MEAN
+	// REACHABILITY: a live peer whose round-trip missed the budget exits
+	// non-zero with "overall":"partial" while the session handshake completed
+	// end to end. The fake models both shapes so a test can pin that.
+	if len(args) == 3 && args[0] == "probe" && args[1] == "--json" {
+		npub := args[2]
+		switch {
+		case f.probePartial[npub]:
+			// Reachable, verdict `partial`, exit NON-ZERO.
+			return []byte(`{"overall":"partial"}`), errors.New("exit status 1")
+		case f.probeOK[npub]:
+			return []byte(`{"overall":"ok"}`), nil
+		default:
+			return []byte(`{"overall":"failed"}`), nil
 		}
-		return nil, errors.New("probe: no path to peer")
 	}
 	return nil, fmt.Errorf("unexpected fipsctl command %q", strings.Join(args, " "))
 }
@@ -531,5 +546,66 @@ func TestFIPSWriteFailureDoesNotWiden(t *testing.T) {
 	}
 	if got := readACL(t, path); len(got) != 0 {
 		t.Fatalf("a failed write changed the ACL: %v", got)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// The probe verdict (adversarial review, 2026-12-07).
+
+// TestFIPSProbePartialIsReachableNotWithdrawn pins the bug the review found.
+//
+// `fipsctl probe` exits NON-ZERO for a genuinely REACHABLE peer whose
+// round-trip missed the tool's budget -- its own text says "overall partial ...
+// The endpoint IS reachable: the session handshake completed end to end ...
+// Only the round-trip measurement did not land inside the budget." The first
+// implementation mapped ANY non-zero exit to ErrFIPSProbeFailed, so a live
+// joiner was reported NOT joined and Reconcile then WITHDREW the entry it had
+// just added -- with no retry until a restart, because the Commit hook is gated
+// on a roster fingerprint. That is a false negative on the one path this file
+// exists to make true, and it pushed the operator toward the forbidden
+// remediation (hand-editing the mesh) the ruling exists to remove.
+func TestFIPSProbePartialIsReachableNotWithdrawn(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	f.probePartial[npub] = true // reachable, but the RTT missed the budget
+	m, path := testMesh(t, f)
+	member := ValidatorKey{Pubkey: strings.Repeat("33", 32), Name: "v3", Index: 1, FIPSNpub: npub}
+
+	status, err := m.Reconcile(fipsParams(member))
+	if err != nil {
+		t.Fatalf("reconcile: %v", err)
+	}
+	if len(status) != 1 || !status[0].Admitted || !status[0].Joined {
+		t.Fatalf("a REACHABLE peer with verdict `partial` must be admitted AND joined, got %+v", status)
+	}
+	if status[0].Error != "" {
+		t.Fatalf("verdict `partial` must not be reported as an error, got %q", status[0].Error)
+	}
+	if got := readACL(t, path); len(got) != 1 || got[0] != npub {
+		t.Fatalf("the entry was WITHDRAWN despite the peer being reachable: ACL = %v, want [%s]", got, npub)
+	}
+}
+
+// TestFIPSProbeFailedVerdictIsNotJoined is the other half: the tool's own
+// `failed` verdict must still be a named failure and must still withdraw, so
+// the fix above cannot be read as "never fail".
+func TestFIPSProbeFailedVerdictIsNotJoined(t *testing.T) {
+	f := newFakeFIPS()
+	npub := fipsTestNPub(t)
+	m, path := testMesh(t, f) // probeOK and probePartial both unset -> "failed"
+	member := ValidatorKey{Pubkey: strings.Repeat("44", 32), Name: "v4", Index: 1, FIPSNpub: npub}
+
+	// The failure surfaces as a RETURNED, NAMED error (that is the shape the
+	// existing rollback test pins), not as a status field -- so assert on the
+	// error, and separately that the ACL was left empty.
+	_, err := m.Reconcile(fipsParams(member))
+	if err == nil {
+		t.Fatal("verdict `failed` must be a NAMED failure, not a silent success")
+	}
+	if !errors.Is(err, ErrFIPSProbeFailed) {
+		t.Fatalf("want ErrFIPSProbeFailed, got %v", err)
+	}
+	if got := readACL(t, path); len(got) != 0 {
+		t.Fatalf("a failed probe must leave no entry, got %v", got)
 	}
 }

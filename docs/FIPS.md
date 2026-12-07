@@ -114,13 +114,31 @@ exception is the port-scoped pre-admission below) — `fips-allow-peer` run by h
 for a joining validator admits an identity the chain has not accepted, and stays
 the hole the ruling removes.
 
-The narrowest grant that works is group ownership plus mode `0660`:
+The narrow grant that works is **sticky-directory plus file ownership** — *not*
+group-write on a root-owned file:
 
 ```bash
-chgrp fipsmesh /etc/fips/peers.allow
-chmod 0660     /etc/fips/peers.allow
-usermod -aG fipsmesh arena        # the validator's service user
+chmod +t /etc/fips                            # sticky: only the OWNER may replace
+chown arena:fipsmesh /etc/fips/peers.allow    # the validator's service user
+usermod -aG fipsmesh arena
 ```
+
+**Why `0660` alone is not enough** (adversarial review, 2026-12-07). The writer
+is atomic — it creates its temp file in the **same directory** and renames — so
+it needs **write on the directory**, not write on the file. A group-writable
+`0660` file inside a `0755 root:root` directory fails with `EACCES` on
+`os.CreateTemp`: every admission dies. On the author's host the file was in fact
+`0644 root:root` and group `fipsmesh` did not exist, so the declared grant did
+not exist either. The **sticky bit** is what makes the narrow grant both
+sufficient and bounded: under `+t` the owner may replace *its own* file, while
+replacing `fips.yaml`, `fips.key` or `fips.d/` is not permitted — those stay
+root-owned.
+
+**Granting directory write instead would be a widening, not a convenience.** It
+would let a compromised validator replace `fips.yaml` (`allow_all: true`) and
+`fips.key` (**impersonation** — every ACL entry written for the old npub
+silently stops matching). The sticky form is what keeps the properties below
+true.
 
 `/etc/fips/fips.yaml` (which holds `allow_all`, `default_decision` and
 `enforcement_active`), `fips.key`, `fips.pub` and `fips.d/` stay root-only
@@ -133,10 +151,22 @@ admission is refused with `fips_admission_default_deny_violated` before any
 byte changes.
 
 At runtime the validator appends/removes exactly one validated npub per
-committed member, then runs `fipsctl probe <npub>`. Only a positive probe marks
-the member **joined**; a failure is `fips_admission_probe_failed` and the entry
-this run added is withdrawn again. `arena bootstrap` creates the empty ACL at
-mode `0660`; an existing one is never rewritten.
+committed member, then runs `fipsctl probe --json <npub>`. Only a positive probe
+marks the member **joined**; a failure is `fips_admission_probe_failed` and the
+entry this run added is withdrawn again.
+
+**Read the tool's VERDICT, not its exit code.** `fipsctl probe` exits
+**non-zero** for a genuinely reachable peer whose round-trip missed its budget —
+the tool's own text says *"overall partial … The endpoint IS reachable: the
+session handshake completed end to end … Only the round-trip measurement did not
+land inside the budget."* The `--json` form exits `0` and carries
+`"overall": "ok" | "partial" | "failed"`; **`ok` and `partial` both mean the
+handshake completed**, and only `failed` means the peer is unreachable. Mapping
+any non-zero exit to a failure reported a live joiner as *not joined* and then
+withdrew the entry — with no retry until a restart — pushing the operator toward
+the hand-written mesh edit this whole mechanism exists to remove.
+
+`arena bootstrap` creates the empty ACL; an existing one is never rewritten.
 
 **Honest residual:** group-write means a *compromised* validator can append a
 well-formed npub to this one file. The committed-state guarantee is a property

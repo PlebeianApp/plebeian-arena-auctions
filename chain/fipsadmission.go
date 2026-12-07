@@ -24,22 +24,41 @@ package main
 // enforcement_active=true BEFORE every write. A mode it cannot verify is a
 // refusal (ErrFIPSDefaultDenyViolated), not a warning.
 //
-// THE PRIVILEGE MODEL (RULING §8). The narrowest practical grant is group
-// ownership + 0660 on peers.allow: the validator's service user is in group
-// `fipsmesh`, the file is root:fipsmesh 0660, and nothing else is writable.
-// The validator is NOT root, is not in group `fips`, and holds no sudo rule.
-// It therefore cannot write fips.yaml, fips.key or fips.d/ (root-only 0600/0700),
-// cannot flip allow_all/default_decision/enforcement_active, and cannot control
-// fips-firewall/nft. See docs/FIPS.md §"Validator-driven admission" for the
-// exact commands. HONEST RESIDUAL: group-write lets a COMPROMISED validator
-// append any well-formed npub to this one file. The committed-state property
-// below is a property of the CODE PATH (a buggy or spoofed message cannot widen
-// the ACL), not a sandbox against arbitrary code execution in the validator;
-// §8's "cannot admit an npub no committed fact names" is met by construction
-// for every path that goes through this file, and the report states the
-// residual plainly rather than claiming a sandbox that does not exist.
+// THE PRIVILEGE MODEL (RULING §8). The narrow form that actually works is
+// STICKY-DIRECTORY + FILE OWNERSHIP, not a group-write on a root-owned file:
+//
+//	chmod +t /etc/fips                      # sticky: only the owner may replace
+//	chown <validator>:fipsmesh /etc/fips/peers.allow
+//
+// WHY 0660 ALONE IS NOT ENOUGH (adversarial review, 2026-12-07). The writer
+// below is atomic -- it creates its temp file in the SAME DIRECTORY and
+// renames -- so it needs WRITE ON THE DIRECTORY, not write on the file. A
+// group-writable 0660 file in a 0755 root:root directory fails with EACCES on
+// `os.CreateTemp`, i.e. every admission dies. (On this host the file is in fact
+// 0644 root:root and group `fipsmesh` does not exist, so the declared grant
+// did not exist either.) The sticky bit is what makes the narrow grant
+// sufficient AND bounded: rename-over-a-file-you-own is permitted under +t,
+// while replacing fips.yaml / fips.key / fips.d/ is not -- those stay
+// root-owned, so `allow_all` and the node identity stay out of reach.
+//
+// GRANTING DIRECTORY WRITE INSTEAD WOULD BE A WIDENING, NOT A CONVENIENCE:
+// it would let a compromised validator replace fips.yaml (allow_all: true) and
+// fips.key (impersonation -- every ACL entry written for the old npub silently
+// stops matching). The sticky form is what keeps §8's "cannot flip
+// allow_all/default_decision/enforcement_active, cannot write fips.yaml/
+// fips.key/fips.d/, cannot control fips-firewall/nft" true. See docs/FIPS.md
+// §"Validator-driven admission" for the exact commands.
+//
+// HONEST RESIDUAL: any ACL-write grant lets a COMPROMISED validator append a
+// well-formed npub to this one file, or remove another validator's line
+// (partition). The committed-state property below is a property of the CODE
+// PATH (a buggy or spoofed message cannot widen the ACL), not a sandbox against
+// arbitrary code execution in the validator. §8's "cannot admit an npub no
+// committed fact names" holds by construction for every path through this file;
+// the report states the residual plainly rather than claiming a sandbox.
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -181,10 +200,47 @@ func (m *FIPSMesh) requireDefaultDeny(stage string) error {
 	return nil
 }
 
+// probeReport is the part of `fipsctl probe --json` this file reads. The JSON
+// form exits 0 for every verdict and carries the tool's own conclusion.
+type probeReport struct {
+	Overall string `json:"overall"`
+}
+
+// probe reports whether the peer is reachable over the mesh.
+//
+// WHY NOT THE EXIT CODE. `fipsctl probe` exits NON-ZERO for a genuinely
+// REACHABLE peer whose round-trip measurement missed the tool's budget: the
+// text says "overall partial ... The endpoint IS reachable: the session
+// handshake completed end to end ... Only the round-trip measurement did not
+// land inside the budget." Mapping any non-zero exit to a failure therefore
+// reported a reachable joiner as NOT joined, and Reconcile then WITHDREW the
+// entry it had just added -- with no retry until a restart, because the Commit
+// hook is gated on a roster fingerprint. That is a false negative on the one
+// path this file exists to make true, and an operator told "probe failed" is
+// pushed toward the forbidden remediation (hand-editing the mesh) that §7 of
+// the ruling exists to remove. So read the tool's OWN verdict.
+//
+// `ok` and `partial` both mean the handshake completed (they differ only in
+// the RTT budget); only `failed` means the peer is not reachable.
 func (m *FIPSMesh) probe(npub string) error {
-	out, err := m.run(m.FIPSCtl, "probe", npub)
-	if err != nil {
-		return fmt.Errorf("%w: %s: %v: %s", ErrFIPSProbeFailed, npub, err, strings.TrimSpace(string(out)))
+	out, exitErr := m.run(m.FIPSCtl, "probe", "--json", npub)
+	// Parse the body regardless of the exit code: an older or broken fipsctl
+	// may not set the JSON exit status, but the verdict is still in the body.
+	var rep probeReport
+	if jsonErr := json.Unmarshal(bytes.TrimSpace(out), &rep); jsonErr == nil && rep.Overall != "" {
+		switch strings.ToLower(strings.TrimSpace(rep.Overall)) {
+		case "ok", "partial":
+			return nil
+		case "failed":
+			return fmt.Errorf("%w: %s: probe verdict %q", ErrFIPSProbeFailed, npub, rep.Overall)
+		default:
+			// An unknown verdict is NOT a success: a tool that starts reporting
+			// a state this code does not know must not be read as reachable.
+			return fmt.Errorf("%w: %s: unrecognised probe verdict %q", ErrFIPSProbeFailed, npub, rep.Overall)
+		}
+	}
+	if exitErr != nil {
+		return fmt.Errorf("%w: %s: %v: %s", ErrFIPSProbeFailed, npub, exitErr, strings.TrimSpace(string(out)))
 	}
 	return nil
 }

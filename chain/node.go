@@ -793,7 +793,16 @@ func cmdNode(args []string) {
 	// must also carry a signed envelope naming the sender's own roster identity
 	// (meshenvelope.go, issue A1).  A firewall proves which HOST called; the
 	// envelope proves which VALIDATOR called, and that is what the round needs.
-	srv := &http.Server{Addr: meshAddr, Handler: mux,
+	//
+	// The READ routes carry the same peer gate as /joins and /pairs since
+	// 2026-12-07 (readRoutesGated).  They were previously ungated on the
+	// reasoning that the ACL is the boundary -- but the ACL rule matches a
+	// SOURCE ADDRESS, and on the flat mesh segment a direct peer forwards
+	// transit traffic from non-peer nodes, so an admitted peer can present a
+	// roster member's address and inherit its ports.  The transport gate is
+	// therefore applied to the reads as well, by the repo's one mechanism
+	// (meshPeerSet), rather than left implicit in the firewall.
+	srv := &http.Server{Addr: meshAddr, Handler: readRoutesGated(mux, meshPeerList.addresses()),
 		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 15 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second}
 	go func() { log.Println(srv.ListenAndServe()) }()
 
@@ -1217,6 +1226,53 @@ func runCloser(app *App, rpc string, stop <-chan struct{}) {
 			sent = map[string]int64{}
 		}
 	}
+}
+
+// readRoutesGated applies the SAME mesh-peer gate as /joins and /pairs to the
+// READ routes on the mesh listener.
+//
+// WHY THE READS NEED A GATE. /state, /bid, /height, /due and /status were plain
+// handlers, safe only because the listener is bound to -mesh-host and the FIPS
+// ACL admits peers. Two measurements make that insufficient: the ACL rule
+// matches a SOURCE ADDRESS on a flat L3 segment where a direct peer forwards
+// transit traffic from non-peer nodes (so an admitted peer can present a roster
+// member's address and inherit that member's ports), and the deployment's own
+// firewall opens this port to the roster BY DESIGN -- docs/FIPS.md says the
+// intended drop-in "opens the listener's port to the other three validators,
+// which admits the read routes on that port to those peers as well". /state
+// carries the whole committed snapshot and /bid carries a bid's escrow proofs,
+// so both are worth more than "the port is closed" assumes.
+//
+// ONE MECHANISM, NOT TWO. This is deliberately the gate /joins and /pairs
+// already use (meshPeerSet): loopback -- the operator, and a single-host run --
+// plus the hosts named in -mesh-peers. A transport gate cannot survive address
+// spoofing, and the stronger check for the reads is a signed envelope
+// (meshenvelope.go); that remains the follow-up. Until then this closes the
+// hole for every caller that is not loopback and not a named mesh peer, using
+// the repo's existing mechanism rather than inventing a third.
+func readRoutesGated(next http.Handler, peers []string) http.Handler {
+	allowed := meshPeerSet(peers)
+	gated := map[string]bool{
+		"/state":  true,
+		"/bid":    true,
+		"/height": true,
+		"/due":    true,
+		"/status": true,
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !gated[r.URL.Path] {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if !allowed[peerHostKey(remoteHost(r))] {
+			log.Printf("refuse %s from %s: not a mesh peer", r.URL.Path, r.RemoteAddr)
+			writeJSON(w, http.StatusForbidden, map[string]string{
+				"error": "not_a_mesh_peer: the read routes are served to loopback and the mesh peers only",
+			})
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 // joinsHandler serves the pending-join view, and ONLY to the mesh peers.
