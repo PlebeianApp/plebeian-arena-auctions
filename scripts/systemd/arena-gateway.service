@@ -1,0 +1,44 @@
+[Unit]
+Description=Plebeian Arena validator supervisor (gateway)
+Documentation=file:/opt/arena/README.md
+After=network-online.target fips.service
+Wants=network-online.target fips.service
+
+[Service]
+Type=simple
+User=arena
+Group=arena
+# The gateway starts `arena node` processes on THIS host; they inherit this unit's
+# user, group and sandbox, so they need the same fipsmesh membership the node
+# unit has.
+SupplementaryGroups=fipsmesh
+WorkingDirectory=/opt/arena
+Environment=ARENA_FROST=/opt/arena/bin/arena-frost
+Environment=TMPDIR=/tmp
+# ARENA_GATEWAY_ARGS carries -mesh-host, -mesh-peers, -relay and (dev only) -addr,
+# -static, -dev; see arena-gateway.env.example. Do NOT put -dev in a deployed
+# unit: dev mode serves the public /api/* routes and requires a loopback mesh.
+EnvironmentFile=-/etc/arena/arena-gateway.env
+ExecStart=/bin/sh -c 'exec /opt/arena/bin/arena gateway -root /opt/arena/chain $ARENA_GATEWAY_ARGS'
+Restart=always
+RestartSec=5
+
+# ⚠️ WHAT THE GATEWAY DOES *NOT* FORWARD. It starts each validator with
+# -root, -i, -relay, -commit-max-interval, -mesh-host and -mesh-peers only
+# (chain/main.go:151-174, nodeArgs). It does NOT forward -p2p-listen,
+# -rpc-listen or -rpc-peers, so a gateway-supervised node binds CometBFT's p2p
+# and RPC to 127.0.0.1 and its relay-ingest fan-out stays loopback. On a
+# deployment where the validators are on SEPARATE machines, run each node under
+# arena-node@.service instead of this unit, or the nodes cannot be reached for
+# consensus. The gateway's supervisor role is the single-host shape.
+#
+# NoNewPrivileges MUST NOT be enabled here either: the node processes this unit
+# starts run `sudo -n /usr/local/sbin/fips-allow-peer …` (chain/fipspreadmit.go).
+NoNewPrivileges=false
+ProtectSystem=strict
+ReadWritePaths=/opt/arena/chain /etc/fips
+ProtectHome=read-only
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

@@ -291,12 +291,28 @@ The VALIDATOR process therefore holds a narrow, explicit grant — never root, n
 sudo:
 
 ```bash
-# the one writable resource: the ACL itself, group-owned, no execute, no config
-chgrp fipsmesh /etc/fips/peers.allow
-chmod 0660      /etc/fips/peers.allow
+# the one writable resource: the ACL itself. The grant is a STICKY DIRECTORY plus
+# FILE OWNERSHIP, not a group-writable file: the writer is atomic (temp file in the
+# same directory, then rename), so it needs write on the DIRECTORY. A 0660 file in a
+# 0755 root:root directory fails with EACCES on os.CreateTemp and every admission
+# dies (docs/FIPS.md, "Validator-driven admission"; chain/fipsadmission.go:24-38).
+chown root:fipsmesh /etc/fips            # group-writable directory ...
+chmod 1770 /etc/fips                     # ... with +t: only the owner may replace
+chown <validator>:fipsmesh /etc/fips/peers.allow
+chmod 0640 /etc/fips/peers.allow
+usermod -aG fipsmesh <validator>
 # fips.yaml (allow_all / default_decision / enforcement_active), fips.key,
 # fips.pub and fips.d/ stay root-only 0600/0700, and fips-firewall is untouched.
+# `scripts/fips-acl-privilege-setup.sh --apply` does all of this in one step.
 ```
+
+The single-purpose root helper the ceremony pre-admission, the promotion and the
+revocation go through **ships in this repo** — `scripts/fips-allow-peer`, with
+`scripts/sudoers.d/arena-fips` pinning its three argument shapes — and the operator
+installs it; nothing installs it for you. Read `scripts/fips-allow-peer` before
+installing it: it is a program the validator runs as root, and a sudoers rule is
+command-granular, not value-granular. **Never run it by hand to pre-open the ACL for
+a joining validator** — that is the hole the ruling removes.
 
 What it **cannot** do with that grant: flip `allow_all`, change `default_decision`, change
 `enforcement_active`, write `fips.yaml` / `fips.key` / `fips.d/`, or control the firewall.

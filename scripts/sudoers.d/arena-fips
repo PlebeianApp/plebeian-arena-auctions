@@ -1,0 +1,38 @@
+# /etc/sudoers.d/arena-fips — the validator's ONE privileged operation.
+#
+# Install with:
+#   sudo install -m 0440 scripts/sudoers.d/arena-fips /etc/sudoers.d/arena-fips
+#   sudo visudo -cf /etc/sudoers.d/arena-fips
+#
+# `arena` is the validator's SERVICE USER. If your service user is different,
+# change it here AND in scripts/systemd/arena-node@.service
+# (User=/SupplementaryGroups=). scripts/fips-acl-privilege-setup.sh rewrites
+# this field for you.
+#
+# THE THREE ARGV FORMS the code runs (chain/fipspreadmit.go:185-204,
+# helperCommand; asserted by fipspreadmit_test.go:541-551):
+#
+#   sudo -n /usr/local/sbin/fips-allow-peer <npub> <port>          pre-admission
+#   sudo -n /usr/local/sbin/fips-allow-peer <npub> <p1> <p2>       promotion
+#   sudo -n /usr/local/sbin/fips-allow-peer --revoke <npub>        revocation
+#
+# WHY REGULAR EXPRESSIONS AND NOT `*`. sudoers matches the whole argument list
+# as ONE concatenated string, so a trailing `*` matches across word boundaries —
+# `fips-allow-peer *` would also authorise `fips-allow-peer npub1… 7201 7202 1`
+# and every other argument list. Anchored POSIX EREs (sudoers(5),
+# "Regular expressions") pin the argument COUNT, SHAPE and RANGE instead, so the
+# grant is the three forms above and nothing else. What sudoers still cannot pin
+# is WHICH npub — any peer's key is a legitimate argument — which is why the
+# helper re-derives the address with `fipsctl address` and refuses a key it
+# cannot derive.
+#
+# The npub is bech32: `npub1` followed by 58 data characters (63 total); the
+# length bounds are deliberately loose. The port expression is the exact
+# 1..65535 range, so `0`, `99999` and `65536` are refused by sudoers before the
+# helper is even reached.
+#
+# PORT = ([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])
+
+arena ALL=(root) NOPASSWD: /usr/local/sbin/fips-allow-peer ^npub1[0-9a-z]{20,80} ([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$, \
+                            /usr/local/sbin/fips-allow-peer ^npub1[0-9a-z]{20,80} ([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5]) ([1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$, \
+                            /usr/local/sbin/fips-allow-peer ^--revoke npub1[0-9a-z]{20,80}$

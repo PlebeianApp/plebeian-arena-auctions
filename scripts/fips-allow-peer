@@ -1,0 +1,191 @@
+#!/usr/bin/env bash
+#
+# fips-allow-peer — the ONE privileged operation the validator's FIPS admission
+# path performs (chain/fipspreadmit.go; RULING-2026-12-06 §8 and §10).
+#
+# WHY THIS FILE IS IN THE REPO. The admission code shells out to
+# /usr/local/sbin/fips-allow-peer (chain/fipspreadmit.go:104) under a NOPASSWD
+# sudo rule, and when the helper is absent the CLI prints
+# `pre-admission : NOT created (...)` and carries on (chain/cmd_pair.go:447-450).
+# Until this file shipped, the helper existed only on the author's host, so
+# `-preadmit` could not work on a fresh machine. It is installed BY THE OPERATOR
+# (PRIMARY-VALIDATOR-SETUP-GUIDE.md §3.3): a program the validator runs as root
+# is a trust decision, not a convenience.
+#
+# THE EXACT ARGV CONTRACT (chain/fipspreadmit.go:185-204, helperCommand):
+#
+#   fips-allow-peer <npub> <port>          pre-admission: ONE port — the peer's
+#                                          window on THIS host's ceremony listener
+#   fips-allow-peer <npub> <port> <port>   promotion: the FULL port set the
+#                                          member's committed index implies
+#   fips-allow-peer --revoke <npub>        revocation (expiry, failure, withdrawal)
+#
+# There is no fourth form: an add always takes at least one port, `--revoke`
+# never takes any, and the sudoers fragment (scripts/sudoers.d/arena-fips) pins
+# exactly these three shapes.
+#
+# WHAT IT WRITES, AND NOTHING ELSE:
+#   * the npub, APPENDED (never rewritten) to /etc/fips/peers.allow
+#   * exactly ONE drop-in per peer, /etc/fips/fips.d/peer-<hex>.nft, holding one
+#     `ip6 saddr <derived>/128 tcp dport <p> accept` line per port given
+#   * `--revoke` removes both, and touches no other peer's entry
+#
+# WHAT IT CANNOT TOUCH: fips.yaml (allow_all / default_decision /
+# enforcement_active), fips.key, fips.pub, fips.nft, and any drop-in other than
+# the one peer named on the command line.
+#
+# VALUES ARE VALIDATED HERE, NOT BY THE CALLER. The npub must be a bech32 npub
+# that `fipsctl address` can derive a mesh address from — so a bad key reaches
+# neither file — and every port must be an integer in 1..65535. Nothing is ever
+# passed through a shell.
+#
+# THE ENVIRONMENT OVERRIDES below exist so the paths can be tested and so a host
+# that keeps FIPS somewhere else can be pointed at it. `sudo` resets the
+# environment by default (env_reset), so the unprivileged caller cannot set them
+# through the sudo rule this helper is installed under.
+
+set -euo pipefail
+
+ACL="${FIPS_ACL:-/etc/fips/peers.allow}"
+DROPIN_DIR="${FIPS_DROPIN_DIR:-/etc/fips/fips.d}"
+BASELINE="${FIPS_NFT:-/etc/fips/fips.nft}"
+FIPSCTL="${FIPSCTL:-fipsctl}"
+
+die() {
+  printf 'fips-allow-peer: %s\n' "$1" >&2
+  exit 1
+}
+
+warn() {
+  printf 'fips-allow-peer: warning: %s\n' "$1" >&2
+}
+
+usage() {
+  cat >&2 <<'EOF'
+usage: fips-allow-peer <npub> <port> [<port>]   admit the peer and open those ports
+       fips-allow-peer --revoke <npub>          withdraw the peer and its drop-in
+
+The npub is the PEER's FIPS identity. The ports are THIS host's own listeners —
+the ceremony port for a pre-admission, the member's full port set for a
+promotion. Must run as root (the sudoers rule runs it as root).
+EOF
+}
+
+# short_id renders the first 12 hex characters of a derived mesh address, the
+# drop-in name docs/FIPS.md and docs/RUNBOOK-join-admission.md call
+# `peer-<hex>.nft`.
+short_id() {
+  local s
+  s="${1//:/}"
+  printf '%s' "${s:0:12}"
+}
+
+main() {
+  [ "$(id -u)" -eq 0 ] || die "must run as root (the sudoers rule runs it as root)"
+
+  [ "$#" -ge 1 ] || { usage; exit 2; }
+
+  local revoke=0
+  local -a rest=()
+  local a
+  for a in "$@"; do
+    case "$a" in
+      --revoke) revoke=1 ;;
+      --help | -h) usage; exit 0 ;;
+      -*) die "unknown option $a (the only option is --revoke)" ;;
+      *) rest+=("$a") ;;
+    esac
+  done
+
+  [ "${#rest[@]}" -ge 1 ] || { usage; exit 2; }
+  local npub="${rest[0]}"
+  local -a ports=()
+  if [ "${#rest[@]}" -gt 1 ]; then
+    ports=("${rest[@]:1}")
+  fi
+
+  case "$npub" in
+    npub1*) : ;;
+    *) die "not an npub: $npub" ;;
+  esac
+  if [ "$revoke" -eq 1 ]; then
+    [ "${#ports[@]}" -eq 0 ] || die "--revoke takes no ports"
+  else
+    [ "${#ports[@]}" -ge 1 ] || die "no ports given — nothing would be opened"
+    [ "${#ports[@]}" -le 2 ] || die "${#ports[@]} ports given: the contract is one port (pre-admission) or two (promotion)"
+    local p
+    for p in "${ports[@]}"; do
+      case "$p" in
+        '' | *[!0-9]*) die "not a port: $p" ;;
+      esac
+      if [ "$p" -lt 1 ] || [ "$p" -gt 65535 ]; then
+        die "port $p is outside 1..65535"
+      fi
+    done
+  fi
+
+  # THE KEY IS DERIVED, NEVER TYPED. A key fipsctl cannot derive an address from
+  # is refused here, before either file is touched.
+  local derived
+  derived="$("$FIPSCTL" address "$npub" 2>/dev/null)" || die "fipsctl could not derive a mesh address from $npub — is the key an npub, and is the daemon reachable?"
+  case "$derived" in
+    '' ) die "fipsctl returned no address for $npub" ;;
+    *[!0-9a-f:]*) die "fipsctl returned something that is not a mesh address: $derived" ;;
+  esac
+
+  local dropin
+  dropin="$DROPIN_DIR/peer-$(short_id "$derived").nft"
+
+  if [ "$revoke" -eq 1 ]; then
+    if [ -e "$ACL" ]; then
+      [ -r "$ACL" ] || die "cannot read $ACL"
+      local tmp
+      tmp="$(mktemp "$(dirname "$ACL")/.peers.allow.XXXXXX")"
+      grep -vxF -- "$npub" "$ACL" >"$tmp" || true
+      chown --reference="$ACL" "$tmp" 2>/dev/null || true
+      chmod --reference="$ACL" "$tmp" 2>/dev/null || chmod 0640 "$tmp"
+      mv -f "$tmp" "$ACL"
+    fi
+    rm -f "$dropin"
+    printf 'fips-allow-peer: revoked %s (ACL line and %s)\n' "$npub" "$dropin"
+    return 0
+  fi
+
+  [ -d "$DROPIN_DIR" ] || die "$DROPIN_DIR does not exist — is FIPS installed on this host?"
+  [ -d "$(dirname "$ACL")" ] || die "$(dirname "$ACL") does not exist — is FIPS installed on this host?"
+
+  # APPEND, never rewrite: an entry for another peer must survive untouched.
+  if ! grep -qxF -- "$npub" "$ACL" 2>/dev/null; then
+    printf '%s\n' "$npub" >>"$ACL"
+  fi
+
+  # ONE drop-in per peer, rewritten in full so a promotion replaces the
+  # ceremony-only port set rather than stacking on it.
+  local tmp
+  tmp="$(mktemp "$DROPIN_DIR/.peer-XXXXXX")"
+  {
+    printf '# %s — opened by fips-allow-peer\n' "$dropin"
+    printf '#   %s\n' "$npub"
+    for p in "${ports[@]}"; do
+      printf 'ip6 saddr %s/128 tcp dport %s accept\n' "$derived" "$p"
+    done
+    printf '# everything else arriving on fips0 is dropped by the fips.nft baseline.\n'
+  } >"$tmp"
+  chmod 0644 "$tmp"
+  mv -f "$tmp" "$dropin"
+
+  # A drop-in the baseline never includes is a silent no-op: the port stays
+  # closed and the ceremony fails with no hint why. It is a warning, not a
+  # refusal, because the include can be checked only where the baseline is
+  # readable.
+  if [ -r "$BASELINE" ]; then
+    grep -qE 'include[[:space:]]+"'"$DROPIN_DIR"'/\*\.nft"' "$BASELINE" ||
+      warn "$BASELINE has no 'include \"$DROPIN_DIR/*.nft\"' line: $dropin will not load and port(s) ${ports[*]} stay closed"
+  else
+    warn "cannot read $BASELINE: could not confirm it includes $DROPIN_DIR/*.nft (a drop-in it does not include never loads)"
+  fi
+
+  printf 'fips-allow-peer: admitted %s -> %s (%s)\n' "$npub" "$dropin" "${ports[*]}"
+}
+
+main "$@"
