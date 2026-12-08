@@ -429,6 +429,7 @@ func cmdNode(args []string) {
 	var relays relayURLs
 	fs.Var(&relays, "relay", "relay websocket URL: ingests auction events from it and publishes verdicts and state commitments to it (repeatable)")
 	commitMax := fs.Duration("commit-max-interval", StateCommitMaxInterval, "maximum wall-clock gap between state commitments")
+	mintOrigin := fs.String("mint-origin", "", "the DIAL-ABLE http(s) origin a browser client should use for this chain's mint, when it differs from the genesis-bound mint URL; empty advertises none")
 	meshHost := fs.String("mesh-host", "127.0.0.1", "address the mesh HTTP listener (the internal /state, /bid, /height, /due, /status and /frost endpoints) binds to; on a deployed node this is the node's FIPS address, on a single host it stays loopback")
 	meshPeers := fs.String("mesh-peers", defaultMeshPeers(), "comma-separated mesh listeners of the validator SET: <roster pubkey>@<host:port> (addressed BY IDENTITY) or a bare <host:port> (POSITIONAL: slot i is participant i+1). Any NUMBER of entries: a cohort larger than four is addressable. Default 127.0.0.1:<httpPort(j)> for a single-host run; a member with no address is refused by name")
 	// The CometBFT listeners were hard-coded to loopback with no flag at all
@@ -670,7 +671,7 @@ func cmdNode(args []string) {
 			log.Printf("%s: verdict publish off: %v", validatorLabel(i), err)
 		} else {
 			verdictPubkey = NostrPubkeyHex(vk)
-			verdictPub = startVerdictPublish(app, n, vk, i, relays, *commitMax)
+			verdictPub = startVerdictPublish(app, n, vk, i, relays, *commitMax, *mintOrigin)
 			if verdictPub != nil {
 				coordinator, err = loadCoordinator(*root, func() Params { return committedParams(app) })
 				if err != nil {
@@ -1769,7 +1770,7 @@ func publishCommitteeSignature(st *State, move dueMove, height int64, appHash []
 // It returns the publisher (nil when publishing is off) so the validator's
 // /status can serve its transport health: a relay that went away must be
 // visible from outside, not inferred from events that stopped appearing.
-func startVerdictPublish(app *App, n *node.Node, vk *btcec.PrivateKey, i int, relays []string, commitMax time.Duration) *Publisher {
+func startVerdictPublish(app *App, n *node.Node, vk *btcec.PrivateKey, i int, relays []string, commitMax time.Duration, mintOrigin string) *Publisher {
 	ctx, cancel := context.WithCancel(context.Background())
 	writer, closeRelays, err := DialRelays(ctx, relays)
 	if err != nil {
@@ -1778,7 +1779,7 @@ func startVerdictPublish(app *App, n *node.Node, vk *btcec.PrivateKey, i int, re
 		return nil
 	}
 	pub, err := NewPublisher(PublisherConfig{
-		Key: vk, Relay: writer, App: app, MaxInterval: commitMax,
+		Key: vk, Relay: writer, App: app, MaxInterval: commitMax, MintOrigin: mintOrigin,
 		BlockHash: func(height int64) (string, bool) {
 			meta := n.BlockStore().LoadBlockMeta(height)
 			if meta == nil {

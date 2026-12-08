@@ -81,7 +81,7 @@ func TestCreateRulesPublishedInParams(t *testing.T) {
 	}
 
 	p := paramsForRulesTest()
-	ev, err := BuildParamsEvent(newBidder(t).sk, p, 77, strings.Repeat("cd", 32), tNow)
+	ev, err := BuildParamsEvent(newBidder(t).sk, p, 77, strings.Repeat("cd", 32), "", tNow)
 	if err != nil {
 		t.Fatalf("BuildParamsEvent: %v", err)
 	}
@@ -120,7 +120,7 @@ func TestCreateRulesPublishedInParams(t *testing.T) {
 // PUBLISHES is the limit the enforcement accepted — the two sides can never
 // drift apart without this failing.
 func TestCreateRulesEnforcedAtBoundary(t *testing.T) {
-	published, err := BuildParamsEvent(newBidder(t).sk, paramsForRulesTest(), 1, strings.Repeat("ab", 32), tNow)
+	published, err := BuildParamsEvent(newBidder(t).sk, paramsForRulesTest(), 1, strings.Repeat("ab", 32), "", tNow)
 	if err != nil {
 		t.Fatalf("BuildParamsEvent: %v", err)
 	}
@@ -367,7 +367,7 @@ func TestParamsVersionUnchangedByCreateRules(t *testing.T) {
 	if got := paramsVersion(p); got != paramsVersionDigest {
 		t.Fatalf("paramsVersion = %q, want the pinned %q: the committed terms (or the digest encoding) moved, and every published params_version with them", got, paramsVersionDigest)
 	}
-	ev, err := BuildParamsEvent(newBidder(t).sk, p, 9, strings.Repeat("ef", 32), tNow)
+	ev, err := BuildParamsEvent(newBidder(t).sk, p, 9, strings.Repeat("ef", 32), "", tNow)
 	if err != nil {
 		t.Fatalf("BuildParamsEvent: %v", err)
 	}

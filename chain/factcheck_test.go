@@ -110,7 +110,7 @@ func factCases(height int64, blockHash string) []factCase {
 		{
 			name: "params",
 			build: func(t *testing.T, sk *btcec.PrivateKey, h int64, bh string) *Event {
-				ev, err := BuildParamsEvent(sk, Params{MintURL: testMintAddr}, h, bh, tNow)
+				ev, err := BuildParamsEvent(sk, Params{MintURL: testMintAddr}, h, bh, "", tNow)
 				if err != nil {
 					t.Fatalf("BuildParamsEvent: %v", err)
 				}

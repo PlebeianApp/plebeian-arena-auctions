@@ -312,7 +312,7 @@ func TestParamsEventCarriesEveryTermAndTheAnchor(t *testing.T) {
 	roster := p.Roster()
 	hash := strings.Repeat("cd", 32)
 
-	ev, err := BuildParamsEvent(sk, p, 77, hash, tNow)
+	ev, err := BuildParamsEvent(sk, p, 77, hash, "", tNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -365,10 +365,10 @@ func TestParamsEventCarriesEveryTermAndTheAnchor(t *testing.T) {
 	}
 
 	// the anchor is mandatory, exactly as on the commitment
-	if _, err := BuildParamsEvent(sk, p, 0, hash, tNow); err != ErrParamsUnanchored {
+	if _, err := BuildParamsEvent(sk, p, 0, hash, "", tNow); err != ErrParamsUnanchored {
 		t.Fatalf("zero height must refuse as %v, got %v", ErrParamsUnanchored, err)
 	}
-	if _, err := BuildParamsEvent(sk, p, 77, "", tNow); err != ErrParamsUnanchored {
+	if _, err := BuildParamsEvent(sk, p, 77, "", "", tNow); err != ErrParamsUnanchored {
 		t.Fatalf("empty app hash must refuse as %v, got %v", ErrParamsUnanchored, err)
 	}
 	// a tag that disagrees with the content is refused BY NAME
@@ -377,7 +377,7 @@ func TestParamsEventCarriesEveryTermAndTheAnchor(t *testing.T) {
 		t.Fatalf("tag/content disagreement: want %v, got %v", ErrParamsUnanchored, err)
 	}
 	// an off-roster signer is refused
-	off, err := BuildParamsEvent(testVerifierKey(t), p, 77, hash, tNow)
+	off, err := BuildParamsEvent(testVerifierKey(t), p, 77, hash, "", tNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -404,7 +404,7 @@ func TestParamsWireNamesNoExtensionCap(t *testing.T) {
 		MinDurationSec: 20, MaxDurationSec: 100000, MaxProofs: 64, Threshold: 3,
 		Validators: []ValidatorKey{{Pubkey: NostrPubkeyHex(sk), Name: "v1", Index: 1}},
 	}
-	ev, err := BuildParamsEvent(sk, p, 77, strings.Repeat("cd", 32), tNow)
+	ev, err := BuildParamsEvent(sk, p, 77, strings.Repeat("cd", 32), "", tNow)
 	if err != nil {
 		t.Fatal(err)
 	}

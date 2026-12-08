@@ -104,6 +104,12 @@ type PublisherConfig struct {
 	MaxInterval time.Duration
 	// Now is the event timestamp source.  Nil means time.Now.
 	Now func() int64
+	// MintOrigin is the DIAL-ABLE http(s) origin a browser client should use
+	// for this chain's mint, when it differs from the genesis-bound committed
+	// MintURL.  It is advertised on kind 1448 as a content-only field
+	// (ParamsContent.MintOrigin) and is deliberately NOT part of Params, so it
+	// never moves params_version or the app hash.  Empty advertises none.
+	MintOrigin string
 	// Logger receives progress; nil means log.Default.
 	Logger *log.Logger
 }
@@ -117,6 +123,7 @@ type Publisher struct {
 	every       int64
 	maxInterval time.Duration
 	now         func() int64
+	mintOrigin  string
 	log         *log.Logger
 
 	mu               sync.Mutex
@@ -164,7 +171,7 @@ func NewPublisher(cfg PublisherConfig) (*Publisher, error) {
 	}
 	return &Publisher{
 		key: cfg.Key, relay: cfg.Relay, app: cfg.App, blockHash: cfg.BlockHash,
-		every: every, maxInterval: maxInterval, now: now, log: logger,
+		every: every, maxInterval: maxInterval, now: now, mintOrigin: strings.TrimSpace(cfg.MintOrigin), log: logger,
 		published: map[string]bool{},
 		lots:      map[string]bool{},
 		admits:    map[string]bool{},
@@ -235,7 +242,10 @@ func (p *Publisher) Step(ctx context.Context) {
 	//    demand, so a chain can sit at one height for a long time, and a bare
 	//    `height % every == 0` would re-publish the same event on every pass
 	//    while it does (measured live: 61 events per validator at one height).
-	digest := paramsVersion(state.Params)
+	//    The advertised mint origin is appended to the digest because it is not
+	//    part of Params: without it a changed -mint-origin would never
+	//    re-publish the params event that carries it.
+	digest := paramsVersion(state.Params) + "\x00" + p.mintOrigin
 	p.mu.Lock()
 	needParams := p.lastParams == "" || digest != p.lastParams ||
 		(height%p.every == 0 && height != p.lastParamsHeight)
@@ -274,7 +284,7 @@ func (p *Publisher) Step(ctx context.Context) {
 	//    published in this pass, so a client can tell they belong together.
 	//    A failed publish leaves lastParams unchanged, so it retries.
 	if needParams {
-		ev, err := BuildParamsEvent(p.key, state.Params, height, appHashHex, now)
+		ev, err := BuildParamsEvent(p.key, state.Params, height, appHashHex, p.mintOrigin, now)
 		if err != nil {
 			p.record(PublishRecord{Op: "refused", CommittedHeight: height, Reason: err.Error()})
 			return

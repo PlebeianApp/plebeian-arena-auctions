@@ -275,11 +275,17 @@ type ParamsContent struct {
 	// omitempty on the wire: a client must be able to distinguish "no
 	// predecessor" ("") from "a publisher that predates this field" (key
 	// absent), and spec Item 7 treats those two cases differently.
-	PrevParamsVersion string            `json:"prev_params_version"`
-	GroupKey          string            `json:"group_key"`
-	MintURL           string            `json:"mint_url"`
-	KeysetID          string            `json:"keyset_id"`
-	Keys              map[string]string `json:"keys"`
+	PrevParamsVersion string `json:"prev_params_version"`
+	GroupKey          string `json:"group_key"`
+	MintURL           string `json:"mint_url"`
+	// MintOrigin is the DIAL-ABLE origin a browser client should use for this
+	// chain's mint, when it differs from the committed MintURL (a genesis-bound
+	// loopback URL a public-origin page may not reach). It is content-ONLY and
+	// deliberately NOT a Params field: it must not move params_version or the
+	// app hash. Empty means "dial MintURL".
+	MintOrigin string            `json:"mint_origin,omitempty"`
+	KeysetID   string            `json:"keyset_id"`
+	Keys       map[string]string `json:"keys"`
 	// InputFeePpk is NUT-02's input_fee_ppk for the pinned keyset, published so
 	// a relay-only client derives the same dust floor keysetDustFloor(ppk) the
 	// chain enforces when it decides whether a v4v row is paid or deferred
@@ -722,14 +728,14 @@ func ParseStatePulse(ev *Event, roster map[string]ValidatorKey) (*StatePulseCont
 // published in the same pass, so a client can tell the terms and the commitment
 // belong together (handover §4).  The event is a STORED (regular) kind: a client
 // that was offline still finds the current terms.
-func BuildParamsEvent(sk *btcec.PrivateKey, p Params, height int64, appHashHex string, at int64) (*Event, error) {
+func BuildParamsEvent(sk *btcec.PrivateKey, p Params, height int64, appHashHex string, mintOrigin string, at int64) (*Event, error) {
 	if height <= 0 || appHashHex == "" {
 		return nil, ErrParamsUnanchored
 	}
 	c := ParamsContent{
 		Schema: ParamsSchema, Height: height, AppHash: appHashHex, ParamsVersion: paramsVersion(p),
 		PrevParamsVersion: p.PrevParamsVersion,
-		GroupKey:          p.GroupKey, MintURL: p.MintURL, KeysetID: p.KeysetID, Keys: p.Keys, InputFeePpk: p.InputFeePpk,
+		GroupKey:          p.GroupKey, MintURL: p.MintURL, MintOrigin: strings.TrimSpace(mintOrigin), KeysetID: p.KeysetID, Keys: p.Keys, InputFeePpk: p.InputFeePpk,
 		SettlementSafetySec: p.SettlementSafetySec, BidToConsensusLatencySec: p.BidToConsensusLatencySec,
 		MinIncrementBps: effectiveMinIncrementBps(p),
 		MinWindowSec:    p.MinWindowSec, MaxWindowSec: p.MaxWindowSec,
