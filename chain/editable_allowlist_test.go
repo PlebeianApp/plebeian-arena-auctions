@@ -158,7 +158,7 @@ func baseLot() CreateContent {
 func auctionState() *State {
 	s := newState()
 	s.Height, s.Time = 1, tNow
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 7200, MinWindowSec: 15, MaxWindowSec: 900, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 7200, MinWindowSec: 15, MaxWindowSec: 900, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	return s
 }
 

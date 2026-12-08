@@ -31,13 +31,15 @@ func (urls *relayURLs) Set(value string) error {
 	return nil
 }
 
-// startRelayIngest starts one observer per configured relay URL.  Each submits
-// into every validator's RPC (see RPCSubmitter): a tx must reach the current
-// proposer's own mempool to produce a block promptly, and which validator
-// proposes is not known here.  The durable cursor at cursorPath is loaded once
-// and shared by every observer, and each observer resumes from the position its
-// relay was left at.  The returned stop function cancels every observer and
-// waits for them to exit.
+// startRelayIngest starts one observer per configured relay URL.  rpcURLs is
+// the node's OWN CometBFT RPC endpoint (localRPCEndpoint), one element: a tx
+// submitted there is gossiped to the p2p peers by CometBFT's mempool reactor,
+// so it reaches the current proposer's own mempool without any node opening its
+// RPC to a peer (see RPCSubmitter for the classification and localRPCEndpoint
+// for why one local endpoint suffices).  The durable cursor at cursorPath is
+// loaded once and shared by every observer, and each observer resumes from the
+// position its relay was left at.  The returned stop function cancels every
+// observer and waits for them to exit.
 //
 // storeCursorPath is a SEPARATE durable cursor, advanced only by the store
 // kinds (join and pairing traffic). It is not cursorPath: sharing the auction

@@ -510,7 +510,8 @@ content. The fact's approval set signs the **admission digest**, which covers:
 
 ```
 {schema, cohortId, members[{pubkey,name,index,consensusPubkey,fipsNpub}] in DECLARED ORDER,
- threshold, max, groupKey, frostPublic, requestId}
+ threshold, max, groupKey, frostPublic, requestId, and — when the fact rotates it — the
+ mint bundle}
 ```
 
 and deliberately **not** `height`/`blockHash` — the approval round is manual and may take
@@ -519,14 +520,15 @@ days, so the submitter chooses the anchor afterwards.
 Those group-key and `frostPublic` values **do not exist until the ceremony has finished**,
 so the two sets are over a **different signature domain**: one is a Nostr event signature
 over the event id, the other is a BIP-340 signature over
-`SHA-256("arena.membership.approval.v2" ‖ admission JSON)`. Paste the 1456 approvals into
+`SHA-256("arena.membership.approval.v3" ‖ admission JSON)`. Paste the 1456 approvals into
 the fact and the chain refuses it with `membership_approval_incomplete: … did not sign this
 admission`; `arena joinfact` refuses them earlier, by name
 (`join_approval_not_over_admission`), rather than spending a block to find out.
 
-The tag is **versioned**: it is `v2` because the covered byte set gained `fipsNpub`
-(`members[].fipsNpub`). Bumping it changed **every** digest, so a round signed before the
-bump must be **re-run**. Such a round is refused by name —
+The tag is **versioned**: it is `v3` because the covered byte set gained the optional
+**mint bundle** (`mint`, an explicit mint ROTATION) after `fipsNpub`
+(`members[].fipsNpub`), which had made it `v2`. Bumping it changed **every** digest, so a
+round signed before the bump must be **re-run**. Such a round is refused by name —
 `membership_approval_digest_version` (from `arena joinfact`, and from the chain) — rather
 than as an opaque signature mismatch, so a mixed-version round says *why* it failed instead
 of looking like a corrupted approval.
@@ -547,6 +549,15 @@ validator. The member list order is part of the digest, so do not reorder it:
 It must contain **no** `approvals`, `height` or `blockHash`; `arena joindigest` refuses a
 payload that carries them, because those are chosen at submission and are not part of what
 anyone signs.
+
+An optional `mint` object (`{"mintUrl","keysetId","keys","input_fee_ppk"}`) is an explicit
+**mint ROTATION**: the chain's committed mint for NEW cohorts becomes that bundle, while
+every existing cohort keeps the mint its escrow was admitted under. **Omit it** for a
+roster-only fact — its absence is the only encoding of "the mint is unchanged", and a fact
+that omitted it can never move the mint. When it is present the URL must be the canonical
+form (no trailing slash) and the keyset id and keys must be non-empty, or the fact is
+refused by name (`membership_bad_mint`). A rotation needs a FRESH DKG like any other
+cohort change (the group key must be new).
 
 On **each** validator:
 

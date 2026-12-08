@@ -988,8 +988,9 @@ func TestItem4RetentionIsAppendOnlyWithNoCountCap(t *testing.T) {
 	st.Params.Validators = members
 	st.Params.Threshold = 2
 	st.Params.FrostPublic = pkg(gk2)
-	first := Cohort{ID: legacyCohortID, Members: members, Threshold: 2, Max: 2, GroupKey: gk1, FrostPublic: pkg(gk1), CreatedH: 1}
-	second := Cohort{ID: "cohort-2", Members: members, Threshold: 2, Max: 2, GroupKey: gk2, FrostPublic: pkg(gk2), CreatedH: 10}
+	bundle := &MintBundle{MintURL: "https://mint.example.test", KeysetID: testKeysetID, Keys: testKeysetKeys()}
+	first := Cohort{ID: legacyCohortID, Members: members, Threshold: 2, Max: 2, GroupKey: gk1, FrostPublic: pkg(gk1), CreatedH: 1, Mint: bundle}
+	second := Cohort{ID: "cohort-2", Members: members, Threshold: 2, Max: 2, GroupKey: gk2, FrostPublic: pkg(gk2), CreatedH: 10, Mint: bundle}
 	st.Params.Cohorts = []Cohort{first, second}
 	wantFirst, _ := json.Marshal(first)
 	wantSecond, _ := json.Marshal(second)

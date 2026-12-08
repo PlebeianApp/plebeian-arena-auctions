@@ -61,7 +61,7 @@ func v4vCreateApp(t *testing.T, rows []SplitRow) (*App, *testMint, string, *Auct
 
 func TestV4VSplitAcceptedAtCreate(t *testing.T) {
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	seller := newBidder(t)
 	validatorX, v4vY := realPub(t, 21), realPub(t, 22)
 	// deliberately v4v before validator: the committed order is canonicalised.
@@ -86,7 +86,7 @@ func TestV4VSplitAcceptedAtCreate(t *testing.T) {
 
 func TestV4VSplitTotalExceeds10000Refused(t *testing.T) {
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	seller := newBidder(t)
 	c := baseCreate()
 	c.V4VSplit = []SplitRow{splitRow("v4v", realPub(t, 21), 6000), splitRow("v4v", realPub(t, 22), 5000)}
@@ -99,7 +99,7 @@ func TestV4VSplitTotalExceeds10000Refused(t *testing.T) {
 
 func TestV4VSplitDuplicateRecipientRefused(t *testing.T) {
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	seller := newBidder(t)
 	dup := realPub(t, 21)
 	c := baseCreate()
@@ -113,7 +113,7 @@ func TestV4VSplitDuplicateRecipientRefused(t *testing.T) {
 
 func TestV4VSplitUnknownRoleRefused(t *testing.T) {
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	seller := newBidder(t)
 	c := baseCreate()
 	c.V4VSplit = []SplitRow{splitRow("seller", realPub(t, 21), 500)}
@@ -137,7 +137,7 @@ func TestV4VSplitBpsNotIntegerOrNegativeRefused(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			s := newState()
-			s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr}
+			s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 			seller := newBidder(t)
 			c := baseCreate()
 			c.V4VSplit = []SplitRow{{Role: "v4v", RecipientPubkey: realPub(t, 21), AllocationBps: tc.bps}}
@@ -170,7 +170,7 @@ func sellerWalletKey() string {
 // liveApp fixture: it needs the seller's own key to sign the edit.
 func TestV4VSplitEditRefusedByName(t *testing.T) {
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	seller := newBidder(t)
 	recipient := realPub(t, 21)
 
@@ -549,7 +549,7 @@ func lightningRowWith(identity, destination string, bps int64) SplitRow {
 // committed JSON the receipt's authorship check reads.
 func TestV4VLightningRowAdmittedAtCreate(t *testing.T) {
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	seller := newBidder(t)
 	identity := realPub(t, 22)[2:] // the x-coordinate, no 02/03 prefix
 	c := baseCreate()
@@ -623,7 +623,7 @@ func TestV4VLightningRowShapeRefusedByName(t *testing.T) {
 	for name, tc := range cases {
 		t.Run(name, func(t *testing.T) {
 			s := newState()
-			s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr}
+			s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 			seller := newBidder(t)
 			c := baseCreate()
 			c.V4VSplit = tc.rows
@@ -792,7 +792,7 @@ func TestV4VLightningCanonicalOrderIsTotal(t *testing.T) {
 	// A supersession that only reorders the rows is accepted, not refused as
 	// immutable_field_changed V4VSplit.
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	seller := newBidder(t)
 	c := baseCreate()
 	c.V4VSplit = forward
@@ -822,7 +822,7 @@ func TestV4VLightningRowImmutable(t *testing.T) {
 	for name, mutated := range cases {
 		t.Run(name, func(t *testing.T) {
 			s := newState()
-			s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+			s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 			seller := newBidder(t)
 			c := baseCreate()
 			c.V4VSplit = []SplitRow{lightningRowWith(identity, "first@example.com", 2000)}

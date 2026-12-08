@@ -62,12 +62,14 @@ func nodeConfig(home string, i int, peers, p2pListen, rpcListen string) *cfg.Con
 	//
 	// The commit bound a client may rely on: CometBFT's handleTxsAvailable
 	// fires on the LOCAL TxsAvailable channel, so a tx must be in the current
-	// proposer's OWN mempool to be proposed promptly.  Both ingest paths
-	// therefore fan out to every validator's RPC (RPCSubmitter and /api/tx),
-	// which puts the tx in the proposer's mempool too; the block then lands
-	// within TimeoutCommit (300 ms) plus one round: <= 2 s.  A tx that only
-	// reaches a NON-proposer waits for CreateEmptyBlocksInterval below, which
-	// is why fan-out, not this interval, is the latency fix.
+	// proposer's OWN mempool to be proposed promptly.  The node's relay ingest
+	// therefore submits to its OWN RPC (localRPCEndpoint) and CometBFT's p2p
+	// mempool gossip carries the tx to the proposer; /api/tx submits to every
+	// validator's RPC over the mesh.  Either way the block lands within
+	// TimeoutCommit (300 ms) plus one gossip round: <= 2 s.  A tx that reaches
+	// only a NON-proposer waits for CreateEmptyBlocksInterval below, which is
+	// why submitting to the proposer's mempool, not this interval, is the
+	// latency fix.
 	c.Consensus.TimeoutCommit = 300 * time.Millisecond
 	c.Consensus.TimeoutPropose = 1500 * time.Millisecond
 	c.Consensus.CreateEmptyBlocks = true
@@ -322,7 +324,9 @@ func cmdInit(args []string) {
 		// legacy key, so the first membership fact's materialisation is a
 		// no-op instead of a special case (spec Item 1 rule 3). CreatedH is 0:
 		// no fact exists at genesis and the spec does not say what it should
-		// record, so the zero height ("present from genesis") is used.
+		// record, so the zero height ("present from genesis") is used. The
+		// cohort freezes the SAME mint bundle the top-level fields carry, so
+		// every bid of cohort-1 resolves its escrow mint through the cohort.
 		Cohorts: []Cohort{{
 			ID:          legacyCohortID,
 			Members:     roster,
@@ -331,6 +335,12 @@ func cmdInit(args []string) {
 			GroupKey:    groupKey,
 			FrostPublic: pkp,
 			CreatedH:    0,
+			Mint: &MintBundle{
+				MintURL:     *mint,
+				KeysetID:    kid,
+				Keys:        keys.Keysets[0].Keys,
+				InputFeePpk: keys.Keysets[0].InputFeePpk,
+			},
 		}}}
 	ab, _ := json.Marshal(params)
 	// PBTS (v0.4.0): block time is the proposer's clock, checked by every
@@ -426,7 +436,6 @@ func cmdNode(args []string) {
 	// validator's own port, so the defaults reproduce the old run exactly.
 	p2pListen := fs.String("p2p-listen", defaultBindHost, "CometBFT p2p listen address: host or host:port; default 127.0.0.1 with the validator's own port (26656+10i). Use 0.0.0.0:PORT or a named interface for a cross-machine validator")
 	rpcListen := fs.String("rpc-listen", defaultBindHost, "CometBFT RPC listen address: host or host:port; default 127.0.0.1 with the validator's own port (26657+10i). Name one interface (no wildcard) so CometBFT's HTTP surface is not exposed")
-	rpcPeers := fs.String("rpc-peers", "", "comma-separated RPC endpoints of the validator SET, positional: slot i is validator i+1, e.g. http://10.0.0.2:26657,http://10.0.0.3:26667; default derives one 127.0.0.1 endpoint per validator in the committed set")
 	fipsACL := fs.String("fips-acl", "/etc/fips/peers.allow", "the FIPS mesh ACL the VALIDATOR admits committed members to; the only file this process writes (group fipsmesh, mode 0660). Every write is preceded and followed by a `fipsctl acl show` default-deny check")
 	fipsCtl := fs.String("fipsctl", "fipsctl", "the fipsctl binary used for `acl show` (read) and `probe` (handshake confirmation)")
 	fipsAdmission := fs.Bool("fips-admission", true, "admit each committed member's committed FIPS npub after the membership fact commits, and confirm the join with a probe (RULING-2026-12-06); a legacy roster with no committed FIPS identities is a no-op")
@@ -485,13 +494,14 @@ func cmdNode(args []string) {
 	if vk, verr := loadVerdictKey(filepath.Join(home, "config", "verdict_key.json")); verr == nil {
 		myPub = NostrPubkeyHex(vk)
 	}
-	// A node must not run against a mint the chain does not trust (handover
-	// §6.4): the committed Params.MintURL must advertise NUT-10 (P2PK) and
-	// NUT-11 (SIG_ALL).  Fatal, and deliberately not a warning: an untrusted or
-	// downgraded mint silently weakens every escrow this node signs for.
-	if err := requireMintCapabilities(context.Background(), gp.MintURL); err != nil {
-		log.Fatalf("%s: %v", validatorLabel(i), err)
-	}
+	// The mint capability gate used to run HERE, against gp.MintURL. It has
+	// MOVED below, past the snapshot restore (see the probe after
+	// committedParams): gp comes from the genesis file, which is written once
+	// and never rewritten, so gp.Cohorts can only ever hold the genesis
+	// cohort-1 and a mint added by a membership fact is never in it. Probing
+	// here is therefore equivalent to probing gp.MintURL alone, and a rotated
+	// mint -- the one an old cohort's escrow settles at -- would never be
+	// checked. The probe now runs against COMMITTED state.
 	sessions := &frostSessions{m: map[string]frostSession{}}
 
 	app := NewApp()
@@ -565,14 +575,25 @@ func cmdNode(args []string) {
 	if cp.GroupKey == "" {
 		cp = gp
 	}
-	// The relay-ingest fan-out is the CHAIN'S validator set, not the four
-	// loopback endpoints that were hard-coded here (node.go:713-716 at
-	// 475e2cc). -rpc-peers names the endpoints on separate machines; with no
-	// flag the set's own size drives the loopback list.
-	rpcURLs, err := validatorRPCEndpoints(*rpcPeers, cp)
-	if err != nil {
-		log.Fatalf("node: %v", err)
+	// MINT CAPABILITY GATE (handover §6.4), MOVED HERE -- after the snapshot
+	// restore and after the committed params are read. A node must not run
+	// against a mint the chain does not trust, and it must not run against one
+	// an OLD COHORT's escrow still settles at: settling that escrow dials the
+	// old mint URL, so an unreachable or downgraded one has to be a loud
+	// startup failure rather than a silently unsettleable escrow. The probe
+	// covers the current bundle AND every cohort's, deduped by normalizeMint
+	// so the current mint is not dialled twice. Fatal, and deliberately not a
+	// warning: an untrusted or downgraded mint silently weakens every escrow
+	// this node signs for.
+	if err := probeCommittedMintCapabilities(context.Background(), cp); err != nil {
+		log.Fatalf("%s: %v", validatorLabel(i), err)
 	}
+	// The relay-ingest target is the node's OWN CometBFT RPC endpoint, derived
+	// from the address CometBFT already binds (rpcAddr, resolved above). It
+	// replaces the per-validator fan-out (validatorRPCEndpoints), which on
+	// separate machines named peers at addresses no node serves; see
+	// localRPCEndpoint for why one local endpoint is sufficient.
+	rpcURLs := []string{localRPCEndpoint(rpcAddr)}
 	curCohort, cerr := cp.currentCohort()
 	if cerr != nil {
 		log.Fatalf("%s: cannot resolve the chain's current cohort: %v", validatorLabel(i), cerr)
@@ -835,15 +856,17 @@ func cmdNode(args []string) {
 	}
 
 	// Relay ingest: subscribe to the configured relay(s) and submit every
-	// verified auction/bid event into the mempool of EVERY validator.  One
-	// observer per relay, per validator; a client thus never has to know which
-	// node leads, and the tx reaches the current proposer's own mempool (see
-	// RPCSubmitter for the latency bound).  The cursor file lets a restart
-	// resume from the last event it processed instead of re-reading the relay.
-	// rpcURLs is derived above from the validator set (validatorRPCEndpoints) —
-	// ONE endpoint per committed validator, not the old hard-coded four loopback
-	// endpoints. The store cursor is separate from the auction cursor: the pairing
-	// and join store kinds must not share the auction cursor's position.
+	// verified auction/bid event into THIS node's mempool.  One observer per
+	// relay, per validator; a client thus never has to know which node leads.
+	// The tx reaches the current proposer's own mempool by CometBFT's p2p
+	// mempool gossip (see RPCSubmitter and localRPCEndpoint for the bound).
+	// The cursor file lets a restart resume from the last event it processed
+	// instead of re-reading the relay.
+	// rpcURLs is derived above from this node's own RPC bind (localRPCEndpoint)
+	// -- the node's own endpoint, not the old per-validator fan-out that named
+	// peers at addresses no node serves. The store cursor is separate from the
+	// auction cursor: the pairing and join store kinds must not share the
+	// auction cursor's position.
 	stopIngest, ingestObservers, err := startRelayIngest(context.Background(), relays, rpcURLs,
 		filepath.Join(home, "data", "relay-cursor.json"),
 		filepath.Join(home, "data", "relay-store-cursor.json"), log.Default())

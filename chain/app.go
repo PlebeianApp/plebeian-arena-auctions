@@ -120,7 +120,93 @@ type Cohort struct {
 	GroupKey    string          `json:"groupKey"`
 	FrostPublic json.RawMessage `json:"frostPublic"`
 	CreatedH    int64           `json:"createdH"`
+	// Mint is the mint bundle this cohort's escrow is custodied by, frozen at
+	// the moment the cohort is created. nil means "carries no mint" and is the
+	// refusal ErrCohortNoMint, never a fallback to the top-level fields.
+	//
+	// It is a POINTER and appended LAST for the same load-bearing reason
+	// Params.Cohorts states above: json.Marshal omits a nil pointer, so a
+	// snapshot written before this field re-encodes byte-identically and
+	// snapshot.go's re-encode check still passes. A pointer (rather than four
+	// flat omitempty fields) makes presence atomic: a cohort cannot look
+	// minted while its keyset is missing.
+	Mint *MintBundle `json:"mint,omitempty"`
 }
+
+// MintBundle is one mint configuration: the URL, the keyset it pinned, that
+// keyset's denomination keys and NUT-02's input fee. It is the unit a cohort
+// freezes, so a bid's escrow settles at the mint its OWN cohort names even
+// after the top-level Params fields have been repointed at a newer one.
+//
+// The JSON tags reuse the top-level spelling (app.go Params) so a bundle's
+// fields map 1:1 onto the flat Params fields, but the bundle is NOT liftable
+// into the kind-1448 params event verbatim: BuildParamsEvent builds a flat
+// ParamsContent by per-field assignment (verdict.go).
+type MintBundle struct {
+	MintURL     string            `json:"mintUrl"`
+	KeysetID    string            `json:"keysetId"`
+	Keys        map[string]string `json:"keys"`
+	InputFeePpk int64             `json:"input_fee_ppk,omitempty"`
+}
+
+// validate reports whether the bundle is a usable mint configuration: a
+// non-empty mint URL that is an absolute http(s) URL with a host, a non-empty
+// keyset id, at least one denomination key -- each a positive integer amount
+// mapped to a compressed secp256k1 point -- and a non-negative input fee.
+//
+// It is the ONE validator the cohort resolution (mintBundleFor) and the
+// membership fact's rotation check (checkMint) share, so the two rule sets
+// cannot drift. checkMint adds exactly ONE rule on top (see there): canonicity.
+//
+// It deliberately does NOT require the URL to be CANONICAL (no trailing slash,
+// no surrounding space). This validator runs against COMMITTED state, and both
+// genesis writers (node.go cmdInit, pairboot.go buildPairParams) store the
+// operator's `-mint` value VERBATIM, so a chain initialised with
+// `-mint http://127.0.0.1:3338/` carries a trailing slash for the life of the
+// chain. Requiring canonical form HERE would refuse every bid and every create
+// on that chain -- a chain that worked before D1. Canonicity is a rule for a
+// URL ENTERING the chain from the network, so it lives only in the fact path's
+// checkMint, where a non-canonical spelling is refused before it is committed.
+func (m MintBundle) validate() error {
+	if normalizeMint(m.MintURL) == "" {
+		return fmt.Errorf("mint bundle url %q is not a non-empty mint url", m.MintURL)
+	}
+	u, err := url.Parse(m.MintURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("mint bundle url %q is not an absolute http(s) URL with a host", m.MintURL)
+	}
+	if strings.TrimSpace(m.KeysetID) == "" {
+		return errors.New("mint bundle names no keyset id")
+	}
+	if len(m.Keys) == 0 {
+		return errors.New("mint bundle carries no keyset keys")
+	}
+	for amount, key := range m.Keys {
+		// NUT-00 amounts are uint64: 2^63 is a legitimate denomination, so a
+		// signed parse would refuse a real mint's largest key. ParseUint admits
+		// the full range; the value 0 is still refused (no positive amount).
+		n, err := strconv.ParseUint(amount, 10, 64)
+		if err != nil || n == 0 {
+			return fmt.Errorf("mint bundle keyset key %q is not a positive amount", amount)
+		}
+		if !isPubHex(key) {
+			return fmt.Errorf("mint bundle keyset key for amount %s is not a compressed secp256k1 point", amount)
+		}
+	}
+	if m.InputFeePpk < 0 {
+		return fmt.Errorf("mint bundle input fee %d is negative", m.InputFeePpk)
+	}
+	return nil
+}
+
+// ErrCohortNoMint is the refusal for a cohort that carries no usable mint
+// bundle. It is NEVER answered by falling back to the top-level Params fields:
+// after a repoint those name the NEW cohort, so the fallback would settle an
+// old cohort's escrow at a mint that does not custody it -- the class of error
+// the per-cohort mint exists to remove. The precedent is electionRankFor
+// (node.go), which refuses a cohort with no member list rather than
+// substituting the chain-level roster: a broken state, not a legacy chain.
+var ErrCohortNoMint = errors.New("cohort_no_mint")
 
 // ErrMembershipUnknownCohort is the refusal for a bid that cannot be attributed
 // to a cohort of this chain. Two shapes reach it, both on the RESOLUTION path:
@@ -185,6 +271,10 @@ func pubkeysTagOf(proofs []Proof) string {
 // legacyCohort renders the pre-cohort top-level set as a Cohort value.
 // CreatedH is left 0 here; the materialisation sets it to the fact's anchor
 // height.
+//
+// It is the ONE place the top-level mint fields legitimately ARE the legacy
+// set -- the same rule already applied to GroupKey/FrostPublic/Members -- so
+// the materialised entry freezes the mint the chain was on before any repoint.
 func (p Params) legacyCohort() Cohort {
 	return Cohort{
 		ID:          legacyCohortID,
@@ -193,6 +283,19 @@ func (p Params) legacyCohort() Cohort {
 		Max:         len(p.Validators),
 		GroupKey:    p.GroupKey,
 		FrostPublic: p.FrostPublic,
+		Mint:        p.topLevelMintBundle(),
+	}
+}
+
+// topLevelMintBundle snapshots the committed top-level mint fields as a
+// MintBundle. It is the ONE bundle the legacy set was born with: legacyCohort
+// freezes it into the materialised cohort-1, so the two must be byte-identical.
+func (p Params) topLevelMintBundle() *MintBundle {
+	return &MintBundle{
+		MintURL:     p.MintURL,
+		KeysetID:    p.KeysetID,
+		Keys:        p.Keys,
+		InputFeePpk: p.InputFeePpk,
 	}
 }
 
@@ -267,11 +370,104 @@ func (p Params) CohortByID(id string) (Cohort, bool) {
 // Cohorts at all. "" is what keeps a cohort-less chain's committed encoding
 // byte-identical to one that predates the field, and it is the LEGACY state
 // Item 1 rule 2 describes -- never an id invented for the top-level fields.
-func (p Params) bidCohortStamp() string {
+//
+// It is "" EXACTLY when len(Cohorts) == 0. On a cohort-bearing chain whose
+// top-level key matches no cohort it returns ErrMembershipUnknownCohort rather
+// than "" (which is what it used to do, and which ResolveBidCohort then refused
+// only at SETTLEMENT -- fail-closed but late). ResolveBidCohort deliberately
+// does NOT special-case the legacy id, so a chain-level set must be reached
+// through the nil-Cohorts fallback and never stamped as an id.
+func (p Params) bidCohortStamp() (string, error) {
 	if c, ok := p.CohortByGroupKey(p.GroupKey); ok {
-		return c.ID
+		return c.ID, nil
 	}
-	return ""
+	if len(p.Cohorts) == 0 {
+		return "", nil
+	}
+	return "", ErrMembershipUnknownCohort
+}
+
+// mintBundleFor resolves the mint bundle a cohort custodies its escrow with.
+// It NEVER falls back to the top-level fields: a cohort with no bundle is the
+// refusal ErrCohortNoMint, and a bundle that fails validate() (no URL, no
+// keyset, no keys) is the same refusal -- the escrow cannot be placed.
+func (p Params) mintBundleFor(c Cohort) (MintBundle, error) {
+	if c.Mint == nil {
+		return MintBundle{}, fmt.Errorf("%w: cohort %s carries no mint bundle", ErrCohortNoMint, c.ID)
+	}
+	if err := c.Mint.validate(); err != nil {
+		return MintBundle{}, fmt.Errorf("%w: cohort %s: %v", ErrCohortNoMint, c.ID, err)
+	}
+	return *c.Mint, nil
+}
+
+// currentMintBundle is the bundle of the set the chain is ON now: the current
+// cohort's mint (currentCohort), which is the legacy top-level bundle while no
+// cohort record exists. It is what a NEW bid and a create are checked against.
+func (p Params) currentMintBundle() (MintBundle, error) {
+	c, err := p.currentCohort()
+	if err != nil {
+		return MintBundle{}, err
+	}
+	return p.mintBundleFor(c)
+}
+
+// escrowTerms is the escrow configuration a bid is bound to: the cohort whose
+// group key its proofs are locked under, and the mint bundle that custodies
+// them. Resolved once, from committed state, so no per-bid consumer can reach
+// up to the live top-level fields.
+type escrowTerms struct {
+	Cohort Cohort
+	Mint   MintBundle
+}
+
+// escrowTermsFor resolves, from committed state, the terms a COMMITTED bid
+// settles under: the cohort its proofs are locked under (ResolveBidCohort) and
+// that cohort's mint bundle. This is the settlement path's only resolution.
+func (p Params) escrowTermsFor(b *Bid) (escrowTerms, error) {
+	c, err := p.ResolveBidCohort(b.Cohort, b.Proofs)
+	if err != nil {
+		return escrowTerms{}, err
+	}
+	m, err := p.mintBundleFor(c)
+	if err != nil {
+		return escrowTerms{}, err
+	}
+	return escrowTerms{Cohort: c, Mint: m}, nil
+}
+
+// currentEscrowTerms resolves the terms a NEW bid binds to: the current cohort
+// and its mint. It is what applyBid checks a bid against at admission.
+func (p Params) currentEscrowTerms() (escrowTerms, error) {
+	c, err := p.currentCohort()
+	if err != nil {
+		return escrowTerms{}, err
+	}
+	m, err := p.mintBundleFor(c)
+	if err != nil {
+		return escrowTerms{}, err
+	}
+	return escrowTerms{Cohort: c, Mint: m}, nil
+}
+
+// bidMint resolves the mint bundle a committed bid settles at.
+func (p Params) bidMint(b *Bid) (MintBundle, error) {
+	t, err := p.escrowTermsFor(b)
+	if err != nil {
+		return MintBundle{}, err
+	}
+	return t.Mint, nil
+}
+
+// repointMint moves the top-level mint fields to m. It is called ONLY from
+// applyMembership, in the same transition that appends the new cohort and moves
+// GroupKey, and only AFTER the pre-change set has been materialised -- so the
+// old cohort keeps its own bundle and only NEW work sees the new mint.
+func (s *State) repointMint(m MintBundle) {
+	s.Params.MintURL = m.MintURL
+	s.Params.KeysetID = m.KeysetID
+	s.Params.Keys = m.Keys
+	s.Params.InputFeePpk = m.InputFeePpk
 }
 
 // chainLevelLegacyCohort renders the top-level set for a chain with NO cohort
@@ -359,8 +555,13 @@ func committeeGroupKeyFor(st *State, bidID string) (string, error) {
 // When nothing matches, one entry is appended: Max = len(Validators) (Params
 // carries no Max; leaving it 0 would make groupMin refuse every release),
 // CreatedH = anchorH (the fact's anchor height), Threshold = Params.Threshold,
-// Members = Params.Validators, FrostPublic = the top-level one verbatim, and
-// the §7.1 id.
+// Members = Params.Validators, FrostPublic = the top-level one verbatim, the
+// top-level MINT BUNDLE frozen into the entry (legacyCohort), and the §7.1 id.
+//
+// FREEZING THE MINT IS THE POINT OF CALLING THIS FIRST. applyMembership runs
+// this BEFORE it repoints anything, so the entry captures the mint the chain
+// was on BEFORE the transition; a rotation that repointed first would capture
+// the NEW mint into cohort-1, which is the exact defect one level up.
 //
 // Every check runs BEFORE the append, so a refusal leaves Params.Cohorts
 // untouched -- the same validate-before-mutate order applyCreate/applyBid use.
@@ -1097,8 +1298,8 @@ func checkCreateRelays(relays []string) error {
 // a ROOT create:
 //
 //   - a ROOT create must name a mint, and it must be the mint the chain trusts
-//     (Params.MintURL) -- otherwise a validator would escrow a bidder's proofs
-//     against a mint it cannot rely on;
+//     (the CURRENT cohort's bundle, currentMintBundle) -- otherwise a validator
+//     would escrow a bidder's proofs against a mint it cannot rely on;
 //   - a supersession MAY omit the mint (the root already announced it) but must
 //     not name a different one;
 //   - relays are validated when present, on either shape.
@@ -1110,10 +1311,18 @@ func (s *State) checkCreateMintAndRelays(cur *Auction, c *CreateContent) error {
 	if err := checkCreateRelays(c.Relays); err != nil {
 		return err
 	}
+	// The trusted mint is the CURRENT COHORT's bundle, never the raw top-level
+	// field: after a rotation the two are the same, but reading through the
+	// cohort is what makes the invariant a single resolution the mint rotation
+	// (applyMembership) can move in one place.
+	trusted, err := s.Params.currentMintBundle()
+	if err != nil {
+		return fmt.Errorf("create cannot be checked against a trusted mint: %w", err)
+	}
 	switch {
 	case cur == nil && strings.TrimSpace(c.MintURL) == "":
 		return errors.New("create must name a mint (mintUrl)")
-	case strings.TrimSpace(c.MintURL) != "" && normalizeMint(c.MintURL) != normalizeMint(s.Params.MintURL):
+	case strings.TrimSpace(c.MintURL) != "" && normalizeMint(c.MintURL) != normalizeMint(trusted.MintURL):
 		return fmt.Errorf("create names an untrusted mint %q", c.MintURL)
 	}
 	return nil
@@ -1350,6 +1559,22 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	if !isPubHex(wallet) {
 		return errors.New("wallet pubkey invalid")
 	}
+	// The escrow's TERMS, resolved ONCE from committed state: the cohort this
+	// bid binds to and that cohort's mint bundle. A chain whose current cohort
+	// cannot be resolved -- a cohort-bearing chain whose top-level key matches
+	// no cohort, or a cohort that carries no mint -- refuses the bid HERE,
+	// rather than admitting it and refusing it only at settlement.
+	terms, err := s.Params.currentEscrowTerms()
+	if err != nil {
+		return err
+	}
+	// The cohort the bid is stamped with. "" exactly while the chain has no
+	// cohort record; a cohort id otherwise (never the legacy id, which
+	// ResolveBidCohort does not special-case).
+	stamp, err := s.Params.bidCohortStamp()
+	if err != nil {
+		return err
+	}
 	if len(b.Proofs) == 0 || len(b.Proofs) > s.Params.MaxProofs {
 		return errors.New("bad proof count")
 	}
@@ -1357,10 +1582,10 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	seen := map[string]bool{}
 	ys := make([]string, 0, len(b.Proofs))
 	for _, pr := range b.Proofs {
-		if pr.ID != s.Params.KeysetID {
+		if pr.ID != terms.Mint.KeysetID {
 			return errors.New("proof from unpinned keyset")
 		}
-		kh, ok := s.Params.Keys[fmt.Sprint(pr.Amount)]
+		kh, ok := terms.Mint.Keys[fmt.Sprint(pr.Amount)]
 		if !ok || pr.Amount <= 0 {
 			return errors.New("bad proof amount")
 		}
@@ -1403,7 +1628,7 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	// the bidder's still-in-force legs already paid each row (R2/R3/R6): both
 	// are pure functions of committed facts, so the template is judged against
 	// exactly the numbers a later settle derives.
-	if err := verifySigAllBidTemplates(au, &b, s.Params, own+b.Amount, v4vAlreadyPaid(au, s.Bids, ev.Pubkey)); err != nil {
+	if err := verifySigAllBidTemplates(au, &b, terms, own+b.Amount, v4vAlreadyPaid(au, s.Bids, ev.Pubkey)); err != nil {
 		return err
 	}
 	if !apply {
@@ -1418,7 +1643,7 @@ func (s *State) applyBid(ev *Event, now, height int64, apply, timed bool) error 
 	// escrow was refused above and never reaches this line.
 	bid := &Bid{ID: ev.ID, Auction: au.ID, Bidder: ev.Pubkey, Name: b.Name, Wallet: wallet, Amount: b.Amount,
 		Proofs: b.Proofs, Locktime: lt, Height: height, Time: now, Status: "leading",
-		OutcomeTemplates: b.OutcomeTemplates, Cohort: s.Params.bidCohortStamp()}
+		OutcomeTemplates: b.OutcomeTemplates, Cohort: stamp}
 	s.Bids[ev.ID] = bid
 	for _, y := range ys {
 		s.UsedY[y] = ev.ID

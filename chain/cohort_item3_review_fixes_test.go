@@ -156,7 +156,7 @@ func TestItem3FixAExistingValidatorSignsForANewerCohort(t *testing.T) {
 			{Pubkey: p1.pub, Name: "v1", Index: 1},
 			{Pubkey: p2.pub, Name: "v2", Index: 2},
 		},
-		Threshold: 2, Max: 2, GroupKey: gk, FrostPublic: pkp, CreatedH: 100,
+		Threshold: 2, Max: 2, GroupKey: gk, FrostPublic: pkp, CreatedH: 100, Mint: mintBundleOf(app.st.Params),
 	}}
 	app.st.Bids[bidEv.ID].Cohort = "cohort-2"
 	finalize(t, app, 12, tNow+2)
@@ -299,7 +299,7 @@ func TestItem3FixCCohortWithNoMemberListIsRefused(t *testing.T) {
 		app, _, _, ev := dueRefundApp(t)
 		app.st.Params.Validators = []ValidatorKey{{Pubkey: myPub, Name: "v1", Index: 1}}
 		app.st.Params.Cohorts = []Cohort{{ID: "cohort-2", Threshold: 2, Max: 2,
-			GroupKey: "02" + strings.Repeat("44", 32)}}
+			GroupKey: "02" + strings.Repeat("44", 32), Mint: mintBundleOf(app.st.Params)}}
 		app.st.Bids[ev.ID].Cohort = "cohort-2"
 		finalize(t, app, 12, tNow+2)
 
@@ -347,8 +347,8 @@ func TestItem3FixDReleaseRefusesACohortThatIsNotTheBids(t *testing.T) {
 	app.st.Params.GroupKey = newGroupKey
 	app.st.Params.Threshold = 2
 	app.st.Params.Cohorts = []Cohort{
-		{ID: "cohort-1", Members: members, Threshold: 2, Max: 2, GroupKey: oldKey},
-		{ID: "cohort-2", Members: members, Threshold: 2, Max: 2, GroupKey: newGroupKey},
+		{ID: "cohort-1", Members: members, Threshold: 2, Max: 2, GroupKey: oldKey, Mint: mintBundleOf(app.st.Params)},
+		{ID: "cohort-2", Members: members, Threshold: 2, Max: 2, GroupKey: newGroupKey, Mint: mintBundleOf(app.st.Params)},
 	}
 	// The committed bid is escrowed on cohort-1.
 	app.st.Bids[bidEv.ID].Cohort = "cohort-1"
@@ -424,7 +424,7 @@ func TestItem3FixEMisAddressedPeerIsNamed(t *testing.T) {
 			{Pubkey: p2.pub, Name: "v2", Index: 1},
 			{Pubkey: p1.pub, Name: "v1", Index: 2},
 		},
-		Threshold: 2, Max: 2, GroupKey: gk, FrostPublic: pkp,
+		Threshold: 2, Max: 2, GroupKey: gk, FrostPublic: pkp, Mint: mintBundleOf(app.st.Params),
 	}}
 	app.st.Bids[bidEv.ID].Cohort = "cohort-2"
 	finalize(t, app, 12, tNow+2)

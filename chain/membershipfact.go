@@ -99,6 +99,13 @@ var (
 	// claims. A package whose key does not match would yield shares that can
 	// never aggregate.
 	ErrMembershipBadPublicKeyPackage = errors.New("membership_bad_public_key_package")
+	// ErrMembershipBadMint: the fact carries an optional mint bundle (an
+	// explicit ROTATION of the chain's committed mint) and it is malformed --
+	// an empty or non-canonical mint url, no keyset id, no keyset keys, a key
+	// that is not a positive amount or not a compressed point, or a negative
+	// input fee. A rotation that cannot be used must be refused by name before
+	// it is committed, not carried into the chain to fail every bid later.
+	ErrMembershipBadMint = errors.New("membership_bad_mint")
 	// ErrMembershipBadSchema: the event is not a well-formed membership fact at
 	// all -- wrong kind, unparseable content, wrong schema tag, missing or
 	// inconsistent tags. The tx path verifies the event signature before this
@@ -129,10 +136,11 @@ type MembershipApproval struct {
 // bumped whenever the COVERAGE of the digest changes -- when a field joins
 // membershipAdmission, or when a field of a type it EMBEDS (ValidatorKey) is
 // added, because embedding puts the whole member in the covered set. `v1`
-// covered an admission whose members carried no `fipsNpub`; this binary's
-// coverage includes it (ValidatorKey.FIPSNpub, inside `members`), so the tag is
-// `v2`. A validator on an older binary signs a DIFFERENT digest over a SMALLER
-// byte set and its approval cannot verify here.
+// covered an admission whose members carried no `fipsNpub`; `v2` covered an
+// admission with `fipsNpub` but no mint. This binary's coverage adds the
+// optional mint bundle (an explicit rotation of the chain's committed mint), so
+// the tag is `v3`. A validator on an older binary signs a DIFFERENT digest over
+// a SMALLER byte set and its approval cannot verify here.
 //
 // BUMPING THE TAG CHANGES EVERY DIGEST, so any in-flight approval round must be
 // RE-RUN. That is a real cost and it is paid deliberately: the owner has ruled
@@ -144,10 +152,16 @@ type MembershipApproval struct {
 // byte set moves is a tag that LIES, and the failure it hides is SILENT: an
 // approval made over the smaller set simply does not verify, and the operator
 // sees only membership_approval_incomplete with no version signal. The tag is
-// the version marker; legacyMembershipApprovalDomain below is what lets the
-// refusal NAME the mismatch (ErrMembershipApprovalDigestVersion) instead of
-// printing an opaque signature failure.
-const membershipApprovalDomain = "arena.membership.approval.v2"
+// the version marker; the legacy tags below are what let the refusal NAME the
+// mismatch (ErrMembershipApprovalDigestVersion) instead of printing an opaque
+// signature failure.
+const membershipApprovalDomain = "arena.membership.approval.v3"
+
+// legacyV2MembershipApprovalDomain is the tag a validator from BEFORE the mint
+// joined the coverage used: members WITH `fipsNpub`, no mint. It exists ONLY so
+// a mixed-version round can be REFUSED BY NAME; a signature over the digest it
+// tags is NEVER accepted. See legacyV2AdmissionDigest.
+const legacyV2MembershipApprovalDomain = "arena.membership.approval.v2"
 
 // legacyMembershipApprovalDomain is the tag a validator from BEFORE `fipsNpub`
 // joined ValidatorKey used. It exists ONLY so a mixed-version round can be
@@ -220,14 +234,12 @@ func (c *MembershipFactContent) admissionDigest() ([]byte, error) {
 		GroupKey:    c.GroupKey,
 		FrostPublic: c.FrostPublic,
 		RequestID:   c.RequestID,
+		Mint:        c.Mint,
 	})
 	if err != nil {
 		return nil, err
 	}
-	h := sha256.New()
-	h.Write([]byte(membershipApprovalDomain))
-	h.Write(body)
-	return h.Sum(nil), nil
+	return digestUnder(membershipApprovalDomain, body), nil
 }
 
 // legacyAdmissionDigest is the digest a validator from BEFORE `fipsNpub` joined
@@ -243,16 +255,20 @@ func (c *MembershipFactContent) admissionDigest() ([]byte, error) {
 // mixed-version round produces a named refusal instead of the opaque "did not
 // sign this admission", and an operator is told to re-run the round once every
 // validator is on the current binary.
+//
+// The wire shape is its OWN struct (membershipAdmissionV1, legacyMemberV1)
+// rather than the shared membershipAdmission with FIPSNpub cleared: the shared
+// type now also carries the mint, and rebuilding v1 by blanking fields of a
+// type that keeps growing is exactly how a coverage version silently drifts.
 func (c *MembershipFactContent) legacyAdmissionDigest() ([]byte, error) {
-	legacy := make([]ValidatorKey, len(c.Members))
+	members := make([]legacyMemberV1, len(c.Members))
 	for i, m := range c.Members {
-		m.FIPSNpub = "" // omitempty drops it, reproducing the old encoding
-		legacy[i] = m
+		members[i] = legacyMemberV1{Pubkey: m.Pubkey, Name: m.Name, Index: m.Index, ConsensusPubkey: m.ConsensusPubkey}
 	}
-	body, err := json.Marshal(membershipAdmission{
+	body, err := json.Marshal(membershipAdmissionV1{
 		Schema:      MembershipFactSchema,
 		CohortID:    c.CohortID,
-		Members:     legacy,
+		Members:     members,
 		Threshold:   c.Threshold,
 		Max:         c.Max,
 		GroupKey:    c.GroupKey,
@@ -262,10 +278,64 @@ func (c *MembershipFactContent) legacyAdmissionDigest() ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
+	return digestUnder(legacyMembershipApprovalDomain, body), nil
+}
+
+// legacyV2AdmissionDigest is the digest a validator from BEFORE the mint joined
+// the coverage computed: the same declared field list in the same order, with
+// members as full ValidatorKey (so `fipsNpub` IS covered) and NO mint, under the
+// `v2` tag.
+//
+// It exists for the same reason as legacyAdmissionDigest: to NAME a
+// mixed-version round, never to accept one. A signature over it is refused with
+// ErrMembershipApprovalDigestVersion.
+func (c *MembershipFactContent) legacyV2AdmissionDigest() ([]byte, error) {
+	body, err := json.Marshal(membershipAdmissionV2{
+		Schema:      MembershipFactSchema,
+		CohortID:    c.CohortID,
+		Members:     c.Members,
+		Threshold:   c.Threshold,
+		Max:         c.Max,
+		GroupKey:    c.GroupKey,
+		FrostPublic: c.FrostPublic,
+		RequestID:   c.RequestID,
+	})
+	if err != nil {
+		return nil, err
+	}
+	return digestUnder(legacyV2MembershipApprovalDomain, body), nil
+}
+
+// digestUnder hashes body under a domain tag: the one place the digest's wire
+// shape is defined, so the current and the legacy digests cannot diverge in how
+// they tag or hash.
+func digestUnder(domain string, body []byte) []byte {
 	h := sha256.New()
-	h.Write([]byte(legacyMembershipApprovalDomain))
+	h.Write([]byte(domain))
 	h.Write(body)
-	return h.Sum(nil), nil
+	return h.Sum(nil)
+}
+
+// legacyApprovalDigest is one older coverage's digest, paired with the domain
+// tag that names it.
+type legacyApprovalDigest struct {
+	Tag    string
+	Digest []byte
+}
+
+// legacyApprovalDigests returns the older coverage digests NEWEST FIRST (v2
+// before v1), each with its tag, for naming a mixed-version refusal. A digest
+// that cannot be computed is skipped: it is only ever used to EXPLAIN a
+// verification failure, never to accept anything.
+func (c *MembershipFactContent) legacyApprovalDigests() []legacyApprovalDigest {
+	out := make([]legacyApprovalDigest, 0, 2)
+	if d, err := c.legacyV2AdmissionDigest(); err == nil {
+		out = append(out, legacyApprovalDigest{Tag: legacyV2MembershipApprovalDomain, Digest: d})
+	}
+	if d, err := c.legacyAdmissionDigest(); err == nil {
+		out = append(out, legacyApprovalDigest{Tag: legacyMembershipApprovalDomain, Digest: d})
+	}
+	return out
 }
 
 // membershipAdmission is the EXACT set of fields one approval authorises: the
@@ -285,7 +355,51 @@ func (c *MembershipFactContent) legacyAdmissionDigest() ([]byte, error) {
 // key. Adding a field to ValidatorKey therefore extends this digest ON PURPOSE;
 // that is the one place the "explicit field list" rule is satisfied by the
 // member type rather than by a field named here.
+//
+// COVERAGE OF Mint IS PRESENCE-SENSITIVE. It is a pointer with omitempty, so a
+// nil bundle and a non-nil one marshal to different bytes: presence itself is
+// inside the digest, and a submitter can neither ADD a mint to an approved
+// non-rotation fact nor STRIP the mint out of an approved rotation without
+// invalidating every signature. That is the whole point of an explicit rotation
+// signal -- see MembershipFactContent.Mint.
 type membershipAdmission struct {
+	Schema      string          `json:"schema"`
+	CohortID    string          `json:"cohortId"`
+	Members     []ValidatorKey  `json:"members"`
+	Threshold   int             `json:"threshold"`
+	Max         int             `json:"max"`
+	GroupKey    string          `json:"groupKey"`
+	FrostPublic json.RawMessage `json:"frostPublic"`
+	RequestID   string          `json:"requestId"`
+	Mint        *MintBundle     `json:"mint,omitempty"`
+}
+
+// legacyMemberV1 is ValidatorKey as it was BEFORE `fipsNpub` existed. It is its
+// own type, not ValidatorKey with a field blanked, so a field added to
+// ValidatorKey later cannot leak into the v1 coverage by accident.
+type legacyMemberV1 struct {
+	Pubkey          string `json:"pubkey"`
+	Name            string `json:"name"`
+	Index           int    `json:"index"`
+	ConsensusPubkey string `json:"consensusPubkey,omitempty"`
+}
+
+// membershipAdmissionV1 is the v1 coverage: the declared field list with no
+// mint, and members carrying no `fipsNpub`.
+type membershipAdmissionV1 struct {
+	Schema      string           `json:"schema"`
+	CohortID    string           `json:"cohortId"`
+	Members     []legacyMemberV1 `json:"members"`
+	Threshold   int              `json:"threshold"`
+	Max         int              `json:"max"`
+	GroupKey    string           `json:"groupKey"`
+	FrostPublic json.RawMessage  `json:"frostPublic"`
+	RequestID   string           `json:"requestId"`
+}
+
+// membershipAdmissionV2 is the v2 coverage: members as full ValidatorKey (so
+// `fipsNpub` IS covered) and NO mint.
+type membershipAdmissionV2 struct {
 	Schema      string          `json:"schema"`
 	CohortID    string          `json:"cohortId"`
 	Members     []ValidatorKey  `json:"members"`
@@ -310,6 +424,27 @@ type MembershipFactContent struct {
 	Approvals   []MembershipApproval `json:"approvals"`
 	Height      int64                `json:"height"`
 	BlockHash   string               `json:"blockHash"`
+	// Mint, when non-nil, is an explicit ROTATION: the chain's committed mint
+	// bundle for NEW cohorts becomes this value. nil means "the mint is
+	// UNCHANGED" and is the only encoding of that statement.
+	//
+	// WHY PRESENCE AND NOT AN EQUALITY CHECK. If the mint fields were
+	// unconditionally required, a roster-only fact would have to restate the
+	// current tuple, and a STALE restatement (copied before an earlier
+	// rotation) is by construction unequal to the current one -- so an
+	// equality rule would read exactly the dangerous case as a legitimate
+	// rotation and move the mint BACKWARDS, a money redirect via a fact that is
+	// not a mint change at all. A pointer makes "unchanged" the zero value, so
+	// the hazard is unrepresentable rather than merely forbidden, and it
+	// mirrors Cohort.Mint so one idiom covers both sides. omitempty makes a
+	// roster-only fact's encoding byte-distinguishable from a rotation's, and
+	// the pointer is inside the admission digest, so presence itself is signed.
+	//
+	// Appended LAST, matching the convention every other omitempty field on
+	// committed state follows (MembershipFactContent is not committed state, so
+	// there is no re-encode constraint here; the position only has to be
+	// stable).
+	Mint *MintBundle `json:"mint,omitempty"`
 }
 
 // BuildMembershipFactEvent builds a signed kind-1453 membership fact. The
@@ -418,6 +553,12 @@ func ParseMembershipFact(ev *Event, roster map[string]ValidatorKey) (*Membership
 	if err := c.checkFrostPublic(); err != nil {
 		return nil, err
 	}
+	// The optional mint ROTATION is validated BEFORE the approvals, so a
+	// malformed mint is named as such rather than surfacing as an approval
+	// failure. Skipped entirely when the fact says nothing about the mint.
+	if err := c.checkMint(); err != nil {
+		return nil, err
+	}
 	if err := c.checkApprovals(roster); err != nil {
 		return nil, err
 	}
@@ -453,7 +594,46 @@ func (c *MembershipFactContent) checkPayload() error {
 	if err := c.checkMembers(); err != nil {
 		return err
 	}
-	return c.checkFrostPublic()
+	if err := c.checkFrostPublic(); err != nil {
+		return err
+	}
+	// The operator CLI refuses a malformed mint ROTATION before anyone signs
+	// it, so a payload the chain will refuse does not cost every operator a
+	// signature round.
+	return c.checkMint()
+}
+
+// checkMint validates the fact's OPTIONAL mint bundle -- the explicit rotation
+// signal. It is a PURE function of the payload (nothing about it needs
+// committed state), so both the operator CLI (checkPayload) and the chain
+// (ParseMembershipFact) call it, and neither can drift from the other. A nil
+// bundle is not a rotation and is accepted untouched.
+//
+// The RULES live in MintBundle.validate -- the SAME validator the cohort
+// resolver (mintBundleFor) applies -- so a bundle the chain will resolve is
+// exactly a bundle a rotation may commit. This adds the ONE rule the resolver
+// must not impose: CANONICITY. A fact is the only place a mint URL enters the
+// chain from the network, so a non-canonical spelling (a trailing slash) is
+// refused HERE, before it is committed; the resolver reads a URL the chain has
+// already committed verbatim (a genesis `-mint .../`), and refusing to
+// re-normalise it there is what keeps that chain usable.
+//
+// WHAT IT DELIBERATELY DOES NOT CHECK: that the keyset belongs to the mint,
+// that the mint advertises NUT-10/NUT-11, that the keys match the keyset id.
+// All three are NETWORK facts and cannot enter a deterministic transition
+// (mintcaps.go); the startup gate is what makes them operational facts, and
+// the runbook states the residual risk.
+func (c *MembershipFactContent) checkMint() error {
+	if c.Mint == nil {
+		return nil
+	}
+	if err := c.Mint.validate(); err != nil {
+		return fmt.Errorf("%w: %v", ErrMembershipBadMint, err)
+	}
+	if normalizeMint(c.Mint.MintURL) != c.Mint.MintURL {
+		return fmt.Errorf("%w: mint url %q is not a canonical mint url", ErrMembershipBadMint, c.Mint.MintURL)
+	}
+	return nil
 }
 
 // checkMembers enforces the member list and the threshold arithmetic: 64
@@ -639,15 +819,17 @@ func (c *MembershipFactContent) checkApprovals(roster map[string]ValidatorKey) e
 		}
 		if !schnorrVerifyHash(digest, a.Pubkey, a.Sig) {
 			// NAME THE MIXED-VERSION CASE. A signature that does not verify
-			// over THIS coverage may still verify over the PRE-fipsNpub
-			// coverage -- which is not a bad signature but a validator on an
-			// older binary. Compute the legacy digest only to SAY SO; it is
-			// never an acceptance path, and a signature over it is REFUSED
-			// (review §1/M6: the coverage change must be detectable, not
-			// silent). See legacyAdmissionDigest.
-			if legacy, lerr := c.legacyAdmissionDigest(); lerr == nil && schnorrVerifyHash(legacy, a.Pubkey, a.Sig) {
-				return fmt.Errorf("%w: approval from %s was made over the %s admission digest (coverage without fipsNpub); this node requires %s, so a validator is running an older binary and the round must be re-run (request %s)",
-					ErrMembershipApprovalDigestVersion, a.Pubkey, legacyMembershipApprovalDomain, membershipApprovalDomain, c.RequestID)
+			// over THIS coverage may still verify over an OLDER coverage --
+			// which is not a bad signature but a validator on an older binary.
+			// The older digests are computed only to SAY SO, newest first so
+			// the message names the binary most likely in play; they are never
+			// an acceptance path, and a signature over one is REFUSED (review
+			// §1/M6: the coverage change must be detectable, not silent).
+			for _, l := range c.legacyApprovalDigests() {
+				if schnorrVerifyHash(l.Digest, a.Pubkey, a.Sig) {
+					return fmt.Errorf("%w: approval from %s was made over the %s admission digest; this node requires %s, so a validator is running an older binary and the round must be re-run (request %s)",
+						ErrMembershipApprovalDigestVersion, a.Pubkey, l.Tag, membershipApprovalDomain, c.RequestID)
+				}
 			}
 			return fmt.Errorf("%w: %s did not sign this admission (request %s)", ErrMembershipApprovalIncomplete, a.Pubkey, c.RequestID)
 		}
@@ -816,16 +998,46 @@ func (s *State) applyMembershipFact(ev *Event, env membershipEnv) error {
 
 // applyMembership writes the new cohort, in the order the handover pins:
 //
-//  1. materialise the PRE-CHANGE set as a durable Cohorts entry (Item 1 rule
-//  3. -- idempotent by key, so a chain `arena init` already gave cohort-1
+//  1. read the mint bundle the new cohort will carry -- the fact's own ROTATION
+//     when it names one, else the bundle the chain is on NOW (inheritance);
+//  2. materialise the PRE-CHANGE set as a durable Cohorts entry (Item 1 rule 3)
+//     -- idempotent by key, so a chain `arena init` already gave cohort-1
 //     reuses it instead of appending a second entry with the same key;
-//  2. append the new cohort, Max = len(Members), CreatedH = the fact's anchor;
-//  3. repoint the top-level fields at it.
+//  3. append the new cohort, Max = len(Members), CreatedH = the fact's anchor,
+//     Mint = the bundle from step 1;
+//  4. repoint the top-level fields at it -- including the mint, but ONLY when
+//     the fact named one.
 //
 // It never removes or rewrites a Cohorts entry: the list is the durable history
 // and the top-level fields are the current set.
+//
+// ORDERING IS THE WHOLE COMPOSITION. The bundle is read BEFORE
+// MaterialiseLegacyCohort freezes the pre-change set: repointing first would
+// capture the NEW mint into cohort-1, which is the exact defect D1 removes, one
+// level up. And the repoint happens only for a fact that NAMED a mint, so a
+// roster-only fact inherits the mint and cannot move it at all.
+//
+// The fact's own bundle was already validated (checkMint, reached through
+// membershipCheck) before this function is called, so a rotation that reaches
+// here is well formed; a REFUSED fact never reaches here and leaves Params
+// byte-identical.
 func (s *State) applyMembership(c *MembershipFactContent) error {
 	anchorH := c.Height
+	// Step 1: the new cohort's mint bundle. A non-nil c.Mint is an explicit
+	// rotation; nil is "the mint is UNCHANGED" and the new cohort inherits the
+	// bundle the chain is on now. A chain whose committed mint cannot be
+	// resolved is refused with ErrCohortNoMint -- fail closed, never a cohort
+	// that cannot settle.
+	var bundle MintBundle
+	if c.Mint != nil {
+		bundle = *c.Mint
+	} else {
+		b, err := s.Params.currentMintBundle()
+		if err != nil {
+			return fmt.Errorf("%w: the chain's committed mint cannot be inherited: %v", ErrCohortNoMint, err)
+		}
+		bundle = b
+	}
 	// Lineage (spec Item 7): the digest of the Params this transition
 	// SUPERSEDES. It is taken BEFORE anything here mutates state -- before
 	// MaterialiseLegacyCohort appends the legacy entry and before the top-level
@@ -858,6 +1070,7 @@ func (s *State) applyMembership(c *MembershipFactContent) error {
 		GroupKey:    c.GroupKey,
 		FrostPublic: c.FrostPublic,
 		CreatedH:    anchorH,
+		Mint:        &bundle,
 	})
 	// The repoint. PrevParamsVersion is written in the SAME transition that
 	// moves GroupKey, and it names the state left behind -- never the new one.
@@ -867,5 +1080,13 @@ func (s *State) applyMembership(c *MembershipFactContent) error {
 	s.Params.Threshold = c.Threshold
 	s.Params.Validators = members
 	s.Params.ValidatorNames = names
+	if c.Mint != nil {
+		// A ROTATION moves the committed mint for NEW work only. The old
+		// cohorts keep their own bundle, so every committed escrow still
+		// resolves the mint it was admitted under; only the top-level fields
+		// -- read solely by new bids (currentMintBundle) and new creates
+		// (checkCreateMintAndRelays) -- move.
+		s.repointMint(bundle)
+	}
 	return nil
 }

@@ -168,10 +168,19 @@ func (e *mintSwapError) Error() string {
 	return fmt.Sprintf("mint swap at %s refused: HTTP %d: %s", e.Mint, e.Status, body)
 }
 
-func committedMint(st *State) (string, error) {
-	mint := strings.TrimRight(st.Params.MintURL, "/")
+// committedMint resolves the mint a COMMITTED bid settles at: the mint bundle of
+// the bid's OWN cohort (ResolveBidCohort -> mintBundleFor), normalised exactly
+// as before. There is deliberately NO fallback to the top-level Params.MintURL:
+// after a repoint that names a different cohort, so the fallback would move the
+// escrow to a mint that does not custody it -- the defect D1 exists to remove.
+func committedMint(st *State, bid *Bid) (string, error) {
+	m, err := st.Params.bidMint(bid)
+	if err != nil {
+		return "", err
+	}
+	mint := strings.TrimRight(m.MintURL, "/")
 	if mint == "" {
-		return "", errors.New("no committed mint")
+		return "", fmt.Errorf("%w: the bid's cohort names no mint url", ErrCohortNoMint)
 	}
 	return mint, nil
 }
@@ -181,7 +190,7 @@ func (x *mintExecutor) Execute(ctx context.Context, st *State, bid *Bid, outcome
 	if err != nil {
 		return err
 	}
-	mint, err := committedMint(st)
+	mint, err := committedMint(st, bid)
 	if err != nil {
 		return err
 	}
@@ -205,7 +214,13 @@ func (x *mintExecutor) Execute(ctx context.Context, st *State, bid *Bid, outcome
 	}
 	// The move is done once every output unblinds and its DLEQ checks out.
 	// The mint has already answered, so a failure here is not retried.
-	if _, err = unblindCommittedOutputs(st.Params, template, outs, sigs); err != nil {
+	// Unblinding uses the BID'S OWN cohort's keyset keys, so the unblinded
+	// proofs are checked against the keyset the mint actually signed under.
+	bundle, err := st.Params.bidMint(bid)
+	if err != nil {
+		return fmt.Errorf("%w: %v", errUnresolved, err)
+	}
+	if _, err = unblindCommittedOutputs(bundle, template, outs, sigs); err != nil {
 		return fmt.Errorf("%w: %v", errUnresolved, err)
 	}
 	return nil
@@ -216,7 +231,7 @@ func (x *mintExecutor) Check(ctx context.Context, st *State, bid *Bid, outcome s
 	if err != nil {
 		return escrowUnspent, err
 	}
-	mint, err := committedMint(st)
+	mint, err := committedMint(st, bid)
 	if err != nil {
 		return escrowUnspent, err
 	}
@@ -234,7 +249,11 @@ func (x *mintExecutor) Check(ctx context.Context, st *State, bid *Bid, outcome s
 	if err != nil {
 		return escrowUnspent, err
 	}
-	if _, err := unblindCommittedOutputs(st.Params, template, outs, sigs); err != nil {
+	bundle, err := st.Params.bidMint(bid)
+	if err != nil {
+		return escrowUnspent, err
+	}
+	if _, err := unblindCommittedOutputs(bundle, template, outs, sigs); err != nil {
 		return escrowElsewhere, nil
 	}
 	return escrowCompleted, nil
@@ -359,8 +378,10 @@ func (x *mintExecutor) restore(ctx context.Context, mint string, outs []SignOutp
 }
 
 // unblindCommittedOutputs turns the mint's answer into proofs: C = C_ - r*A
-// with the committed template's own r, each checked by its NUT-12 DLEQ.
-func unblindCommittedOutputs(p Params, template sigAllSignedTemplate, outs []SignOutput, sigs []mintBlindSig) ([]Proof, error) {
+// with the committed template's own r, each checked by its NUT-12 DLEQ. The
+// denomination keys are the BID'S OWN cohort's bundle (m), never the live
+// top-level keys.
+func unblindCommittedOutputs(m MintBundle, template sigAllSignedTemplate, outs []SignOutput, sigs []mintBlindSig) ([]Proof, error) {
 	if len(sigs) != len(outs) || len(template.Outputs) != len(outs) {
 		return nil, errors.New("mint answer does not match the committed outputs")
 	}
@@ -370,7 +391,7 @@ func unblindCommittedOutputs(p Params, template sigAllSignedTemplate, outs []Sig
 		if bs.Amount != o.Amount || bs.ID != o.ID || bs.DLEQ == nil {
 			return nil, errors.New("mint answer does not match the committed outputs")
 		}
-		A, err := parsePub(p.Keys[strconv.FormatInt(o.Amount, 10)])
+		A, err := parsePub(m.Keys[strconv.FormatInt(o.Amount, 10)])
 		if err != nil {
 			return nil, fmt.Errorf("keyset key for %d: %w", o.Amount, err)
 		}

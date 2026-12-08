@@ -154,7 +154,7 @@ func item8Coordinator(app *App, sk *btcec.PrivateKey, tbl *meshPeerTable) *relea
 // given ORDER (which is the order the round addresses them in), and makes it the
 // chain-level roster too — the shape a chain has before it repoints.
 func item8CohortFor(app *App, id string, threshold int, members []ValidatorKey, gk string, pkp json.RawMessage) Cohort {
-	c := Cohort{ID: id, Members: members, Threshold: threshold, Max: len(members), GroupKey: gk, FrostPublic: pkp, CreatedH: 5}
+	c := Cohort{ID: id, Members: members, Threshold: threshold, Max: len(members), GroupKey: gk, FrostPublic: pkp, CreatedH: 5, Mint: mintBundleOf(app.st.Params)}
 	app.st.Params.GroupKey = gk
 	app.st.Params.Threshold = threshold
 	app.st.Params.FrostPublic = pkp
@@ -401,8 +401,8 @@ func TestItem8Acc3MemberWithNoAddressFailsByName(t *testing.T) {
 func TestItem8Acc4MalformedEntryAndUnknownIdentityRefusedByName(t *testing.T) {
 	// (a) malformed entries, each refused with its own token quoted.
 	bad := []string{
-		"127.0.0.1",                   // no port
-		"not-a-pubkey@127.0.0.1:7101", // identity is not hex
+		"127.0.0.1",                                  // no port
+		"not-a-pubkey@127.0.0.1:7101",                // identity is not hex
 		strings.Repeat("ab", 31) + "@127.0.0.1:7101", // identity is 62 hex, not a 32-byte key
 		strings.Repeat("ab", 32) + "@nonsense",       // no host:port
 		strings.Repeat("ab", 32) + "@:7101",          // no host
@@ -504,7 +504,7 @@ func TestItem8Acc4MalformedEntryAndUnknownIdentityRefusedByName(t *testing.T) {
 	app2.st.Params.Cohorts = append(app2.st.Params.Cohorts, Cohort{
 		ID: "cohort-2", Members: append(append([]ValidatorKey{}, old...),
 			ValidatorKey{Pubkey: stranger, Name: "v3", Index: 3}),
-		Threshold: 2, Max: 3, GroupKey: gk, CreatedH: 50,
+		Threshold: 2, Max: 3, GroupKey: gk, CreatedH: 50, Mint: mintBundleOf(app2.st.Params),
 	})
 	app2.st.Bids[bid2.ID].Cohort = "cohort-1"
 	item3WriteShare(t, p1.home, "cohort-1", gk, keys[0])

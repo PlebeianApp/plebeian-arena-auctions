@@ -19,19 +19,21 @@ package main
 //	    FinalizeBlock looks at them. Its only binding is operator discipline.
 //
 //	round 2 (`arena joindigest` / `arena joinsign`)
-//	    a BIP-340 signature over SHA-256("arena.membership.approval.v2" ||
+//	    a BIP-340 signature over SHA-256("arena.membership.approval.v3" ||
 //	    admission JSON), which covers the cohort id, the members in declared
 //	    order (each member INCLUDING its committed fipsNpub), threshold, max,
-//	    GROUP KEY, frostPublic and request id -- values
+//	    GROUP KEY, frostPublic, request id and -- when the fact rotates it --
+//	    the mint bundle -- values
 //	    that do not exist until the ceremony has run. This is the set the
 //	    membership fact carries, and the chain refuses a fact carrying anything
 //	    else (`membership_approval_incomplete: … did not sign this admission`).
 //
-//	    THE TAG IS VERSIONED: it is `v2` because the covered byte set gained
-//	    `fipsNpub` (ValidatorKey). Bumping it changed every digest, so any
-//	    in-flight round must be re-run. A round signed under the old `v1` tag is
-//	    refused BY NAME (`membership_approval_digest_version`) rather than as an
-//	    opaque signature mismatch, so a mixed-version round says why.
+//	    THE TAG IS VERSIONED: it is `v3` because the covered byte set gained the
+//	    optional mint bundle (after `fipsNpub`, which made it `v2`). Bumping it
+//	    changed every digest, so any in-flight round must be re-run. A round
+//	    signed under an older tag (`v2`, `v1`) is refused BY NAME
+//	    (`membership_approval_digest_version`) rather than as an opaque
+//	    signature mismatch, so a mixed-version round says why.
 //
 // The two are not interchangeable, and `arena joinfact` refuses a round-1
 // signature by name (ErrJoinApprovalNotOverAdmission) instead of submitting a
@@ -374,7 +376,7 @@ func runJoinDigest(opts joinDigestOpts, out io.Writer) error {
 	fmt.Fprintf(out, "admission digest: %s\n", hex.EncodeToString(digest))
 	fmt.Fprintf(out, "cohort: %s\n", c.CohortID)
 	fmt.Fprintf(out, "request: %s\n", c.RequestID)
-	fmt.Fprintf(out, "covers: schema, cohortId, members (declared order), threshold, max, groupKey, frostPublic, requestId\n")
+	fmt.Fprintf(out, "covers: schema, cohortId, members (declared order), threshold, max, groupKey, frostPublic, requestId, and the mint bundle when the fact rotates it\n")
 	fmt.Fprintf(out, "excludes: height and blockHash (the submitter chooses the anchor after the round)\n")
 	fmt.Fprintf(out, "Every validator must print this SAME digest; compare it across hosts before signing.\n")
 	return nil
@@ -469,11 +471,13 @@ func runJoinFact(opts joinFactOpts, out io.Writer, submitter Submitter) error {
 			// A MIXED-VERSION ROUND is refused BY NAME here too, so the
 			// operator gets the version signal at the EARLIEST point instead
 			// of being sent to look for a round-1/round-2 mix-up that is not
-			// there. The legacy digest is computed only to name the cause;
-			// nothing over it is ever accepted. See membershipfact.go.
-			if legacy, lerr := c.legacyAdmissionDigest(); lerr == nil && schnorrVerifyHash(legacy, a.Pubkey, a.Sig) {
-				return fmt.Errorf("%w: %s signed the %s admission digest; this build signs and checks %s, so a validator is running an older binary and the round must be re-run",
-					ErrMembershipApprovalDigestVersion, a.Pubkey, legacyMembershipApprovalDomain, membershipApprovalDomain)
+			// there. The older digests are computed only to name the cause;
+			// nothing over one is ever accepted. See membershipfact.go.
+			for _, l := range c.legacyApprovalDigests() {
+				if schnorrVerifyHash(l.Digest, a.Pubkey, a.Sig) {
+					return fmt.Errorf("%w: %s signed the %s admission digest; this build signs and checks %s, so a validator is running an older binary and the round must be re-run",
+						ErrMembershipApprovalDigestVersion, a.Pubkey, l.Tag, membershipApprovalDomain)
+				}
 			}
 			return fmt.Errorf("%w: %s's signature does not verify over the admission digest %x; "+
 				"round 1 approves the request (arena joinapprove) and round 2 signs this admission (arena joinsign)",

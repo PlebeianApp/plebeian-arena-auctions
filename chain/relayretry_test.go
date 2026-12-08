@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -574,5 +575,32 @@ func TestRPCSubmitterFanOut(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "CheckTx rejected:") {
 		t.Fatalf("terminal error %q lost the CheckTx text", err)
+	}
+}
+
+// TestSubmitEventFansOutToEveryEndpoint is the regression guard for the loop's
+// `continue` (relaysubmit.go): an endpoint AFTER the first acceptance must still
+// be dialled.  `arena join` depends on fan-out-to-every -- a short-circuit would
+// leave the fact out of the proposer's mempool when the first -rpc endpoint is a
+// live non-proposer, so the anchor could go stale.  The second endpoint refuses
+// fast (terminal), so the assertion is about dialling, not about a timeout.
+func TestSubmitEventFansOutToEveryEndpoint(t *testing.T) {
+	accept, acceptHits := fakeRPCServer(t, `{"result":{"code":0,"log":"","hash":"CAFE"}}`)
+	terminal, terminalHits := fakeRPCServer(t, `{"result":{"code":1,"log":"invalid signature"}}`)
+	event := signedCreate(t, nostr.GeneratePrivateKey(), "Fan out to every", 1_800_000_910)
+	wire := toChainEvent(&event)
+
+	result, err := RPCSubmitter{URLs: []string{accept.URL, terminal.URL}, Timeout: 5 * time.Second}.SubmitEvent(context.Background(), wire)
+	if err != nil {
+		t.Fatalf("fan-out with one acceptor: %v", err)
+	}
+	if result.TxHash != "CAFE" {
+		t.Fatalf("hash = %q, want the acceptor's CAFE", result.TxHash)
+	}
+	if got := atomic.LoadInt32(acceptHits); got != 1 {
+		t.Fatalf("first endpoint hits = %d, want 1", got)
+	}
+	if got := atomic.LoadInt32(terminalHits); got != 1 {
+		t.Fatalf("the endpoint AFTER the first acceptance was dialled %d times, want 1: the loop must not short-circuit", got)
 	}
 }

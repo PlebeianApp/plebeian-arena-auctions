@@ -371,8 +371,8 @@ func sigAllOutputRecipient(secret string) (string, error) {
 // keyset's pinned denominations. The mint can only sign those, so an output of
 // any other amount could never settle -- it would be admitted and then strand
 // the escrow (the "denomination defect").
-func sigAllAmountPinned(amount int64, params Params) error {
-	if _, ok := params.Keys[fmt.Sprint(amount)]; !ok {
+func sigAllAmountPinned(amount int64, m MintBundle) error {
+	if _, ok := m.Keys[fmt.Sprint(amount)]; !ok {
 		return fmt.Errorf("amount %d is not a pinned keyset denomination", amount)
 	}
 	return nil
@@ -445,14 +445,14 @@ func verifySigAllBidderSignature(spendPublicKey, digestHex, signatureHex string)
 // An output that re-locks the escrow to the committee key is refused FIRST and
 // by name: it is forbidden outright (spec section 4), not merely a wrong
 // destination, because it would leave the committee able to spend alone.
-func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params, position int64, alreadyPaid map[string]int64) error {
+func verifySigAllBidTemplates(au *Auction, content *BidContent, terms escrowTerms, position int64, alreadyPaid map[string]int64) error {
 	if content.OutcomeTemplates == nil {
 		return errors.New("sigall bid must publish outcome_templates carrying the bidder's pre-signed settle and refund templates")
 	}
 	if len(content.Proofs) == 0 {
 		return errors.New("sigall bid publishes outcome_templates but carries no proofs for them to spend")
 	}
-	if params.KeysetID == "" {
+	if terms.Mint.KeysetID == "" {
 		return errors.New("sigall bid: the network pinned no mint keyset for the templates' outputs")
 	}
 	if !isCompressedPub(au.SellerWallet) {
@@ -492,14 +492,14 @@ func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params, p
 			// generic amount check so an omitting, adding, reordering or
 			// repricing template is refused by its own name. The mint knows
 			// nothing about V4V -- this is the protocol rule (spec §6/§1.3).
-			floor := keysetDustFloor(params.InputFeePpk)
-			if err := settleMatchesSplit(au, position, content.Amount, alreadyPaid, floor, template, params.KeysetID, params.Keys); err != nil {
+			floor := keysetDustFloor(terms.Mint.InputFeePpk)
+			if err := settleMatchesSplit(au, position, content.Amount, alreadyPaid, floor, template, terms.Mint.KeysetID, terms.Mint.Keys); err != nil {
 				return err
 			}
 			// Every split output is held to the same strict destination parser
 			// as a single-destination settle: the committed row's recipient is
 			// the only key that may appear, in the one canonical shape.
-			expected, err := splitSats(au.SellerWallet, au.V4VSplit, position, content.Amount, alreadyPaid, floor, params.Keys)
+			expected, err := splitSats(au.SellerWallet, au.V4VSplit, position, content.Amount, alreadyPaid, floor, terms.Mint.Keys)
 			if err != nil {
 				return fmt.Errorf("sigall settle template: %w", err)
 			}
@@ -507,10 +507,10 @@ func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params, p
 				return errors.New("sigall settle outputs do not match the committed v4v split")
 			}
 			for index, out := range template.Outputs {
-				if err := sigAllAmountPinned(out.Amount, params); err != nil {
+				if err := sigAllAmountPinned(out.Amount, terms.Mint); err != nil {
 					return fmt.Errorf("sigall %s output %d: %w", e.name, index, err)
 				}
-				if sigAllOutputIsEscrowRelock(out.Secret, params.GroupKey) {
+				if sigAllOutputIsEscrowRelock(out.Secret, terms.Cohort.GroupKey) {
 					return fmt.Errorf("sigall %s output %d re-locks the escrow to the committee key, which is forbidden", e.name, index)
 				}
 				if err := strictTemplateOutput(out.Secret, expected[index].Recipient); err != nil {
@@ -525,15 +525,15 @@ func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params, p
 				if out.Amount <= 0 {
 					return fmt.Errorf("sigall %s output %d has no positive amount", e.name, index)
 				}
-				if err := sigAllAmountPinned(out.Amount, params); err != nil {
+				if err := sigAllAmountPinned(out.Amount, terms.Mint); err != nil {
 					return fmt.Errorf("sigall %s output %d: %w", e.name, index, err)
 				}
 				if out.Amount > (1<<62)-total {
 					return fmt.Errorf("sigall %s output amounts overflow", e.name)
 				}
 				total += out.Amount
-				if out.ID != params.KeysetID {
-					return fmt.Errorf("sigall %s output %d names keyset %q, not the pinned %q", e.name, index, out.ID, params.KeysetID)
+				if out.ID != terms.Mint.KeysetID {
+					return fmt.Errorf("sigall %s output %d names keyset %q, not the pinned %q", e.name, index, out.ID, terms.Mint.KeysetID)
 				}
 			}
 			if total != content.Amount {
@@ -545,7 +545,7 @@ func verifySigAllBidTemplates(au *Auction, content *BidContent, params Params, p
 			// must not pay a committed V4V split row (refunds stay bidder-only,
 			// spec §6).
 			for index, out := range template.Outputs {
-				if sigAllOutputIsEscrowRelock(out.Secret, params.GroupKey) {
+				if sigAllOutputIsEscrowRelock(out.Secret, terms.Cohort.GroupKey) {
 					return fmt.Errorf("sigall %s output %d re-locks the escrow to the committee key, which is forbidden", e.name, index)
 				}
 				// Parse the shape once, then apply the refund-specific check on

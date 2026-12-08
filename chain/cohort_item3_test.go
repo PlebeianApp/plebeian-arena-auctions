@@ -255,7 +255,7 @@ func TestItem3Acc1Acc2TwoCohortsNoRestart(t *testing.T) {
 	// cohort-1 is a durable 2-of-2 entry; the bid is bound to it.
 	app.st.Params.Cohorts = []Cohort{{
 		ID: "cohort-1", Members: []ValidatorKey{{Pubkey: p1.pub, Name: "v1", Index: 1}, {Pubkey: p2.pub, Name: "v2", Index: 2}},
-		Threshold: 2, Max: 2, GroupKey: gkA, FrostPublic: pkpA, CreatedH: 5,
+		Threshold: 2, Max: 2, GroupKey: gkA, FrostPublic: pkpA, CreatedH: 5, Mint: mintBundleOf(app.st.Params),
 	}}
 	app.st.Bids[bidEv.ID].Cohort = "cohort-1"
 
@@ -287,7 +287,7 @@ func TestItem3Acc1Acc2TwoCohortsNoRestart(t *testing.T) {
 	// Its share is written to disk only now, exactly as `arena dkg` would.
 	app.st.Params.Cohorts = append(app.st.Params.Cohorts, Cohort{
 		ID: "cohort-2", Members: []ValidatorKey{{Pubkey: p1.pub, Name: "v1", Index: 1}, {Pubkey: p2.pub, Name: "v2", Index: 2}},
-		Threshold: 2, Max: 2, GroupKey: gkB, FrostPublic: pkpB, CreatedH: 100,
+		Threshold: 2, Max: 2, GroupKey: gkB, FrostPublic: pkpB, CreatedH: 100, Mint: mintBundleOf(app.st.Params),
 	})
 	app.st.Bids[bidEv.ID].Cohort = "cohort-2"
 	item3WriteShare(t, p1.home, "cohort-2", gkB, keysB[0])
@@ -330,10 +330,14 @@ func TestItem3Acc3SingleCohortEquivalence(t *testing.T) {
 
 	// A new bid on a cohort-less chain carries NO cohort field, so a bid's
 	// committed encoding is byte-identical to one that predates the field.
-	if got := p.bidCohortStamp(); got != "" {
-		t.Fatalf("a cohort-less chain must stamp no cohort, got %q", got)
+	stamp, err := p.bidCohortStamp()
+	if err != nil {
+		t.Fatalf("a cohort-less chain must stamp no cohort, got error %v", err)
 	}
-	b := &Bid{ID: "x", Cohort: p.bidCohortStamp()}
+	if stamp != "" {
+		t.Fatalf("a cohort-less chain must stamp no cohort, got %q", stamp)
+	}
+	b := &Bid{ID: "x", Cohort: stamp}
 	raw, err := json.Marshal(b)
 	if err != nil {
 		t.Fatal(err)
@@ -352,8 +356,8 @@ func TestItem3BidStampFollowsTheCurrentCohort(t *testing.T) {
 		ID: legacyCohortID, Members: p.Validators, Threshold: p.Threshold,
 		Max: len(p.Validators), GroupKey: oldKey, FrostPublic: p.FrostPublic,
 	}}
-	if got := p.bidCohortStamp(); got != legacyCohortID {
-		t.Fatalf("stamp on a single-cohort chain = %q, want %q", got, legacyCohortID)
+	if got, err := p.bidCohortStamp(); err != nil || got != legacyCohortID {
+		t.Fatalf("stamp on a single-cohort chain = %q, %v; want %q", got, err, legacyCohortID)
 	}
 	// A repoint makes the top-level fields the NEW cohort.
 	newKey := "02" + strings.Repeat("77", 32)
@@ -361,8 +365,8 @@ func TestItem3BidStampFollowsTheCurrentCohort(t *testing.T) {
 	p.Cohorts = append(p.Cohorts, Cohort{
 		ID: "cohort-2", Members: p.Validators[:2], Threshold: 2, Max: 2, GroupKey: newKey,
 	})
-	if got := p.bidCohortStamp(); got != "cohort-2" {
-		t.Fatalf("stamp after a repoint = %q, want cohort-2 (a new lot binds to the newest cohort)", got)
+	if got, err := p.bidCohortStamp(); err != nil || got != "cohort-2" {
+		t.Fatalf("stamp after a repoint = %q, %v; want cohort-2 (a new lot binds to the newest cohort)", got, err)
 	}
 }
 
@@ -505,7 +509,7 @@ func TestItem3AggregateMustVerifyUnderTheCohortKey(t *testing.T) {
 	app.st.Params.GroupKey = chainKey
 	app.st.Params.Cohorts = []Cohort{{
 		ID: "cohort-1", Members: []ValidatorKey{{Pubkey: mePub, Name: "v1", Index: 1}, {Pubkey: otherPub, Name: "v2", Index: 2}},
-		Threshold: 2, Max: 2, GroupKey: cohortKey,
+		Threshold: 2, Max: 2, GroupKey: cohortKey, Mint: mintBundleOf(app.st.Params),
 	}}
 	app.st.Bids[ev.ID].Cohort = "cohort-1"
 	finalize(t, app, 12, tNow+2)

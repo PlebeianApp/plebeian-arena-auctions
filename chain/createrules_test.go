@@ -29,7 +29,7 @@ import (
 // so a case can vary exactly one keep-out dimension.
 func createRuleState() *State {
 	s := newState()
-	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr}
+	s.Params = Params{MinDurationSec: 20, MaxDurationSec: 259200, MinWindowSec: 60, MaxWindowSec: 900, MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys()}
 	return s
 }
 

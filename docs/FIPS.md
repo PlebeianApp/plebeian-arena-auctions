@@ -28,9 +28,12 @@ RPC is an HTTP surface and must name one interface. Both are validated by
 
 `arena init -p2p-hosts <h1,h2,...>` writes each `peers.txt` with the named hosts
 (positional, one per validator; default `127.0.0.1`), so a validator on another
-machine is dialled at its own address. The relay-ingest fan-out is derived from
-the chain's validator set; on separate machines `arena node -rpc-peers
-http://h1:26657,http://h2:26667,...` names each validator's RPC endpoint.
+machine is dialled at its own address. The relay ingest submits to the node's
+**own** CometBFT RPC (derived from `-rpc-listen`), and the tx reaches the current
+proposer over CometBFT's p2p mempool gossip: **no RPC is opened to peers, and
+none should be.** There is no `-rpc-peers` flag. On separate machines the
+requirement is that the **p2p mesh is connected** — bind `-p2p-listen` to the
+node's FIPS/private address and leave `-rpc-listen` at its loopback default.
 
 **What is still missing:** there is no state-sync or snapshot transfer. A
 validator joining an **already-running** chain cannot bootstrap its app state or

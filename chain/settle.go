@@ -101,7 +101,12 @@ func (s *State) v4vLegContext(au *Auction, bid *Bid) (int64, map[string]int64) {
 // with a split, otherwise the single committed key (the seller payout key for
 // settle, the bidder's wallet key for refund). It is the single source the
 // signing policy compares against.
-func (s *State) settlementDestinations(bid *Bid, outcome string) ([]string, error) {
+//
+// The v4v dust floor and the denomination keys come from the bid's OWN cohort's
+// mint bundle (terms), never the live top-level fields: the bidder's pre-signed
+// template was built against the fee in force when the bid was admitted, so a
+// later fee rotation must not re-judge it under a different floor.
+func (s *State) settlementDestinations(terms escrowTerms, bid *Bid, outcome string) ([]string, error) {
 	au := s.Auctions[bid.Auction]
 	if au == nil {
 		return nil, errors.New("unknown auction")
@@ -115,7 +120,7 @@ func (s *State) settlementDestinations(bid *Bid, outcome string) ([]string, erro
 	case "settle":
 		if len(au.V4VSplit) > 0 {
 			position, paid := s.v4vLegContext(au, bid)
-			rows, err := splitSats(au.SellerWallet, au.V4VSplit, position, bid.Amount, paid, keysetDustFloor(s.Params.InputFeePpk), s.Params.Keys)
+			rows, err := splitSats(au.SellerWallet, au.V4VSplit, position, bid.Amount, paid, keysetDustFloor(terms.Mint.InputFeePpk), terms.Mint.Keys)
 			if err != nil {
 				return nil, fmt.Errorf("sigall settle template: %w", err)
 			}
@@ -143,6 +148,12 @@ func (s *State) settlementDestinations(bid *Bid, outcome string) ([]string, erro
 // P2PK shape, locked to the destination committed on chain for that index, at a
 // denomination the mint can sign. A validator never signs a template it would
 // not have admitted.
+//
+// The keyset, the denominations and the dust floor are the bid's OWN cohort's
+// (escrowTermsFor), never the live top-level fields: after a repoint those name
+// a different cohort, and judging a committed template against them would
+// strand the escrow. A bid whose cohort cannot be resolved (unknown, or
+// carrying no mint) is refused by name here, before any signature is produced.
 func (s *State) settlementOutputs(bid *Bid, outcome string) (sigAllSignedTemplate, []SignOutput, error) {
 	template, err := sigAllTemplateNamed(bid.OutcomeTemplates, outcome)
 	if err != nil {
@@ -155,7 +166,11 @@ func (s *State) settlementOutputs(bid *Bid, outcome string) (sigAllSignedTemplat
 	if len(outs) == 0 {
 		return sigAllSignedTemplate{}, nil, errors.New("committed template has no outputs")
 	}
-	destinations, err := s.settlementDestinations(bid, outcome)
+	terms, err := s.Params.escrowTermsFor(bid)
+	if err != nil {
+		return sigAllSignedTemplate{}, nil, err
+	}
+	destinations, err := s.settlementDestinations(terms, bid, outcome)
 	if err != nil {
 		return sigAllSignedTemplate{}, nil, err
 	}
@@ -163,10 +178,10 @@ func (s *State) settlementOutputs(bid *Bid, outcome string) (sigAllSignedTemplat
 		return sigAllSignedTemplate{}, nil, errors.New("committed v4v split does not match the committed template's outputs")
 	}
 	for index, out := range template.Outputs {
-		if out.ID != s.Params.KeysetID {
-			return sigAllSignedTemplate{}, nil, fmt.Errorf("sigall %s output %d names keyset %q, not the pinned %q", outcome, index, out.ID, s.Params.KeysetID)
+		if out.ID != terms.Mint.KeysetID {
+			return sigAllSignedTemplate{}, nil, fmt.Errorf("sigall %s output %d names keyset %q, not the pinned %q", outcome, index, out.ID, terms.Mint.KeysetID)
 		}
-		if err := sigAllAmountPinned(out.Amount, s.Params); err != nil {
+		if err := sigAllAmountPinned(out.Amount, terms.Mint); err != nil {
 			return sigAllSignedTemplate{}, nil, fmt.Errorf("sigall %s output %d: %w", outcome, index, err)
 		}
 		dest := destinations[0]

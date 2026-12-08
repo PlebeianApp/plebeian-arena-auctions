@@ -1121,6 +1121,9 @@ func TestItem2ValidFactOnGenesisCohortStateReusesTheEntry(t *testing.T) {
 		ID: legacyCohortID, Members: f.roster, Threshold: 2, Max: len(f.roster),
 		GroupKey: oldKey, FrostPublic: f.state.Params.FrostPublic, CreatedH: 0,
 	}}
+	// `arena init` writes cohort-1 WITH the mint bundle, so the fixture mirrors
+	// the top-level bundle into the entry exactly as the genesis writer does.
+	f.state.Params = withCohortMint(f.state.Params)
 	ev, c := f.fact(t, nil)
 	withSeam(t, f.lookup())
 	if err := f.state.applyMembershipFact(ev, f.env()); err != nil {

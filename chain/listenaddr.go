@@ -17,7 +17,6 @@ package main
 import (
 	"fmt"
 	"net"
-	"net/url"
 	"strconv"
 	"strings"
 )
@@ -87,51 +86,21 @@ func splitListen(raw string) (host, port string, err error) {
 	return "", "", fmt.Errorf("is not <host> or <host:port>")
 }
 
-// validatorRPCEndpoints is the relay-ingest fan-out: ONE RPC endpoint per
-// validator in the chain's own set, not the hard-coded four (`for j := range 4`,
-// node.go:714 at 475e2cc) that silently skipped a 2-of-2 pair's second node and
-// a fifth validator.
+// localRPCEndpoint is the relay-ingest target: the node's OWN CometBFT RPC
+// endpoint, derived from the address CometBFT already binds (rpcAddr, resolved
+// by resolveListenAddr from -rpc-listen). It replaces the per-validator fan-out
+// (validatorRPCEndpoints) that named one endpoint per validator in the
+// chain's own set: on separate machines the peers' slots were mesh addresses
+// no node ever serves, so every event paid the 20 s per-endpoint timeout on a
+// dead peer even after the node's own endpoint had accepted the tx.
 //
-// With no -rpc-peers the endpoints are loopback and the count comes from
-// `p.Validators` — the single-host default. On separate machines the operator
-// names each validator's RPC endpoint with -rpc-peers, in validator order; the
-// list must be exactly the set's size, because a short list means a validator
-// whose mempool never receives the tx (the latency bound in nodeConfig's comment
-// depends on the fan-out reaching the proposer).
-func validatorRPCEndpoints(raw string, p Params) ([]string, error) {
-	n := len(p.Validators)
-	token := strings.TrimSpace(raw)
-	if token == "" {
-		out := make([]string, 0, n)
-		for j := 0; j < n; j++ {
-			out = append(out, fmt.Sprintf("http://%s", net.JoinHostPort(defaultBindHost, strconv.Itoa(rpcPort(j)))))
-		}
-		return out, nil
-	}
-	if n == 0 {
-		return nil, fmt.Errorf("bad_rpc_peers: -rpc-peers was given but the chain holds no validator set to size it against")
-	}
-	parts := strings.Split(token, ",")
-	out := make([]string, 0, len(parts))
-	for i, part := range parts {
-		ep := strings.TrimSpace(part)
-		if ep == "" {
-			return nil, fmt.Errorf("bad_rpc_peers: -rpc-peers entry %d is empty: name one http://host:port per validator, in validator order", i+1)
-		}
-		u, err := url.Parse(ep)
-		if err != nil || u.Scheme != "http" || u.Host == "" {
-			return nil, fmt.Errorf("bad_rpc_peers: -rpc-peers entry %q is not an http://host:port endpoint", ep)
-		}
-		if _, _, err := net.SplitHostPort(u.Host); err != nil {
-			return nil, fmt.Errorf("bad_rpc_peers: -rpc-peers entry %q names no port: write http://host:port", ep)
-		}
-		out = append(out, ep)
-	}
-	if len(out) != n {
-		return nil, fmt.Errorf("bad_rpc_peers: -rpc-peers names %d endpoints but the chain has %d validators: the fan-out addresses one endpoint per validator, in order", len(out), n)
-	}
-	return out, nil
-}
+// One local endpoint is sufficient AND correct. A tx inserted into this node's
+// own mempool is gossiped to its p2p peers by CometBFT's mempool reactor, so it
+// reaches the current proposer's own mempool -- whose handleTxsAvailable fires
+// on the LOCAL TxsAvailable channel -- without any node opening its RPC to a
+// peer. RPC therefore stays loopback-only, and no inbound HTTP surface is
+// exposed to the mesh. See nodeConfig for the latency bound.
+func localRPCEndpoint(rpcAddr string) string { return "http://" + rpcAddr }
 
 // parseP2PHosts parses `arena init -p2p-hosts`: the host each validator's p2p
 // listener is reachable at, positional (slot i is validator i+1). Its whole

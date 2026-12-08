@@ -428,6 +428,24 @@ func TestItem1BinaryGenesisWritesLegacyCohort(t *testing.T) {
 	if groupKeyX(c.GroupKey) != groupKeyX(p.GroupKey) {
 		t.Fatalf("genesis cohort groupKey %s != top-level groupKey %s", c.GroupKey, p.GroupKey)
 	}
+	// D1: the genesis cohort also FREEZES the mint bundle, so every bid of
+	// cohort-1 resolves its escrow mint through the cohort and never through the
+	// top-level fields (which a later rotation repoints).
+	if c.Mint == nil {
+		t.Fatal("genesis cohort-1 must carry the mint bundle")
+	}
+	if c.Mint.MintURL != p.MintURL || c.Mint.KeysetID != p.KeysetID || c.Mint.InputFeePpk != p.InputFeePpk {
+		t.Fatalf("genesis cohort mint = %+v, want the top-level mintUrl %q keysetId %q fee %d",
+			*c.Mint, p.MintURL, p.KeysetID, p.InputFeePpk)
+	}
+	if len(c.Mint.Keys) != len(p.Keys) || len(c.Mint.Keys) == 0 {
+		t.Fatalf("genesis cohort keyset carries %d keys, want the top-level %d", len(c.Mint.Keys), len(p.Keys))
+	}
+	for amt, key := range p.Keys {
+		if c.Mint.Keys[amt] != key {
+			t.Fatalf("genesis cohort key for amount %s = %q, want %q", amt, c.Mint.Keys[amt], key)
+		}
+	}
 	// The two copies come from the same pkp but CometBFT's SaveAs re-indents
 	// each RawMessage at its own nesting depth, so compare whitespace-normalised
 	// JSON rather than bytes.

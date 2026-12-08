@@ -286,7 +286,7 @@ func TestItem3FollowupPeerIsNotToldOurPaths(t *testing.T) {
 			{Pubkey: p1.pub, Name: "v1", Index: 1},
 			{Pubkey: p2.pub, Name: "v2", Index: 2},
 		},
-		Threshold: 2, Max: 2, GroupKey: gk,
+		Threshold: 2, Max: 2, GroupKey: gk, Mint: mintBundleOf(app.st.Params),
 	}}
 	app.st.Bids[bidEv.ID].Cohort = "cohort-2"
 	finalize(t, app, 12, tNow+2)

@@ -9,9 +9,13 @@ package main
 // the acceptance run in the report (ss -ltn and a real two-root consensus run).
 
 import (
+	"context"
 	"fmt"
+	"os"
+	"os/exec"
 	"strings"
 	"testing"
+	"time"
 )
 
 // TestBindDefaultsReproduceTheHardCodedLoopbackAddresses is the EQUIVALENCE
@@ -117,47 +121,63 @@ func TestBareIPv6HostGetsTheValidatorPort(t *testing.T) {
 	}
 }
 
-// TestRPCEndpointsDeriveFromTheValidatorSet replaces the hard-coded `for j :=
-// range 4` fan-out: the number of endpoints is the chain's validator count, not
-// four. A 2-of-2 chain must fan out to 2 endpoints, a 5-validator chain to 5.
-func TestRPCEndpointsDeriveFromTheValidatorSet(t *testing.T) {
-	for _, n := range []int{2, 4, 5} {
-		p := Params{}
-		for i := 0; i < n; i++ {
-			p.Validators = append(p.Validators, ValidatorKey{Pubkey: strings.Repeat("a", 64), Name: validatorLabel(i), Index: i + 1})
-		}
-		got, err := validatorRPCEndpoints("", p)
-		if err != nil {
-			t.Fatalf("%d validators: %v", n, err)
-		}
-		if len(got) != n {
-			t.Fatalf("%d validators produced %d RPC endpoints (%v), want %d: the fan-out must be derived from the set", n, len(got), got, n)
-		}
-		for i := range n {
-			want := fmt.Sprintf("http://127.0.0.1:%d", rpcPort(i))
-			if got[i] != want {
-				t.Fatalf("%d validators: endpoint %d = %q, want %q", n, i, got[i], want)
-			}
+// TestLocalRPCEndpointFollowsRPClisten replaces the per-validator fan-out
+// tests: the node's relay-ingest target is its OWN endpoint, derived from the
+// address CometBFT binds, so it tracks -rpc-listen instead of hardcoding
+// loopback or naming a peer.
+func TestLocalRPCEndpointFollowsRPClisten(t *testing.T) {
+	cases := []struct{ bind, want string }{
+		{"127.0.0.1:26667", "http://127.0.0.1:26667"},
+		{"[fdc7::1]:26657", "http://[fdc7::1]:26657"},
+		{"10.0.0.2:26657", "http://10.0.0.2:26657"},
+	}
+	for _, tc := range cases {
+		if got := localRPCEndpoint(tc.bind); got != tc.want {
+			t.Fatalf("localRPCEndpoint(%q) = %q, want %q", tc.bind, got, tc.want)
 		}
 	}
 }
 
-// TestRPCPeersOverrideAcceptsRemoteHosts: a cross-machine validator set names
-// its peers' RPC endpoints, and the list must be exactly the set's size.
-func TestRPCPeersOverrideAcceptsRemoteHosts(t *testing.T) {
-	p := Params{Validators: []ValidatorKey{{Index: 1}, {Index: 2}}}
-	got, err := validatorRPCEndpoints("http://127.0.0.2:26657,http://127.0.0.3:26667", p)
-	if err != nil {
-		t.Fatalf("remote rpc peers refused: %v", err)
+// TestLocalEndpointIsReachableForEveryValidatorIndex is the invariant whose
+// violation was the defect: for every validator index the derived endpoint is
+// the address CometBFT actually binds (resolveListenAddr from -rpc-listen), not
+// a hardcoded loopback port and never a peer's host.
+func TestLocalEndpointIsReachableForEveryValidatorIndex(t *testing.T) {
+	for i := range 5 {
+		bind, err := resolveListenAddr("rpc-listen", defaultBindHost, rpcPort(i), false)
+		if err != nil {
+			t.Fatalf("resolveListenAddr(rpc-listen, %d): %v", i, err)
+		}
+		if got, want := localRPCEndpoint(bind), "http://"+bind; got != want {
+			t.Fatalf("validator %d: localRPCEndpoint(%q) = %q, want the bound address %q", i+1, bind, got, want)
+		}
 	}
-	if len(got) != 2 || got[1] != "http://127.0.0.3:26667" {
-		t.Fatalf("endpoints = %v, want the two named remote endpoints in order", got)
+}
+
+// TestRPCPeersFlagIsGone: `arena node`'s flag set no longer defines -rpc-peers,
+// so an env file that still names it is refused at startup. cmdNode parses with
+// flag.ExitOnError, which exits the process, so the check runs in a child
+// process: the parent asserts the child exits 2 with the undefined-flag message.
+func TestRPCPeersFlagIsGone(t *testing.T) {
+	if os.Getenv("ARENA_TEST_RPC_PEERS_FLAG") == "1" {
+		// Child: cmdNode parses and must exit(2) before it touches the chain.
+		cmdNode([]string{"-rpc-peers", "http://127.0.0.1:26657"})
+		t.Fatal("cmdNode returned; -rpc-peers was accepted, so the flag still exists")
 	}
-	if _, err := validatorRPCEndpoints("http://127.0.0.2:26657", p); err == nil || !strings.Contains(err.Error(), "bad_rpc_peers") {
-		t.Fatalf("a list smaller than the validator set must be refused by name, got %v", err)
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRPCPeersFlagIsGone$")
+	child.Env = append(os.Environ(), "ARENA_TEST_RPC_PEERS_FLAG=1")
+	out, err := child.CombinedOutput()
+	exit, ok := err.(*exec.ExitError)
+	if !ok {
+		t.Fatalf("child did not fail as expected (err=%v): cmdNode accepted -rpc-peers?\n%s", err, out)
 	}
-	if _, err := validatorRPCEndpoints("127.0.0.2:26657,127.0.0.3:26667", p); err == nil || !strings.Contains(err.Error(), "bad_rpc_peers") {
-		t.Fatalf("an endpoint without a scheme must be refused by name, got %v", err)
+	if code := exit.ExitCode(); code != 2 {
+		t.Fatalf("child exit code = %d, want 2 (flag.ExitOnError on an unknown flag)\n%s", code, out)
+	}
+	if !strings.Contains(string(out), "flag provided but not defined: -rpc-peers") {
+		t.Fatalf("child output did not name the undefined flag:\n%s", out)
 	}
 }
 

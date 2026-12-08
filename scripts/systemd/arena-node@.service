@@ -24,7 +24,7 @@ WorkingDirectory=/opt/arena
 Environment=ARENA_FROST=/opt/arena/bin/arena-frost
 Environment=TMPDIR=/tmp
 # Per-host flags. The file is optional, so a missing one does not fail the unit.
-# ARENA_NODE_ARGS carries -p2p-listen, -rpc-listen, -rpc-peers, -mesh-host,
+# ARENA_NODE_ARGS carries -p2p-listen, -rpc-listen, -mesh-host,
 # -mesh-peers and -relay; see arena-node.env.example.
 EnvironmentFile=-/etc/arena/arena-node-%i.env
 ExecStart=/bin/sh -c 'exec /opt/arena/bin/arena node -root /opt/arena/chain -i %i $ARENA_NODE_ARGS'

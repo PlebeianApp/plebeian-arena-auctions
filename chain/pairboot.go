@@ -236,11 +236,19 @@ func buildPairParams(in pairParamsIn) (Params, error) {
 		// A fresh chain is born with an EXPLICIT cohort-1 entry rather than a
 		// legacy key, so the first membership fact's materialisation is a no-op
 		// instead of a special case (spec Item 1 rule 3). CreatedH is 0: no fact
-		// exists at genesis ("present from genesis").
+		// exists at genesis ("present from genesis"). The cohort freezes the
+		// SAME mint bundle the top-level fields carry, so every bid of cohort-1
+		// resolves its escrow mint through the cohort.
 		Cohorts: []Cohort{{
 			ID: in.CohortID, Members: roster, Threshold: in.Threshold,
 			Max: len(roster), GroupKey: in.GroupKey, FrostPublic: in.FrostPublic,
 			CreatedH: 0,
+			Mint: &MintBundle{
+				MintURL:     in.MintURL,
+				KeysetID:    in.Keyset.ID,
+				Keys:        in.Keyset.Keys,
+				InputFeePpk: in.Keyset.InputFeePpk,
+			},
 		}},
 	}
 	return params, nil

@@ -187,3 +187,28 @@ func TestObserverCacheHitCheckTxUnreachableRetries(t *testing.T) {
 		t.Fatalf("dropped = %d, want 0 before the node answers", dropped)
 	}
 }
+
+// TestSubmitEventSingleEndpointAcceptsWithoutStalling: the node's submitter has
+// exactly one endpoint (its own RPC), and an acceptance there returns promptly
+// instead of paying a per-endpoint timeout.  The elapsed bound is generous
+// (far under the 20 s default) so it is a stall guard, not a stopwatch.
+func TestSubmitEventSingleEndpointAcceptsWithoutStalling(t *testing.T) {
+	accept, hits := fakeRPCServer(t, `{"result":{"code":0,"log":"","hash":"CAFE"}}`)
+	event := signedCreate(t, nostr.GeneratePrivateKey(), "Single endpoint", 1_800_000_900)
+	wire := toChainEvent(&event)
+
+	start := time.Now()
+	result, err := RPCSubmitter{URLs: []string{accept.URL}, Timeout: 20 * time.Second}.SubmitEvent(context.Background(), wire)
+	if err != nil {
+		t.Fatalf("single-endpoint submit: %v", err)
+	}
+	if result.TxHash != "CAFE" {
+		t.Fatalf("hash = %q, want CAFE", result.TxHash)
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Fatalf("single-endpoint submit took %s, want far under the %s timeout", elapsed, 20*time.Second)
+	}
+	if got := atomic.LoadInt32(hits); got != 1 {
+		t.Fatalf("local endpoint hits = %d, want 1", got)
+	}
+}

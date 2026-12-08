@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -179,8 +180,9 @@ func newChainHarness(t *testing.T) *chainHarness {
 		MinWindowSec: 60, MaxWindowSec: 900,
 		SettlementSafetySec: 900, BidToConsensusLatencySec: 15,
 		MinDurationSec: 20, MaxDurationSec: 259200, MaxProofs: 64, Threshold: 3,
-		// The committed mint a root create must name (spec §3.6, handover §6.4).
-		MintURL: testMintAddr,
+		// The committed mint a root create must name (spec §3.6, handover §6.4),
+		// with the keyset a real chain always pins beside it.
+		MintURL: testMintAddr, KeysetID: testKeysetID, Keys: testKeysetKeys(),
 	}
 	raw, _ := json.Marshal(params)
 	if _, err := app.InitChain(context.Background(), &abci.InitChainRequest{AppStateBytes: raw}); err != nil {
@@ -725,5 +727,47 @@ func TestRelaySessionNeverReadsConnectionError(t *testing.T) {
 		if strings.Contains(line, needle) && !strings.HasPrefix(strings.TrimSpace(line), "//") {
 			t.Fatalf("relaysubscribe.go:%d reads relay.ConnectionError (%q); that races go-nostr's reader goroutine at relay.go:210", number+1, strings.TrimSpace(line))
 		}
+	}
+}
+
+// TestNodeIngestSubmitsOnlyToTheLocalEndpoint: the node's relay ingest is
+// configured with the endpoint derived from its OWN CometBFT bind (node.go ->
+// localRPCEndpoint), so it dials that endpoint and never a peer's RPC.  A second
+// fake "peer" RPC exists to make the assertion real: it must see zero hits,
+// because no peer endpoint is ever in the list.
+func TestNodeIngestSubmitsOnlyToTheLocalEndpoint(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping relay acceptance test in -short mode")
+	}
+	skipUnderRace(t)
+	url, stopRelay := startNakRelay(t)
+	defer stopRelay()
+
+	local, localHits := fakeRPCServer(t, `{"result":{"code":0,"log":"","hash":"CAFE"}}`)
+	peer, peerHits := fakeRPCServer(t, `{"result":{"code":0,"log":"","hash":"BEEF"}}`)
+	if peer.URL == local.URL {
+		t.Fatalf("the local and peer endpoints must differ, both are %q", local.URL)
+	}
+
+	// The node derives its ingest target from the CometBFT bind (node.go), so
+	// the list is exactly the local endpoint and nothing else.
+	rpcURLs := []string{localRPCEndpoint(strings.TrimPrefix(local.URL, "http://"))}
+	if len(rpcURLs) != 1 || rpcURLs[0] != local.URL {
+		t.Fatalf("rpcURLs = %v, want the single local endpoint %q", rpcURLs, local.URL)
+	}
+
+	stop, _, err := startRelayIngest(context.Background(), []string{url}, rpcURLs, "", "", nil)
+	if err != nil {
+		t.Fatalf("startRelayIngest: %v", err)
+	}
+	defer stop()
+
+	event := signedCreate(t, nostr.GeneratePrivateKey(), "Local only", 1_800_000_920)
+	publishEvent(t, url, event)
+
+	waitFor(t, 10*time.Second, func() bool { return atomic.LoadInt32(localHits) == 1 },
+		"the node's own RPC endpoint to receive the event")
+	if got := atomic.LoadInt32(peerHits); got != 0 {
+		t.Fatalf("a non-local endpoint was dialled %d times; the node must submit only to its own RPC", got)
 	}
 }

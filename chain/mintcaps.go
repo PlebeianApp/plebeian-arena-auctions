@@ -8,12 +8,13 @@ package main
 // bidder's proofs against such a mint is signing for a lock that does not hold.
 //
 // The check is cheap and it is RECORDED: `arena init` runs it before it pins the
-// keyset, and every node runs it against the committed Params.MintURL before it
-// starts.  It is deliberately NOT called from applyCreate or the consensus
-// path -- that would be a network call inside the deterministic transition.  The
-// deterministic rule there is the equality check (a root create must name
-// exactly the mint the chain trusts, see applyCreate); this gate is what makes
-// the trusted mint a CAPABLE one in the first place.
+// keyset, and every node runs it -- through probeCommittedMintCapabilities --
+// against the COMMITTED state's mint bundles (the current one and every
+// cohort's) before it starts.  It is deliberately NOT called from applyCreate or
+// the consensus path -- that would be a network call inside the deterministic
+// transition.  The deterministic rule there is the equality check (a root create
+// must name exactly the mint the chain trusts, see applyCreate); this gate is
+// what makes the trusted mint a CAPABLE one in the first place.
 
 import (
 	"context"
@@ -81,6 +82,42 @@ func requireMintCapabilities(ctx context.Context, mintURL string) error {
 	}
 	if len(missing) > 0 {
 		return fmt.Errorf("mint %s does not advertise %s: the escrow needs a P2PK+SIG_ALL mint (NUT-10 and NUT-11)", mintURL, strings.Join(missing, " and "))
+	}
+	return nil
+}
+
+// probeCommittedMintCapabilities is the moved startup gate: it probes every
+// DISTINCT mint URL the committed state names -- the current top-level bundle
+// and every cohort's own bundle -- and returns the first capability failure.
+// URLs are deduped by normalizeMint, so the current mint (which cohort-1 also
+// carries) is not dialled twice.
+//
+// It runs against COMMITTED Params, not the genesis file: the genesis file is
+// written once at init and never rewritten, so it can only ever name the
+// genesis cohort's mint. A mint introduced by a membership fact exists only in
+// committed state, and settling an old cohort's escrow requires dialling the
+// OLD mint URL -- so both must be probed, and both must be reachable.
+func probeCommittedMintCapabilities(ctx context.Context, p Params) error {
+	seen := map[string]bool{}
+	urls := make([]string, 0, 1+len(p.Cohorts))
+	add := func(raw string) {
+		u := normalizeMint(raw)
+		if u == "" || seen[u] {
+			return
+		}
+		seen[u] = true
+		urls = append(urls, u)
+	}
+	add(p.MintURL)
+	for _, c := range p.Cohorts {
+		if c.Mint != nil {
+			add(c.Mint.MintURL)
+		}
+	}
+	for _, u := range urls {
+		if err := requireMintCapabilities(ctx, u); err != nil {
+			return err
+		}
 	}
 	return nil
 }
