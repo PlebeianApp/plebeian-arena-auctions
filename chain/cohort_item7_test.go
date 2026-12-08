@@ -93,7 +93,7 @@ func TestItem7B_GenesisCarriesNoPredecessor(t *testing.T) {
 	}
 
 	sk := testVerifierKey(t)
-	ev, err := BuildParamsEvent(sk, s.Params, 11, strings.Repeat("cd", 32), tNow)
+	ev, err := BuildParamsEvent(sk, s.Params, 11, strings.Repeat("cd", 32), "", tNow)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -166,7 +166,7 @@ func TestItem7D_ParamsEventCarriesTheLineage(t *testing.T) {
 	}
 
 	sk := f.keys[f.roster[0].Pubkey]
-	pev, err := BuildParamsEvent(sk, f.state.Params, f.anchor+1, strings.Repeat("ef", 32), tNow)
+	pev, err := BuildParamsEvent(sk, f.state.Params, f.anchor+1, strings.Repeat("ef", 32), "", tNow)
 	if err != nil {
 		t.Fatal(err)
 	}
